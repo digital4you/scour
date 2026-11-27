@@ -1,10 +1,11 @@
 //! Reading ClamAV signature databases: .cvd (gzip tar), .cld (tar or gzip tar)
-//! and loose signature files in a directory.
+//! and loose signature files in a directory, streamed with low memory overhead.
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use md5::{Digest, Md5};
-use std::io::Read;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 pub struct DbInfo {
@@ -22,8 +23,23 @@ fn parse_header(h: &[u8]) -> Result<(DbInfo, String)> {
     Ok((DbInfo { name: String::new(), version: f[2].parse().unwrap_or(0), date: f[1].to_string() }, f[5].to_string()))
 }
 
-/// Iterate over the members of a tar stream, calling `f(name, data)` for each regular file.
-fn each_tar_member(mut r: impl Read, f: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<()> {
+struct Md5Reader<R> {
+    inner: R,
+    hasher: Md5,
+}
+
+impl<R: Read> Read for Md5Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Stream tar members without buffering huge members whole in RAM.
+fn each_tar_member_stream(mut r: impl Read, f: &mut dyn FnMut(&str, &mut dyn BufRead) -> Result<()>) -> Result<()> {
     let mut hdr = [0u8; 512];
     loop {
         if r.read_exact(&mut hdr).is_err() {
@@ -35,42 +51,60 @@ fn each_tar_member(mut r: impl Read, f: &mut dyn FnMut(&str, &[u8]) -> Result<()
         let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
         let name = String::from_utf8_lossy(&hdr[..name_end]).to_string();
         let size_str = String::from_utf8_lossy(&hdr[124..136]);
-        let size = u64::from_str_radix(size_str.trim_matches(|c: char| c == '\0' || c == ' '), 8).unwrap_or(0) as usize;
-        let mut data = vec![0u8; size];
-        r.read_exact(&mut data)?;
-        let pad = (512 - size % 512) % 512;
-        if pad > 0 {
-            let mut p = vec![0u8; pad];
-            r.read_exact(&mut p)?;
+        let size = u64::from_str_radix(size_str.trim_matches(|c: char| c == '\0' || c == ' '), 8).unwrap_or(0);
+        let is_file = hdr[156] == b'0' || hdr[156] == 0;
+        {
+            let mut limited = (&mut r).take(size);
+            if is_file {
+                let mut br = BufReader::with_capacity(64 << 10, &mut limited);
+                f(&name, &mut br)?;
+            }
+            // Drain any unread bytes of this member
+            std::io::copy(&mut limited, &mut std::io::sink())?;
         }
-        if hdr[156] == b'0' || hdr[156] == 0 {
-            f(&name, &data)?;
+        let pad = ((512 - (size % 512)) % 512) as usize;
+        if pad > 0 {
+            let mut p = [0u8; 512];
+            r.read_exact(&mut p[..pad])?;
         }
     }
 }
 
-/// Load one container database file; calls `f(member_name, contents)` for every member.
-pub fn read_container(path: &Path, f: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<DbInfo> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if data.len() < 512 {
-        bail!("{} too short", path.display());
-    }
-    let (mut info, md5hex) = parse_header(&data[..512])?;
+/// Stream one container database file; calls `f(member_name, reader)` for every member.
+pub fn read_container_stream(path: &Path, verify_md5: bool, f: &mut dyn FnMut(&str, &mut dyn BufRead) -> Result<()>) -> Result<DbInfo> {
+    let mut file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut hdr = [0u8; 512];
+    file.read_exact(&mut hdr).with_context(|| format!("{} too short", path.display()))?;
+    let (mut info, md5hex) = parse_header(&hdr)?;
     info.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let body = &data[512..];
-    let is_gz = body.len() > 2 && body[0] == 0x1f && body[1] == 0x8b;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if ext == "cvd" {
-        // The header carries the MD5 of the compressed payload; reject damaged files.
-        let got = hex(&Md5::digest(body));
-        if !md5hex.is_empty() && got != md5hex {
+    let check_md5 = verify_md5 && ext == "cvd" && !md5hex.is_empty();
+
+    let mut peek = [0u8; 2];
+    let n = file.read(&mut peek)?;
+    let is_gz = n == 2 && peek[0] == 0x1f && peek[1] == 0x8b;
+
+    let mut md5r = Md5Reader {
+        inner: std::io::Cursor::new(&peek[..n]).chain(BufReader::with_capacity(128 << 10, file)),
+        hasher: Md5::new(),
+    };
+
+    if is_gz {
+        let mut gz = GzDecoder::new(&mut md5r);
+        each_tar_member_stream(&mut gz, f)?;
+        // Drain any remaining gzip trailer bytes so MD5 covers the whole payload
+        let _ = std::io::copy(&mut gz, &mut std::io::sink());
+    } else {
+        each_tar_member_stream(&mut md5r, f)?;
+    }
+    // Drain any trailing bytes (tar end-of-archive blocks) so MD5 matches
+    let _ = std::io::copy(&mut md5r, &mut std::io::sink());
+
+    if check_md5 {
+        let got = hex(&md5r.hasher.finalize());
+        if got != md5hex {
             bail!("{}: MD5 mismatch (corrupt download?)", path.display());
         }
-    }
-    if is_gz {
-        each_tar_member(GzDecoder::new(body), f)?;
-    } else {
-        each_tar_member(body, f)?;
     }
     Ok(info)
 }

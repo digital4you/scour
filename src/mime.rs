@@ -1,0 +1,293 @@
+//! Safe MIME / email parser: extracts multipart parts, base64, quoted-printable,
+//! uuencoded attachments, and nested message/rfc822 bodies under strict memory limits.
+
+/// Maximum MIME parts extracted from a single email message.
+const MAX_MIME_PARTS: usize = 256;
+
+/// Extract decoded payloads from a MIME email message.
+pub fn extract_parts(data: &[u8], max_part_size: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    parse_entity(data, max_part_size, 0, &mut out);
+    out
+}
+
+fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < data.len() {
+        if i + 3 < data.len() && &data[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, i + 4));
+        }
+        if i + 1 < data.len() && &data[i..i + 2] == b"\n\n" {
+            return Some((i, i + 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Unfold RFC 5322 headers into `(lowercase_name, value)` pairs.
+fn parse_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(hdr_bytes);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(last) = headers.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line.trim());
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    headers
+}
+
+fn extract_param(header_val: &str, param: &str) -> Option<String> {
+    let lower = header_val.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find(param) {
+        let idx = search_from + pos;
+        // Must be preceded by ';' or whitespace
+        let boundary_ok = idx == 0 || matches!(lower.as_bytes()[idx - 1], b';' | b' ' | b'\t');
+        let after = idx + param.len();
+        if boundary_ok {
+            let rest = header_val[after..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                if let Some(quoted) = rest.strip_prefix('"') {
+                    let end = quoted.find('"').unwrap_or(quoted.len());
+                    return Some(quoted[..end].to_string());
+                } else {
+                    let end = rest.find(|c: char| c == ';' || c.is_ascii_whitespace()).unwrap_or(rest.len());
+                    if end > 0 {
+                        return Some(rest[..end].to_string());
+                    }
+                }
+            }
+        }
+        search_from = after;
+    }
+    None
+}
+
+fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<Vec<u8>>) {
+    if depth > 8 || out.len() >= MAX_MIME_PARTS || data.is_empty() {
+        return;
+    }
+    let Some((hdr_end, body_start)) = find_header_end(data) else { return };
+    let headers = parse_headers(&data[..hdr_end]);
+    let body = &data[body_start..];
+
+    let mut content_type = String::new();
+    let mut cte = String::new();
+    for (k, v) in &headers {
+        if k == "content-type" && content_type.is_empty() {
+            content_type = v.clone();
+        } else if k == "content-transfer-encoding" && cte.is_empty() {
+            cte = v.to_ascii_lowercase();
+        }
+    }
+
+    let ct_lower = content_type.to_ascii_lowercase();
+    if ct_lower.starts_with("multipart/") {
+        if let Some(boundary) = extract_param(&content_type, "boundary") {
+            if !boundary.is_empty() && boundary.len() <= 200 {
+                let delim = format!("--{boundary}");
+                let delim_bytes = delim.as_bytes();
+                let mut pos = 0usize;
+                let mut first = true;
+                while let Some(rel) = memchr::memmem::find(&body[pos..], delim_bytes) {
+                    let hit = pos + rel;
+                    if !first {
+                        let mut part = &body[pos..hit];
+                        // Strip trailing CRLF/LF before boundary
+                        if part.ends_with(b"\r\n") {
+                            part = &part[..part.len() - 2];
+                        } else if part.ends_with(b"\n") {
+                            part = &part[..part.len() - 1];
+                        }
+                        if !part.is_empty() {
+                            parse_entity(part, max_part_size, depth + 1, out);
+                            if out.len() >= MAX_MIME_PARTS {
+                                return;
+                            }
+                        }
+                    }
+                    first = false;
+                    let after_delim = hit + delim_bytes.len();
+                    if body.get(after_delim..after_delim + 2) == Some(b"--") {
+                        break; // closing boundary
+                    }
+                    // Skip rest of boundary line
+                    pos = match memchr::memchr(b'\n', &body[after_delim..]) {
+                        Some(nl) => after_delim + nl + 1,
+                        None => break,
+                    };
+                }
+                return;
+            }
+        }
+    }
+
+    // Decode transfer encoding
+    let decoded = if cte.contains("base64") {
+        Some(decode_base64(body, max_part_size))
+    } else if cte.contains("quoted-printable") {
+        Some(decode_quoted_printable(body, max_part_size))
+    } else if depth > 0 && !body.is_empty() && body.len() <= max_part_size {
+        Some(body.to_vec())
+    } else {
+        None
+    };
+
+    if let Some(bytes) = decoded {
+        if !bytes.is_empty() {
+            if ct_lower.starts_with("message/rfc822") {
+                parse_entity(&bytes, max_part_size, depth + 1, out);
+            }
+            if out.len() < MAX_MIME_PARTS {
+                out.push(bytes);
+            }
+        }
+    }
+
+    // Also detect inline uuencoded blocks (`begin <mode> <filename>\n...end`)
+    if out.len() < MAX_MIME_PARTS {
+        extract_uuencoded(body, max_part_size, out);
+    }
+}
+
+/// Permissive RFC 2045 base64 decoder ignoring whitespace/newlines, capped at `max_out`.
+pub fn decode_base64(input: &[u8], max_out: usize) -> Vec<u8> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let est = (input.len() / 4 * 3).min(max_out).min(1 << 20);
+    let mut out = Vec::with_capacity(est);
+    let mut buf = [0u8; 4];
+    let mut n = 0usize;
+    for &b in input {
+        if b == b'=' {
+            break;
+        }
+        let Some(v) = val(b) else { continue };
+        buf[n] = v;
+        n += 1;
+        if n == 4 {
+            if out.len() + 3 > max_out {
+                break;
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            out.push((buf[2] << 6) | buf[3]);
+            n = 0;
+        }
+    }
+    if n >= 2 && out.len() < max_out {
+        out.push((buf[0] << 2) | (buf[1] >> 4));
+        if n >= 3 && out.len() < max_out {
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+        }
+    }
+    out
+}
+
+/// Quoted-printable decoder (RFC 2045), capped at `max_out`.
+pub fn decode_quoted_printable(input: &[u8], max_out: usize) -> Vec<u8> {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len().min(max_out).min(1 << 20));
+    let mut i = 0;
+    while i < input.len() && out.len() < max_out {
+        if input[i] == b'=' {
+            if i + 2 < input.len() && input[i + 1] == b'\r' && input[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+            if i + 1 < input.len() && input[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < input.len() {
+                if let (Some(hi), Some(lo)) = (hex(input[i + 1]), hex(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn extract_uuencoded(body: &[u8], max_out: usize, out: &mut Vec<Vec<u8>>) {
+    let mut pos = 0;
+    while let Some(rel) = memchr::memmem::find(&body[pos..], b"begin ") {
+        let hit = pos + rel;
+        let at_bol = hit == 0 || body[hit - 1] == b'\n';
+        pos = hit + 6;
+        if !at_bol {
+            continue;
+        }
+        // Check 3 octal digits + space
+        if body.get(hit + 6..hit + 10).is_none_or(|s| !s[..3].iter().all(|c| (b'0'..=b'7').contains(c)) || s[3] != b' ') {
+            continue;
+        }
+        let Some(nl) = memchr::memchr(b'\n', &body[hit..]) else { break };
+        let mut cur = hit + nl + 1;
+        let mut decoded = Vec::new();
+        while cur < body.len() && decoded.len() < max_out {
+            let line_end = memchr::memchr(b'\n', &body[cur..]).map_or(body.len(), |x| cur + x);
+            let mut line = &body[cur..line_end];
+            if line.ends_with(b"\r") {
+                line = &line[..line.len() - 1];
+            }
+            cur = (line_end + 1).min(body.len());
+            if line == b"end" || line == b"`" || line.is_empty() {
+                break;
+            }
+            let len = ((line[0].wrapping_sub(32)) & 0x3f) as usize;
+            if len == 0 {
+                break;
+            }
+            let mut written = 0;
+            for chunk in line[1..].chunks(4) {
+                if chunk.len() < 4 {
+                    break;
+                }
+                let a = (chunk[0].wrapping_sub(32)) & 0x3f;
+                let b = (chunk[1].wrapping_sub(32)) & 0x3f;
+                let c = (chunk[2].wrapping_sub(32)) & 0x3f;
+                let d = (chunk[3].wrapping_sub(32)) & 0x3f;
+                let bytes = [(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d];
+                for &x in &bytes {
+                    if written >= len || decoded.len() >= max_out {
+                        break;
+                    }
+                    decoded.push(x);
+                    written += 1;
+                }
+            }
+        }
+        if !decoded.is_empty() && out.len() < MAX_MIME_PARTS {
+            out.push(decoded);
+        }
+        pos = cur;
+    }
+}

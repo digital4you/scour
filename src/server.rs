@@ -1,23 +1,65 @@
-//! clamd-compatible socket protocol: PING, VERSION, RELOAD, SHUTDOWN, STATS,
-//! INSTREAM, SCAN, CONTSCAN, MULTISCAN, ALLMATCHSCAN, IDSESSION/END.
-//! Commands may be prefixed with `z` (NUL-terminated) or `n` (newline-terminated).
+//! clamd-compatible socket protocol: PING, VERSION, VERSIONCOMMANDS, RELOAD,
+//! SHUTDOWN, STATS, INSTREAM, FILDES, SCAN, CONTSCAN, MULTISCAN, ALLMATCHSCAN,
+//! IDSESSION/END.
+//!
+//! Safety improvements over clamd:
+//! - Safe file reading (O_NOFOLLOW | O_NONBLOCK + fstat S_ISREG + private spill
+//!   copy instead of mmapping untrusted external files): immune to SIGBUS truncation
+//!   crashes and FIFO/symlink TOCTOU attacks.
+//! - Content-addressed BLAKE3 result cache (cryptographically collision-resistant).
+//! - Read AND write socket timeouts, command line length limits, graceful
+//!   SIGTERM/SIGINT/SIGHUP handling, and Linux PR_SET_NO_NEW_PRIVS hardening.
 
+use crate::cache::{CachedResult, ResultCache};
 use crate::db::Db;
 use crate::engine::{Limits, Scanner};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::os::unix::net::UnixListener;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+const MAX_CMD_LEN: usize = 4096;
+const SPILL_AT: usize = 4 << 20;
+const MAX_DIR_DEPTH: usize = 64;
+
+static SIG_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static SIG_RELOAD: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_term(_sig: libc::c_int) {
+    SIG_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_hup(_sig: libc::c_int) {
+    SIG_RELOAD.store(true, Ordering::SeqCst);
+}
+
+fn install_signals_and_harden() {
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, handle_hup as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        // Prevent privilege escalation via execve/setuid (no-op if unsupported)
+        #[cfg(target_os = "linux")]
+        {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        }
+    }
+}
+
 pub struct Config {
     pub db_path: PathBuf,
     pub unix_socket: Option<PathBuf>,
+    pub socket_mode: Option<u32>,
     pub tcp: Option<String>,
     pub threads: usize,
     pub limits: Limits,
@@ -25,26 +67,62 @@ pub struct Config {
     pub tmpdir: PathBuf,
     pub check_interval: Duration,
     pub read_timeout: Duration,
+    pub cache_size: usize,
 }
 
 struct Shared {
     cfg: Config,
-    db: RwLock<Arc<Db>>,
+    db: RwLock<(u64, Arc<Db>)>,
+    cache: ResultCache,
     shutdown: AtomicBool,
     scans: AtomicU64,
     found: AtomicU64,
     started: Instant,
 }
 
-trait Stream: Read + Write + Send {}
-impl<T: Read + Write + Send> Stream for T {}
+enum ClientStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for ClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ClientStream::Unix(s) => s.read(buf),
+            ClientStream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ClientStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ClientStream::Unix(s) => s.write(buf),
+            ClientStream::Tcp(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ClientStream::Unix(s) => s.flush(),
+            ClientStream::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+impl ClientStream {
+    fn unix_fd(&self) -> Option<RawFd> {
+        match self {
+            ClientStream::Unix(s) => Some(s.as_raw_fd()),
+            ClientStream::Tcp(_) => None,
+        }
+    }
+}
 
 fn log(msg: &str) {
     eprintln!("clamlite: {msg}");
 }
 
 fn db_version(db: &Db) -> (String, String) {
-    // prefer the daily database's version for the VERSION reply
     let mut best = ("0".to_string(), String::new());
     for line in db.meta().lines() {
         let f: Vec<&str> = line.splitn(3, ':').collect();
@@ -56,7 +134,7 @@ fn db_version(db: &Db) -> (String, String) {
 }
 
 impl Shared {
-    fn current(&self) -> Arc<Db> {
+    fn current(&self) -> (u64, Arc<Db>) {
         self.db.read().unwrap().clone()
     }
 
@@ -64,50 +142,133 @@ impl Shared {
         use std::os::unix::fs::MetadataExt;
         let md = std::fs::metadata(&self.cfg.db_path)?;
         let id = (md.dev(), md.ino(), md.mtime());
-        if !force && self.current().file_id == id {
+        if !force && self.current().1.file_id == id {
             return Ok(false);
         }
         let t = Instant::now();
         let new = Arc::new(Db::open(&self.cfg.db_path)?);
         let (v, _) = db_version(&new);
-        *self.db.write().unwrap() = new;
+        {
+            let mut g = self.db.write().unwrap();
+            let next_gen = g.0 + 1;
+            *g = (next_gen, new);
+        }
+        self.cache.clear();
         log(&format!("database reloaded (version {v}) in {:?}", t.elapsed()));
         Ok(true)
     }
 }
 
-/// Scan input: either a small in-memory buffer or a memory-mapped file.
-enum Data {
+/// Scan input: either an in-memory buffer or a memory-mapped private unlinked temp file.
+/// Never mmaps external user files directly, eliminating SIGBUS crashes on concurrent truncation.
+pub enum Data {
     Mem(Vec<u8>),
     Map(Mmap),
+    TooLarge,
 }
 
-impl std::ops::Deref for Data {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+impl Data {
+    pub fn as_slice(&self) -> &[u8] {
         match self {
             Data::Mem(v) => v,
             Data::Map(m) => m,
+            Data::TooLarge => &[],
         }
     }
 }
 
-fn map_file(path: &Path) -> Result<Data> {
-    let f = std::fs::File::open(path)?;
-    if f.metadata()?.len() == 0 {
-        return Ok(Data::Mem(Vec::new()));
-    }
-    // SAFETY: read-only mapping; a concurrent truncation could fault, as with clamd's own mmap use.
-    Ok(Data::Map(unsafe { Mmap::map(&f)? }))
+/// Safely open and read an external file without TOCTOU or SIGBUS hazards:
+/// - Opens with `O_NOFOLLOW | O_NONBLOCK` so symlinks aren't followed and FIFOs cannot block.
+/// - Verifies `fstat` is a regular file.
+/// - Copies into RAM (<= 4 MiB) or a private unlinked temp file (> 4 MiB), bounded by `max_file_size`.
+pub fn read_file_safe(path: &Path, max_file_size: u64, tmpdir: &Path) -> Result<Data> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    read_open_file_safe(f, max_file_size, tmpdir)
 }
 
-/// Streams larger than this are spilled to an unlinked temp file and mapped,
-/// so a big upload does not sit in anonymous memory.
-const SPILL_AT: usize = 4 << 20;
+fn read_open_file_safe(mut f: File, max_file_size: u64, tmpdir: &Path) -> Result<Data> {
+    let md = f.metadata()?;
+    if !md.file_type().is_file() {
+        bail!("not a regular file");
+    }
+    let len = md.len();
+    if len == 0 {
+        return Ok(Data::Mem(Vec::new()));
+    }
+    if len > max_file_size {
+        return Ok(Data::TooLarge);
+    }
+    let _ = f.seek(SeekFrom::Start(0));
+    if len as usize <= SPILL_AT {
+        let mut buf = Vec::with_capacity(len as usize);
+        let n = (&mut f).take(max_file_size.saturating_add(1)).read_to_end(&mut buf)?;
+        if n as u64 > max_file_size {
+            return Ok(Data::TooLarge);
+        }
+        Ok(Data::Mem(buf))
+    } else {
+        let mut tf = tempfile(tmpdir)?;
+        let mut total = 0u64;
+        let mut chunk = [0u8; 64 << 10];
+        loop {
+            let n = f.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > max_file_size {
+                return Ok(Data::TooLarge);
+            }
+            tf.write_all(&chunk[..n])?;
+        }
+        if total == 0 {
+            return Ok(Data::Mem(Vec::new()));
+        }
+        // SAFETY: `tf` is unlinked and private to this request; cannot be truncated externally.
+        Ok(Data::Map(unsafe { Mmap::map(&tf)? }))
+    }
+}
+
+/// Receive one file descriptor over a Unix domain socket via `SCM_RIGHTS` (`FILDES`).
+fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
+    let mut dummy = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: dummy.as_mut_ptr() as *mut libc::c_void,
+        iov_len: 1,
+    };
+    let mut cmsg_buf = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error()).context("recvmsg FILDES");
+    }
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let mut fd: RawFd = -1;
+                std::ptr::copy_nonoverlapping(libc::CMSG_DATA(cmsg), &mut fd as *mut RawFd as *mut u8, std::mem::size_of::<RawFd>());
+                if fd >= 0 {
+                    return Ok(OwnedFd::from_raw_fd(fd));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    bail!("no file descriptor passed with FILDES")
+}
 
 fn read_instream(r: &mut impl Read, sh: &Shared) -> Result<Option<Data>> {
     let mut mem: Vec<u8> = Vec::new();
-    let mut file: Option<std::fs::File> = None;
+    let mut file: Option<File> = None;
     let mut total: u64 = 0;
     let mut chunk = vec![0u8; 64 << 10];
     loop {
@@ -140,14 +301,12 @@ fn read_instream(r: &mut impl Read, sh: &Shared) -> Result<Option<Data>> {
         }
     }
     match file {
-        // SAFETY: the temp file is unlinked and private to this request.
         Some(f) => Ok(Some(Data::Map(unsafe { Mmap::map(&f)? }))),
         None => Ok(Some(Data::Mem(mem))),
     }
 }
 
-fn tempfile(dir: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
+pub fn tempfile(dir: &Path) -> Result<File> {
     static N: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
         let p = dir.join(format!("clamlite-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
@@ -160,24 +319,143 @@ fn tempfile(dir: &Path) -> Result<std::fs::File> {
             Err(e) => return Err(e).with_context(|| format!("creating temp file in {}", dir.display())),
         }
     }
-    anyhow::bail!("could not create temp file")
+    bail!("could not create temp file")
 }
 
-fn scan_data(sh: &Shared, data: &[u8]) -> Option<String> {
-    let db = sh.current();
-    let r = Scanner::new(&db, &sh.cfg.limits).scan(data);
+fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
+    if matches!(data, Data::TooLarge) {
+        sh.scans.fetch_add(1, Ordering::Relaxed);
+        if sh.cfg.limits.alert_exceeds_max {
+            sh.found.fetch_add(1, Ordering::Relaxed);
+            return vec!["Heuristics.Limits.Exceeded.MaxFileSize".to_string()];
+        }
+        return Vec::new();
+    }
+    let slice = data.as_slice();
+    let (db_gen, db) = sh.current();
+    let hash = if sh.cache.is_enabled() {
+        let h = ResultCache::hash_data(slice);
+        if let Some(hit) = sh.cache.get(db_gen, allmatch, slice.len() as u64, h) {
+            sh.scans.fetch_add(1, Ordering::Relaxed);
+            return match hit {
+                CachedResult::Clean => Vec::new(),
+                CachedResult::Infected(v) => {
+                    sh.found.fetch_add(1, Ordering::Relaxed);
+                    v
+                }
+            };
+        }
+        Some(h)
+    } else {
+        None
+    };
+
+    let mut scanner = Scanner::new(&db, &sh.cfg.limits);
+    let matches = if allmatch {
+        scanner.scan_all(slice)
+    } else {
+        scanner.scan(slice).into_iter().collect()
+    };
     sh.scans.fetch_add(1, Ordering::Relaxed);
-    if r.is_some() {
+    if !matches.is_empty() {
         sh.found.fetch_add(1, Ordering::Relaxed);
     }
-    r
+    if let Some(h) = hash {
+        let cv = if matches.is_empty() {
+            CachedResult::Clean
+        } else {
+            CachedResult::Infected(matches.clone())
+        };
+        sh.cache.insert(db_gen, allmatch, slice.len() as u64, h, cv);
+    }
+    matches
 }
 
-/// Scan a path (file or directory tree). Returns reply lines.
-fn scan_path(sh: &Shared, path: &Path, all: bool) -> Vec<String> {
+fn collect_files(path: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut errs = Vec::new();
+    let mut stack = vec![(path.to_path_buf(), 0usize)];
+    while let Some((p, depth)) = stack.pop() {
+        let md = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) => {
+                errs.push(format!("{}: {} ERROR", p.display(), e));
+                continue;
+            }
+        };
+        if md.is_dir() {
+            if depth >= MAX_DIR_DEPTH {
+                continue;
+            }
+            match std::fs::read_dir(&p) {
+                Ok(rd) => {
+                    let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                    v.sort_by(|a, b| b.cmp(a));
+                    for child in v {
+                        stack.push((child, depth + 1));
+                    }
+                }
+                Err(e) => errs.push(format!("{}: {} ERROR", p.display(), e)),
+            }
+            continue;
+        }
+        if md.is_file() {
+            files.push(p);
+        }
+    }
+    (files, errs)
+}
+
+/// Scan a path (file or directory tree). Supports SCAN, CONTSCAN, ALLMATCHSCAN, and parallel MULTISCAN.
+fn scan_path(sh: &Shared, path: &Path, verb: &str) -> Vec<String> {
+    let cont = verb != "SCAN";
+    let allmatch = verb == "ALLMATCHSCAN";
+    let parallel = verb == "MULTISCAN";
+
+    if parallel {
+        let (files, mut out) = collect_files(path);
+        if files.len() > 1 && sh.cfg.threads > 1 {
+            let workers = sh.cfg.threads.min(files.len());
+            let idx = AtomicU64::new(0);
+            let results: Mutex<Vec<(usize, Vec<String>)>> = Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = idx.fetch_add(1, Ordering::Relaxed) as usize;
+                        if i >= files.len() {
+                            break;
+                        }
+                        let p = &files[i];
+                        let mut lines = Vec::new();
+                        match read_file_safe(p, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir) {
+                            Ok(d) => {
+                                for name in scan_data_impl(sh, &d, false) {
+                                    lines.push(format!("{}: {} FOUND", p.display(), name));
+                                }
+                            }
+                            Err(e) => lines.push(format!("{}: {} ERROR", p.display(), e)),
+                        }
+                        if !lines.is_empty() {
+                            results.lock().unwrap().push((i, lines));
+                        }
+                    });
+                }
+            });
+            let mut res = results.into_inner().unwrap();
+            res.sort_by_key(|(i, _)| *i);
+            for (_, lines) in res {
+                out.extend(lines);
+            }
+            if out.is_empty() {
+                out.push(format!("{}: OK", path.display()));
+            }
+            return out;
+        }
+    }
+
     let mut out = Vec::new();
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(p) = stack.pop() {
+    let mut stack = vec![(path.to_path_buf(), 0usize)];
+    while let Some((p, depth)) = stack.pop() {
         let md = match std::fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(e) => {
@@ -186,11 +464,16 @@ fn scan_path(sh: &Shared, path: &Path, all: bool) -> Vec<String> {
             }
         };
         if md.is_dir() {
+            if depth >= MAX_DIR_DEPTH {
+                continue;
+            }
             match std::fs::read_dir(&p) {
                 Ok(rd) => {
                     let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
                     v.sort_by(|a, b| b.cmp(a));
-                    stack.extend(v);
+                    for child in v {
+                        stack.push((child, depth + 1));
+                    }
                 }
                 Err(e) => out.push(format!("{}: {} ERROR", p.display(), e)),
             }
@@ -199,11 +482,14 @@ fn scan_path(sh: &Shared, path: &Path, all: bool) -> Vec<String> {
         if !md.is_file() {
             continue;
         }
-        match map_file(&p) {
+        match read_file_safe(&p, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir) {
             Ok(d) => {
-                if let Some(name) = scan_data(sh, &d) {
-                    out.push(format!("{}: {} FOUND", p.display(), name));
-                    if !all {
+                let hits = scan_data_impl(sh, &d, allmatch);
+                if !hits.is_empty() {
+                    for name in hits {
+                        out.push(format!("{}: {} FOUND", p.display(), name));
+                    }
+                    if !cont {
                         return out;
                     }
                 }
@@ -217,33 +503,41 @@ fn scan_path(sh: &Shared, path: &Path, all: bool) -> Vec<String> {
     out
 }
 
-/// Read one command. Returns (command, terminator) or None at EOF.
-fn read_command(r: &mut BufReader<Box<dyn Stream>>) -> Result<Option<(String, u8)>> {
+/// Read one command without read-ahead buffering so `FILDES` SCM_RIGHTS ancillary
+/// data is never consumed prematurely. Rejects commands longer than `MAX_CMD_LEN`.
+fn read_command(r: &mut ClientStream) -> Result<Option<(String, u8)>> {
     let mut first = [0u8; 1];
     if r.read(&mut first)? == 0 {
         return Ok(None);
     }
     let (delim, mut buf) = match first[0] {
-        b'z' => (0u8, Vec::new()),
-        b'n' => (b'\n', Vec::new()),
+        b'z' => (0u8, Vec::with_capacity(64)),
+        b'n' => (b'\n', Vec::with_capacity(64)),
         c => (b'\n', vec![c]),
     };
-    let mut rest = Vec::new();
-    r.take(1024).read_until(delim, &mut rest)?;
-    if rest.last() == Some(&delim) {
-        rest.pop();
+    let mut b = [0u8; 1];
+    loop {
+        if buf.len() >= MAX_CMD_LEN {
+            bail!("command line exceeds {MAX_CMD_LEN} bytes");
+        }
+        let n = r.read(&mut b)?;
+        if n == 0 {
+            break;
+        }
+        if b[0] == delim {
+            break;
+        }
+        buf.push(b[0]);
     }
-    buf.extend_from_slice(&rest);
     let cmd = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
     Ok(Some((cmd, delim)))
 }
 
-fn handle(stream: Box<dyn Stream>, sh: &Shared) -> Result<()> {
-    let mut r = BufReader::with_capacity(64 << 10, stream);
+fn handle(mut stream: ClientStream, sh: &Shared) -> Result<()> {
     let mut session = false;
     let mut req_id = 0u64;
     loop {
-        let Some((cmd, delim)) = read_command(&mut r)? else { return Ok(()) };
+        let Some((cmd, delim)) = read_command(&mut stream)? else { return Ok(()) };
         req_id += 1;
         let (verb, arg) = match cmd.split_once(' ') {
             Some((v, a)) => (v.to_string(), a.to_string()),
@@ -254,26 +548,27 @@ fn handle(stream: Box<dyn Stream>, sh: &Shared) -> Result<()> {
         match verb.as_str() {
             "PING" => replies.push("PONG".into()),
             "VERSION" => {
-                let (v, d) = db_version(&sh.current());
+                let (_, db) = sh.current();
+                let (v, d) = db_version(&db);
                 replies.push(format!("clamlite {}/{}/{}", env!("CARGO_PKG_VERSION"), v, d));
             }
             "VERSIONCOMMANDS" => {
-                let (v, d) = db_version(&sh.current());
+                let (_, db) = sh.current();
+                let (v, d) = db_version(&db);
                 replies.push(format!(
-                    "clamlite {}/{}/{}| COMMANDS: SCAN CONTSCAN MULTISCAN ALLMATCHSCAN INSTREAM PING VERSION RELOAD SHUTDOWN STATS IDSESSION END",
+                    "clamlite {}/{}/{}| COMMANDS: SCAN CONTSCAN MULTISCAN ALLMATCHSCAN INSTREAM FILDES PING VERSION RELOAD SHUTDOWN STATS IDSESSION END",
                     env!("CARGO_PKG_VERSION"),
                     v,
                     d
                 ));
             }
-            "RELOAD" => {
-                match sh.reload(true) {
-                    Ok(_) => replies.push("RELOADING".into()),
-                    Err(e) => replies.push(format!("RELOAD failed: {e} ERROR")),
-                }
-            }
+            "RELOAD" => match sh.reload(true) {
+                Ok(_) => replies.push("RELOADING".into()),
+                Err(e) => replies.push(format!("RELOAD failed: {e} ERROR")),
+            },
             "SHUTDOWN" => {
                 sh.shutdown.store(true, Ordering::SeqCst);
+                SIG_SHUTDOWN.store(true, Ordering::SeqCst);
                 if let Some(p) = &sh.cfg.unix_socket {
                     let _ = std::fs::remove_file(p);
                 }
@@ -281,12 +576,17 @@ fn handle(stream: Box<dyn Stream>, sh: &Shared) -> Result<()> {
                 std::process::exit(0);
             }
             "STATS" => {
+                let hits = sh.cache.hits.load(Ordering::Relaxed);
+                let misses = sh.cache.misses.load(Ordering::Relaxed);
                 replies.push(format!(
-                    "POOLS: 1\n\nSTATE: VALID PRIMARY\nTHREADS: max {}\nUPTIME: {}s\nSCANS: {}\nFOUND: {}\nMEMSTATS: {}\nEND",
+                    "POOLS: 1\n\nSTATE: VALID PRIMARY\nTHREADS: max {}\nUPTIME: {}s\nSCANS: {}\nFOUND: {}\nCACHE: entries {} hits {} misses {}\nMEMSTATS: {}\nEND",
                     sh.cfg.threads,
                     sh.started.elapsed().as_secs(),
                     sh.scans.load(Ordering::Relaxed),
                     sh.found.load(Ordering::Relaxed),
+                    sh.cache.len(),
+                    hits,
+                    misses,
                     crate::memstats()
                 ));
             }
@@ -296,33 +596,57 @@ fn handle(stream: Box<dyn Stream>, sh: &Shared) -> Result<()> {
                 req_id = 0;
             }
             "END" => return Ok(()),
-            "INSTREAM" => match read_instream(&mut r, sh)? {
+            "INSTREAM" => match read_instream(&mut stream, sh)? {
                 None => {
                     replies.push("INSTREAM size limit exceeded. ERROR".into());
                     close = true;
                 }
-                Some(d) => match scan_data(sh, &d) {
-                    Some(name) => replies.push(format!("stream: {name} FOUND")),
-                    None => replies.push("stream: OK".into()),
+                Some(d) => {
+                    let hits = scan_data_impl(sh, &d, false);
+                    if let Some(name) = hits.into_iter().next() {
+                        replies.push(format!("stream: {name} FOUND"));
+                    } else {
+                        replies.push("stream: OK".into());
+                    }
+                }
+            },
+            "FILDES" => match stream.unix_fd() {
+                None => replies.push("FILDES requires a Unix domain socket. ERROR".into()),
+                Some(sock_fd) => match recv_fd(sock_fd) {
+                    Err(e) => replies.push(format!("FILDES: {e} ERROR")),
+                    Ok(owned_fd) => {
+                        let raw = owned_fd.as_raw_fd();
+                        let file = File::from(owned_fd);
+                        match read_open_file_safe(file, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir) {
+                            Ok(d) => {
+                                let hits = scan_data_impl(sh, &d, false);
+                                if let Some(name) = hits.into_iter().next() {
+                                    replies.push(format!("fd[{raw}]: {name} FOUND"));
+                                } else {
+                                    replies.push(format!("fd[{raw}]: OK"));
+                                }
+                            }
+                            Err(e) => replies.push(format!("fd[{raw}]: {e} ERROR")),
+                        }
+                    }
                 },
             },
             "SCAN" | "CONTSCAN" | "MULTISCAN" | "ALLMATCHSCAN" if !arg.is_empty() => {
-                replies = scan_path(sh, Path::new(&arg), verb != "SCAN");
+                replies = scan_path(sh, Path::new(&arg), verb.as_str());
             }
             _ => {
                 replies.push("UNKNOWN COMMAND".into());
                 close = true;
             }
         }
-        let w = r.get_mut();
         for line in replies {
             if session {
-                write!(w, "{req_id}: ")?;
+                write!(stream, "{req_id}: ")?;
             }
-            w.write_all(line.as_bytes())?;
-            w.write_all(&[delim])?;
+            stream.write_all(line.as_bytes())?;
+            stream.write_all(&[delim])?;
         }
-        w.flush()?;
+        stream.flush()?;
         if close {
             return Ok(());
         }
@@ -330,13 +654,23 @@ fn handle(stream: Box<dyn Stream>, sh: &Shared) -> Result<()> {
 }
 
 pub fn serve(cfg: Config) -> Result<()> {
+    install_signals_and_harden();
     let db = Arc::new(Db::open(&cfg.db_path)?);
     let (v, d) = db_version(&db);
-    log(&format!("database {} loaded (version {v}, {d})", cfg.db_path.display()));
+    log(&format!("database {} loaded (version {v}, {d}); cache={} entries", cfg.db_path.display(), cfg.cache_size));
     let threads = cfg.threads.max(1);
-    let sh = Arc::new(Shared { cfg, db: RwLock::new(db), shutdown: AtomicBool::new(false), scans: AtomicU64::new(0), found: AtomicU64::new(0), started: Instant::now() });
+    let cache = ResultCache::new(cfg.cache_size);
+    let sh = Arc::new(Shared {
+        cfg,
+        db: RwLock::new((1, db)),
+        cache,
+        shutdown: AtomicBool::new(false),
+        scans: AtomicU64::new(0),
+        found: AtomicU64::new(0),
+        started: Instant::now(),
+    });
 
-    let (tx, rx) = mpsc::sync_channel::<Box<dyn Stream>>(threads * 4);
+    let (tx, rx) = mpsc::sync_channel::<ClientStream>(threads * 4);
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..threads {
         let rx = rx.clone();
@@ -352,13 +686,31 @@ pub fn serve(cfg: Config) -> Result<()> {
         });
     }
 
-    // database watcher: picks up a recompiled file without restarting
+    // Database watcher + SIGHUP/SIGTERM monitor
     {
         let sh = sh.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(sh.cfg.check_interval);
-            if let Err(e) = sh.reload(false) {
-                log(&format!("database check failed: {e:#}"));
+        std::thread::spawn(move || {
+            let mut last_check = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                if SIG_SHUTDOWN.load(Ordering::SeqCst) {
+                    if let Some(p) = &sh.cfg.unix_socket {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    log("shutting down cleanly");
+                    std::process::exit(0);
+                }
+                if SIG_RELOAD.swap(false, Ordering::SeqCst) {
+                    if let Err(e) = sh.reload(true) {
+                        log(&format!("SIGHUP reload failed: {e:#}"));
+                    }
+                    last_check = Instant::now();
+                } else if !sh.cfg.check_interval.is_zero() && last_check.elapsed() >= sh.cfg.check_interval {
+                    last_check = Instant::now();
+                    if let Err(e) = sh.reload(false) {
+                        log(&format!("database check failed: {e:#}"));
+                    }
+                }
             }
         });
     }
@@ -367,18 +719,24 @@ pub fn serve(cfg: Config) -> Result<()> {
     let timeout = sh.cfg.read_timeout;
     if let Some(p) = sh.cfg.unix_socket.clone() {
         if p.exists() {
-            if std::os::unix::net::UnixStream::connect(&p).is_ok() {
-                anyhow::bail!("{} is in use by another server", p.display());
+            if UnixStream::connect(&p).is_ok() {
+                bail!("{} is in use by another server", p.display());
             }
             std::fs::remove_file(&p)?;
         }
         let l = UnixListener::bind(&p).with_context(|| format!("binding {}", p.display()))?;
+        if let Some(mode) = sh.cfg.socket_mode {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("chmod {:o} {}", mode, p.display()))?;
+        }
         log(&format!("listening on {}", p.display()));
         let tx = tx.clone();
         handles.push(std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let _ = s.set_read_timeout(Some(timeout));
-                if tx.send(Box::new(s)).is_err() {
+                let _ = s.set_write_timeout(Some(timeout));
+                if tx.send(ClientStream::Unix(s)).is_err() {
                     return;
                 }
             }
@@ -391,15 +749,16 @@ pub fn serve(cfg: Config) -> Result<()> {
         handles.push(std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let _ = s.set_read_timeout(Some(timeout));
+                let _ = s.set_write_timeout(Some(timeout));
                 let _ = s.set_nodelay(true);
-                if tx.send(Box::new(s)).is_err() {
+                if tx.send(ClientStream::Tcp(s)).is_err() {
                     return;
                 }
             }
         }));
     }
     if handles.is_empty() {
-        anyhow::bail!("no listener configured (use --socket and/or --tcp)");
+        bail!("no listener configured (use --socket and/or --tcp)");
     }
     drop(tx);
     for h in handles {

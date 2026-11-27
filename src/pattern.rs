@@ -1,8 +1,8 @@
 //! ClamAV hex signature parsing, serialization and anchored matching.
 //!
-//! A signature is a list of elements. At compile time one 4-byte literal
-//! window ("anchor") is chosen per pattern; at scan time a hit on the anchor
-//! triggers verification of the remaining elements forward and backward.
+//! A signature is a list of elements. At compile time one literal window
+//! ("anchor": 4, 3, or 2 bytes) is chosen per pattern; at scan time a hit on
+//! the anchor triggers verification of the remaining elements forward and backward.
 
 use anyhow::{bail, Result};
 
@@ -84,7 +84,6 @@ pub fn parse(sig: &str) -> Result<Vec<Elem>> {
             }
             let (v, m) = parse_pair(c, s[i + 1])?;
             if m == 0 && vals.is_empty() {
-                // pure wildcard byte not attached to literal: express as skip
                 push_skip(&mut out, 1, 1);
             } else {
                 vals.push(v);
@@ -150,7 +149,6 @@ pub fn parse(sig: &str) -> Result<Vec<Elem>> {
         }
     }
     flush(&mut out, &mut vals, &mut masks);
-    // a trailing gap that may be empty never changes whether a pattern matches
     while matches!(out.last(), Some(Elem::Skip(0, _))) {
         out.pop();
     }
@@ -189,7 +187,6 @@ pub fn widen(elems: &[Elem]) -> Vec<Elem> {
             other => out.push(other.clone()),
         }
     }
-    // merge adjacent Bytes produced by negated-alt widening etc.
     let mut merged: Vec<Elem> = Vec::new();
     for e in out {
         if let (Some(Elem::Bytes(pv, pm)), Elem::Bytes(v, m)) = (merged.last_mut(), &e) {
@@ -273,52 +270,72 @@ pub enum EV<'a> {
     L,
 }
 
-pub fn decode(p: &[u8]) -> Vec<EV<'_>> {
-    let mut out = Vec::new();
+/// Safely decode a serialized program into `out` (reusing allocation).
+/// Returns false if the bytecode is malformed/truncated.
+pub fn decode_into<'a>(p: &'a [u8], out: &mut Vec<EV<'a>>) -> bool {
+    out.clear();
     let mut i = 0;
-    let u16at = |i: usize| u16::from_le_bytes([p[i], p[i + 1]]) as usize;
-    let u32at = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+    let u16at = |idx: usize| -> Option<usize> {
+        let s = p.get(idx..idx + 2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]) as usize)
+    };
+    let u32at = |idx: usize| -> Option<u32> {
+        let s = p.get(idx..idx + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
     while i < p.len() {
         match p[i] {
             1 => {
-                let n = u16at(i + 1);
-                let exact = p[i + 3] == 1;
-                let v = &p[i + 4..i + 4 + n];
+                let Some(n) = u16at(i + 1) else { return false };
+                let Some(&ex) = p.get(i + 3) else { return false };
+                let exact = ex == 1;
+                let Some(v) = p.get(i + 4..i + 4 + n) else { return false };
                 if exact {
                     out.push(EV::Bytes(v, None));
                     i += 4 + n;
                 } else {
-                    out.push(EV::Bytes(v, Some(&p[i + 4 + n..i + 4 + 2 * n])));
+                    let Some(m) = p.get(i + 4 + n..i + 4 + 2 * n) else { return false };
+                    out.push(EV::Bytes(v, Some(m)));
                     i += 4 + 2 * n;
                 }
             }
             2 => {
-                out.push(EV::Skip(u32at(i + 1), u32at(i + 5)));
+                let (Some(a), Some(b)) = (u32at(i + 1), u32at(i + 5)) else { return false };
+                out.push(EV::Skip(a, b));
                 i += 9;
             }
             3 => {
-                let neg = p[i + 1] == 1;
-                let cnt = u16at(i + 2);
+                let Some(&ng) = p.get(i + 1) else { return false };
+                let Some(cnt) = u16at(i + 2) else { return false };
                 let mut j = i + 4;
-                let mut alts = Vec::with_capacity(cnt);
+                let mut alts = Vec::with_capacity(cnt.min(64));
                 for _ in 0..cnt {
-                    let n = u16at(j);
-                    alts.push((&p[j + 2..j + 2 + n], &p[j + 2 + n..j + 2 + 2 * n]));
+                    let Some(n) = u16at(j) else { return false };
+                    let Some(v) = p.get(j + 2..j + 2 + n) else { return false };
+                    let Some(m) = p.get(j + 2 + n..j + 2 + 2 * n) else { return false };
+                    alts.push((v, m));
                     j += 2 + 2 * n;
                 }
-                out.push(EV::Alt(neg, alts));
+                out.push(EV::Alt(ng == 1, alts));
                 i = j;
             }
             4 => {
                 out.push(EV::B);
                 i += 1;
             }
-            _ => {
+            5 => {
                 out.push(EV::L);
                 i += 1;
             }
+            _ => return false,
         }
     }
+    true
+}
+
+pub fn decode(p: &[u8]) -> Vec<EV<'_>> {
+    let mut out = Vec::new();
+    decode_into(p, &mut out);
     out
 }
 
@@ -334,8 +351,8 @@ pub static LOWER: [u8; 256] = {
     t
 };
 
-#[inline]
-fn is_word(b: u8) -> bool {
+#[inline(always)]
+pub fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 
@@ -346,12 +363,13 @@ pub struct Matcher<'a> {
 }
 
 impl<'a> Matcher<'a> {
-    #[inline]
+    #[inline(always)]
     fn byte_eq(&self, b: u8, v: u8, m: u8) -> bool {
         let b = if self.nocase { LOWER[b as usize] } else { b };
         (b & m) == (v & m)
     }
 
+    #[inline]
     fn bytes_at(&self, pos: usize, v: &[u8], m: Option<&[u8]>) -> bool {
         if pos + v.len() > self.buf.len() {
             return false;
@@ -373,6 +391,7 @@ impl<'a> Matcher<'a> {
         pos == 0 || pos >= self.buf.len() || nl(self.buf[pos - 1]) || nl(self.buf[pos])
     }
 
+    #[inline(always)]
     fn tick(&mut self) -> bool {
         if self.budget == 0 {
             return false;
@@ -389,10 +408,6 @@ impl<'a> Matcher<'a> {
         if i == els.len() {
             return accept(pos);
         }
-        // Across an unbounded gap, the leftmost match of the following segment
-        // is always the best choice when another unbounded gap follows it:
-        // a later occurrence leaves strictly less room for the rest. Commit to
-        // it instead of backtracking over every occurrence.
         if let EV::Skip(_, UNBOUNDED) = els[i] {
             if let Some(j) = (i + 1..els.len()).find(|&k| matches!(els[k], EV::Skip(_, UNBOUNDED))) {
                 let mut seg_end = 0;
@@ -432,18 +447,45 @@ impl<'a> Matcher<'a> {
                 if pos + lo > self.buf.len() {
                     return false;
                 }
-                let maxpos = if *hi == UNBOUNDED { self.buf.len() } else { (pos + *hi as usize).min(self.buf.len()) };
+                let maxpos = if *hi == UNBOUNDED { self.buf.len() } else { pos.saturating_add(*hi as usize).min(self.buf.len()) };
                 let start = pos + lo;
-                // Fast path: next element is an exact literal; jump between its first-byte occurrences.
+                // Fast path: next element is an exact literal; use SIMD memmem / memchr.
                 if let Some(EV::Bytes(v, None)) = els.get(i + 1) {
-                    let first = v[0];
-                    let end = (maxpos + 1).min(self.buf.len());
-                    if start >= end {
+                    if v.is_empty() {
+                        return self.fwd(els, i + 1, start, accept);
+                    }
+                    let end = maxpos.saturating_add(v.len()).min(self.buf.len());
+                    if start + v.len() > end {
                         return false;
                     }
                     let hay = &self.buf[start..end];
+                    if !self.nocase && v.len() >= 2 {
+                        let finder = memchr::memmem::Finder::new(v);
+                        let mut cur = 0usize;
+                        while let Some(rel) = finder.find(&hay[cur..]) {
+                            let off = cur + rel;
+                            cur = off + 1;
+                            let p = start + off;
+                            if p > maxpos {
+                                break;
+                            }
+                            if !self.tick() {
+                                return false;
+                            }
+                            if self.fwd(els, i + 2, p + v.len(), accept) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    let first = v[0];
+                    let search_end = (maxpos + 1).min(self.buf.len());
+                    if start >= search_end {
+                        return false;
+                    }
+                    let hay1 = &self.buf[start..search_end];
                     if self.nocase && first.is_ascii_alphabetic() {
-                        for off in memchr::memchr2_iter(first, first.to_ascii_uppercase(), hay) {
+                        for off in memchr::memchr2_iter(first, first.to_ascii_uppercase(), hay1) {
                             if !self.tick() {
                                 return false;
                             }
@@ -452,7 +494,7 @@ impl<'a> Matcher<'a> {
                             }
                         }
                     } else {
-                        for off in memchr::memchr_iter(first, hay) {
+                        for off in memchr::memchr_iter(first, hay1) {
                             if !self.tick() {
                                 return false;
                             }
@@ -484,8 +526,6 @@ impl<'a> Matcher<'a> {
         if i == 0 {
             return accept(pos);
         }
-        // Mirror of the forward rule: commit to the nearest segment match
-        // before an unbounded gap when another unbounded gap precedes it.
         if let EV::Skip(_, UNBOUNDED) = els[i - 1] {
             if let Some(k) = (0..i - 1).rev().find(|&k| matches!(els[k], EV::Skip(_, UNBOUNDED))) {
                 let sub = &els[k + 1..];
@@ -526,11 +566,12 @@ impl<'a> Matcher<'a> {
                 if pos < lo {
                     return false;
                 }
-                let start = pos - lo; // largest end position for the previous element
+                let start = pos - lo;
                 let minpos = if *hi == UNBOUNDED { 0 } else { pos.saturating_sub(*hi as usize) };
                 if let Some(EV::Bytes(v, None)) = (i >= 2).then(|| &els[i - 2]) {
-                    // previous element must end at p; its last byte sits at p-1
-                    let last = *v.last().unwrap();
+                    let Some(&last) = v.last() else {
+                        return self.bwd(els, i - 1, start, accept);
+                    };
                     if start == 0 || minpos >= start {
                         if minpos == start {
                             return self.bwd(els, i - 1, start, accept);
@@ -538,32 +579,53 @@ impl<'a> Matcher<'a> {
                         return false;
                     }
                     let lo_idx = minpos.saturating_sub(1);
-                    let hay = &self.buf[lo_idx..start];
-                    let mut try_at = |me: &mut Self, off: usize| -> Option<bool> {
-                        if !me.tick() {
-                            return Some(false);
+                    let buf = self.buf;
+                    let hay = &buf[lo_idx..start];
+                    // Zero-allocation reverse search (no Vec collect!)
+                    if !self.nocase && v.len() >= 2 {
+                        let base = minpos.saturating_sub(v.len());
+                        let finder = memchr::memmem::FinderRev::new(v);
+                        let mut cur_end = start;
+                        while cur_end > base {
+                            let Some(off) = finder.rfind(&buf[base..cur_end]) else { break };
+                            let endp = base + off + v.len();
+                            if endp < minpos {
+                                break;
+                            }
+                            if !self.tick() {
+                                return false;
+                            }
+                            if self.bwd(els, i - 2, base + off, accept) {
+                                return true;
+                            }
+                            cur_end = endp - 1;
                         }
-                        let endp = lo_idx + off + 1;
-                        if endp < minpos {
-                            return None;
-                        }
-                        if me.bwd(els, i - 1, endp, accept) {
-                            return Some(true);
-                        }
-                        None
-                    };
+                        return false;
+                    }
                     if self.nocase && last.is_ascii_alphabetic() {
-                        let offs: Vec<usize> = memchr::memrchr2_iter(last, last.to_ascii_uppercase(), hay).collect();
-                        for off in offs {
-                            if let Some(r) = try_at(self, off) {
-                                return r;
+                        for off in memchr::memrchr2_iter(last, last.to_ascii_uppercase(), hay) {
+                            if !self.tick() {
+                                return false;
+                            }
+                            let endp = lo_idx + off + 1;
+                            if endp < minpos {
+                                break;
+                            }
+                            if self.bwd(els, i - 1, endp, accept) {
+                                return true;
                             }
                         }
                     } else {
-                        let offs: Vec<usize> = memchr::memrchr_iter(last, hay).collect();
-                        for off in offs {
-                            if let Some(r) = try_at(self, off) {
-                                return r;
+                        for off in memchr::memrchr_iter(last, hay) {
+                            if !self.tick() {
+                                return false;
+                            }
+                            let endp = lo_idx + off + 1;
+                            if endp < minpos {
+                                break;
+                            }
+                            if self.bwd(els, i - 1, endp, accept) {
+                                return true;
                             }
                         }
                     }
@@ -584,8 +646,8 @@ impl<'a> Matcher<'a> {
     }
 }
 
-/// Exact windows of `width` (3 or 4) bytes usable as anchors:
-/// (element index, byte offset, key). A 3-byte key has a zero top byte.
+/// Exact windows of `width` (1, 2, 3, or 4) bytes usable as anchors:
+/// (element index, byte offset, key). Unused top bytes are zero.
 pub fn anchor_windows(evs: &[EV], width: usize) -> Vec<(u16, u16, u32)> {
     let mut out = Vec::new();
     for (ei, e) in evs.iter().enumerate() {
@@ -605,15 +667,15 @@ pub fn anchor_windows(evs: &[EV], width: usize) -> Vec<(u16, u16, u32)> {
     out
 }
 
-/// Whether a pattern has an exact window of `width` bytes to anchor on.
-pub fn has_window(elems: &[Elem], width: usize) -> bool {
-    elems.iter().any(|e| match e {
-        Elem::Bytes(_, m) => m.windows(width).any(|w| w.iter().all(|&x| x == 0xFF)),
-        _ => false,
-    })
-}
-
-/// Whether a pattern can be anchored at all (3-byte anchors are the fallback).
-pub fn anchorable(elems: &[Elem]) -> bool {
-    has_window(elems, 3)
+/// Best exact literal window width (4, 3, 2, 1, or 0) available in `elems`.
+pub fn max_window_width(elems: &[Elem]) -> usize {
+    for w in [4usize, 3, 2, 1] {
+        if elems.iter().any(|e| match e {
+            Elem::Bytes(_, m) => m.windows(w).any(|win| win.iter().all(|&x| x == 0xFF)),
+            _ => false,
+        }) {
+            return w;
+        }
+    }
+    0
 }

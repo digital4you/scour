@@ -1,0 +1,15 @@
+# Example clamlite configuration (clamd.conf-compatible directives)
+DatabaseFile /var/lib/clamlite/sigs.cldb
+LocalSocket /run/clamlite/clamlite.sock
+LocalSocketMode 0666
+MaxThreads 4
+CacheSize 65536
+MaxFileSize 100M
+MaxScanSize 400M
+MaxRecursion 17
+MaxFiles 10000
+StreamMaxLength 100M
+SelfCheck 60
+ReadTimeout 120
+AlertEncrypted no
+AlertExceedsMax no

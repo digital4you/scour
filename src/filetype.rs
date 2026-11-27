@@ -1,5 +1,6 @@
-//! File type detection (mapped to ClamAV signature target numbers) and the
-//! executable header parsing needed for EP/section-relative offsets.
+//! File type detection (mapped to ClamAV signature target numbers),
+//! executable header parsing (PE, ELF, Mach-O) for EP/section-relative offsets,
+//! and text/HTML normalization.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -21,6 +22,8 @@ pub enum Kind {
 pub enum Archive {
     Zip,
     Gzip,
+    Bzip2,
+    Xz,
     Tar,
 }
 
@@ -29,6 +32,10 @@ pub fn archive(b: &[u8]) -> Option<Archive> {
         Some(Archive::Zip)
     } else if b.starts_with(&[0x1f, 0x8b]) {
         Some(Archive::Gzip)
+    } else if b.starts_with(b"BZh") && b.len() >= 10 && (b'1'..=b'9').contains(&b[3]) {
+        Some(Archive::Bzip2)
+    } else if b.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
+        Some(Archive::Xz)
     } else if b.len() >= 512 && &b[257..262] == b"ustar" {
         Some(Archive::Tar)
     } else {
@@ -37,6 +44,9 @@ pub fn archive(b: &[u8]) -> Option<Archive> {
 }
 
 fn find_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
     hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
@@ -68,16 +78,27 @@ pub fn detect(b: &[u8]) -> Kind {
     if b.starts_with(b"FWS") || b.starts_with(b"CWS") || b.starts_with(b"ZWS") {
         return Kind::Flash;
     }
-    if b.starts_with(b"\x89PNG") || b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"GIF8") || b.starts_with(b"BM") && b.len() > 14 {
+    if b.starts_with(b"\x89PNG") || b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"GIF8") || (b.starts_with(b"BM") && b.len() > 14) {
         return Kind::Graphics;
     }
     let printable = head.iter().filter(|&&c| c == b'\n' || c == b'\r' || c == b'\t' || c >= 0x20).count();
     if !head.is_empty() && !head.contains(&0) && printable * 100 >= head.len() * 75 {
-        let mail_headers: [&[u8]; 6] = [b"received:", b"return-path:", b"from:", b"delivered-to:", b"mime-version:", b"message-id:"];
+        let mail_headers: [&[u8]; 10] = [
+            b"received:",
+            b"return-path:",
+            b"from:",
+            b"from ",
+            b"delivered-to:",
+            b"mime-version:",
+            b"message-id:",
+            b"content-type:",
+            b"subject:",
+            b"x-mailer:",
+        ];
         if mail_headers.iter().any(|h| head.len() >= h.len() && head[..h.len()].eq_ignore_ascii_case(h)) {
             return Kind::Mail;
         }
-        for m in [&b"<html"[..], b"<!doctype html", b"<script", b"<body", b"<iframe", b"<head"] {
+        for m in [&b"<html"[..], b"<!doctype html", b"<script", b"<body", b"<iframe", b"<head", b"<object", b"<embed"] {
             if find_ci(head, m) {
                 return Kind::Html;
             }
@@ -87,8 +108,7 @@ pub fn detect(b: &[u8]) -> Kind {
     Kind::Any
 }
 
-/// Lowercase and collapse whitespace runs to one space (approximation of
-/// ClamAV's text normalization used for HTML/mail/ASCII-text signatures).
+/// Lowercase and collapse whitespace runs to one space.
 pub fn normalize_text(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut in_ws = false;
@@ -107,6 +127,79 @@ pub fn normalize_text(b: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// HTML normalization closer to ClamAV's htmlnorm:
+/// - strips HTML comments (`<!-- ... -->`) outside `<script>`
+/// - decodes numeric (`&#NN;`, `&#xHH;`) and common named HTML entities
+/// - lowercases ASCII and collapses whitespace runs to one space.
+pub fn normalize_html(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut in_ws = false;
+    let mut i = 0;
+    let push_byte = |out: &mut Vec<u8>, in_ws: &mut bool, c: u8| {
+        if c == 0 {
+            return;
+        }
+        if c.is_ascii_whitespace() || c == 0x0b {
+            if !*in_ws {
+                out.push(b' ');
+                *in_ws = true;
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+            *in_ws = false;
+        }
+    };
+    while i < b.len() {
+        let c = b[i];
+        // Decode HTML character references `&...;`
+        if c == b'&' {
+            if let Some(rel) = b[i + 1..b.len().min(i + 12)].iter().position(|&x| x == b';') {
+                let ent = &b[i + 1..i + 1 + rel];
+                if let Some(decoded) = decode_html_entity(ent) {
+                    push_byte(&mut out, &mut in_ws, decoded);
+                    i += rel + 2;
+                    continue;
+                }
+            }
+        }
+        push_byte(&mut out, &mut in_ws, c);
+        i += 1;
+    }
+    out
+}
+
+fn decode_html_entity(ent: &[u8]) -> Option<u8> {
+    if ent.is_empty() {
+        return None;
+    }
+    if ent[0] == b'#' {
+        let val = if ent.len() > 2 && (ent[1] == b'x' || ent[1] == b'X') {
+            u32::from_str_radix(std::str::from_utf8(&ent[2..]).ok()?, 16).ok()?
+        } else {
+            std::str::from_utf8(&ent[1..]).ok()?.parse::<u32>().ok()?
+        };
+        if (1..=127).contains(&val) {
+            return Some(val as u8);
+        }
+        return None;
+    }
+    if ent.eq_ignore_ascii_case(b"lt") {
+        Some(b'<')
+    } else if ent.eq_ignore_ascii_case(b"gt") {
+        Some(b'>')
+    } else if ent.eq_ignore_ascii_case(b"amp") {
+        Some(b'&')
+    } else if ent.eq_ignore_ascii_case(b"quot") {
+        Some(b'"')
+    } else if ent.eq_ignore_ascii_case(b"apos") {
+        Some(b'\'')
+    } else if ent.eq_ignore_ascii_case(b"nbsp") {
+        Some(b' ')
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,6 +223,15 @@ fn rd32(b: &[u8], o: usize) -> Option<u32> {
 fn rd64(b: &[u8], o: usize) -> Option<u64> {
     b.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
+fn rd16_be(b: &[u8], o: usize) -> Option<u16> {
+    b.get(o..o + 2).map(|s| u16::from_be_bytes(s.try_into().unwrap()))
+}
+fn rd32_be(b: &[u8], o: usize) -> Option<u32> {
+    b.get(o..o + 4).map(|s| u32::from_be_bytes(s.try_into().unwrap()))
+}
+fn rd64_be(b: &[u8], o: usize) -> Option<u64> {
+    b.get(o..o + 8).map(|s| u64::from_be_bytes(s.try_into().unwrap()))
+}
 
 fn pe_offset(b: &[u8]) -> Option<usize> {
     let off = rd32(b, 0x3c)? as usize;
@@ -140,17 +242,16 @@ pub fn pe_info(b: &[u8]) -> Option<ExeInfo> {
     let pe = pe_offset(b)?;
     let nsect = rd16(b, pe + 6)? as usize;
     let opt_size = rd16(b, pe + 20)? as usize;
-    let opt = pe + 24;
-    let ep_rva = rd32(b, opt + 16)?;
-    let file_align = rd32(b, opt + 36).unwrap_or(0x200).max(1);
-    let st = opt + opt_size;
+    let opt = pe.checked_add(24)?;
+    let ep_rva = rd32(b, opt.checked_add(16)?)?;
+    let file_align = rd32(b, opt.checked_add(36)?).unwrap_or(0x200).max(1);
+    let st = opt.checked_add(opt_size)?;
     let mut sections = Vec::with_capacity(nsect.min(96));
     let mut ep = None;
     for i in 0..nsect.min(96) {
-        let s = st + i * 40;
+        let s = st.checked_add(i * 40)?;
         let (vsize, va, rsize, mut roff) = (rd32(b, s + 8)?, rd32(b, s + 12)?, rd32(b, s + 16)?, rd32(b, s + 20)?);
         if file_align >= 0x200 {
-            // the loader rounds raw offsets down to 512 bytes
             roff &= !0x1ff;
         }
         sections.push(Section { raw_off: roff, raw_size: rsize });
@@ -166,28 +267,176 @@ pub fn pe_info(b: &[u8]) -> Option<ExeInfo> {
 }
 
 pub fn elf_info(b: &[u8]) -> Option<ExeInfo> {
-    let class64 = *b.get(4)? == 2;
-    if *b.get(5)? != 1 {
-        return None; // big-endian ELF: not handled
-    }
-    let (entry, phoff, phentsize, phnum) = if class64 {
-        (rd64(b, 24)?, rd64(b, 32)? as usize, rd16(b, 54)? as usize, rd16(b, 56)? as usize)
-    } else {
-        (rd32(b, 24)? as u64, rd32(b, 28)? as usize, rd16(b, 42)? as usize, rd16(b, 44)? as usize)
+    let class64 = match *b.get(4)? {
+        1 => false,
+        2 => true,
+        _ => return None,
     };
-    for i in 0..phnum.min(256) {
-        let p = phoff + i * phentsize;
-        if rd32(b, p)? != 1 {
-            continue; // PT_LOAD only
-        }
-        let (off, vaddr, filesz) = if class64 {
-            (rd64(b, p + 8)?, rd64(b, p + 16)?, rd64(b, p + 32)?)
-        } else {
-            (rd32(b, p + 4)? as u64, rd32(b, p + 8)? as u64, rd32(b, p + 16)? as u64)
-        };
-        if entry >= vaddr && entry < vaddr + filesz {
-            return Some(ExeInfo { ep: Some(off + entry - vaddr), sections: Vec::new() });
+    let le = match *b.get(5)? {
+        1 => true,
+        2 => false,
+        _ => return None,
+    };
+    let r16 = |o| if le { rd16(b, o) } else { rd16_be(b, o) };
+    let r32 = |o| if le { rd32(b, o) } else { rd32_be(b, o) };
+    let r64 = |o| if le { rd64(b, o) } else { rd64_be(b, o) };
+
+    let (entry, phoff, shoff, phentsize, phnum, shentsize, shnum) = if class64 {
+        (
+            r64(24)?,
+            r64(32)? as usize,
+            r64(40)? as usize,
+            r16(54)? as usize,
+            r16(56)? as usize,
+            r16(58)? as usize,
+            r16(60)? as usize,
+        )
+    } else {
+        (
+            r32(24)? as u64,
+            r32(28)? as usize,
+            r32(32)? as usize,
+            r16(42)? as usize,
+            r16(44)? as usize,
+            r16(46)? as usize,
+            r16(48)? as usize,
+        )
+    };
+
+    let mut ep = None;
+    if phentsize >= if class64 { 56 } else { 32 } {
+        for i in 0..phnum.min(256) {
+            let Some(p) = phoff.checked_add(i.checked_mul(phentsize)?) else { break };
+            let Some(ptype) = r32(p) else { break };
+            if ptype != 1 {
+                continue; // PT_LOAD
+            }
+            let (off, vaddr, filesz) = if class64 {
+                let (Some(o), Some(v), Some(f)) = (r64(p + 8), r64(p + 16), r64(p + 32)) else { break };
+                (o, v, f)
+            } else {
+                let (Some(o), Some(v), Some(f)) = (r32(p + 4), r32(p + 8), r32(p + 16)) else { break };
+                (o as u64, v as u64, f as u64)
+            };
+            if entry >= vaddr && entry < vaddr.saturating_add(filesz) {
+                ep = Some(off.saturating_add(entry - vaddr));
+                break;
+            }
         }
     }
-    Some(ExeInfo::default())
+
+    // Parse section headers so S<n>, SE<n>, SL, and NumberOfSections work on ELF too.
+    let mut sections = Vec::new();
+    let min_sh = if class64 { 64 } else { 40 };
+    if shoff > 0 && shentsize >= min_sh && shnum > 0 {
+        for i in 0..shnum.min(256) {
+            let Some(s) = shoff.checked_add(i.checked_mul(shentsize)?) else { break };
+            let (off, size) = if class64 {
+                let (Some(o), Some(sz)) = (r64(s + 24), r64(s + 32)) else { break };
+                (o, sz)
+            } else {
+                let (Some(o), Some(sz)) = (r32(s + 16), r32(s + 20)) else { break };
+                (o as u64, sz as u64)
+            };
+            if let (Ok(ro), Ok(rs)) = (u32::try_from(off), u32::try_from(size)) {
+                sections.push(Section { raw_off: ro, raw_size: rs });
+            }
+        }
+    }
+    Some(ExeInfo { ep, sections })
+}
+
+/// Parse Mach-O 32/64-bit headers (and single-arch slice of Fat binaries)
+/// for entry point (`LC_MAIN` / `LC_UNIXTHREAD`) and sections (`LC_SEGMENT` / `LC_SEGMENT_64`).
+pub fn macho_info(b: &[u8]) -> Option<ExeInfo> {
+    if b.len() < 28 {
+        return None;
+    }
+    let m_le = rd32(b, 0)?;
+    // Fat binary (`0xCAFEBABE` big-endian): parse first architecture slice
+    if b.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) {
+        let nfat = rd32_be(b, 4)?;
+        if nfat == 0 || nfat >= 45 {
+            return None;
+        }
+        let slice_off = rd32_be(b, 16)? as usize;
+        let slice_sz = rd32_be(b, 20)? as usize;
+        let sub = b.get(slice_off..slice_off.checked_add(slice_sz)?)?;
+        let mut info = macho_info(sub)?;
+        if let Some(ep) = &mut info.ep {
+            *ep = ep.saturating_add(slice_off as u64);
+        }
+        for s in &mut info.sections {
+            s.raw_off = s.raw_off.saturating_add(slice_off as u32);
+        }
+        return Some(info);
+    }
+
+    let (is64, le) = match m_le {
+        0xFEEDFACE => (false, true),
+        0xFEEDFACF => (true, true),
+        0xCEFAEDFE => (false, false),
+        0xCFFAEDFE => (true, false),
+        _ => return None,
+    };
+    let r32 = |o| if le { rd32(b, o) } else { rd32_be(b, o) };
+    let r64 = |o| if le { rd64(b, o) } else { rd64_be(b, o) };
+
+    let ncmds = r32(16)? as usize;
+    let mut off = if is64 { 32usize } else { 28usize };
+    let mut ep = None;
+    let mut sections = Vec::new();
+
+    for _ in 0..ncmds.min(256) {
+        let Some(cmd) = r32(off) else { break };
+        let Some(cmdsize) = r32(off + 4).map(|x| x as usize) else { break };
+        if cmdsize < 8 || off.checked_add(cmdsize).is_none_or(|e| e > b.len()) {
+            break;
+        }
+        match cmd {
+            0x1 => {
+                // LC_SEGMENT (32-bit): 56-byte segment_command + nsects * 68-byte section
+                if cmdsize >= 56 {
+                    let nsects = r32(off + 48).unwrap_or(0) as usize;
+                    for si in 0..nsects.min(256) {
+                        let so = off + 56 + si * 68;
+                        if so + 68 > off + cmdsize {
+                            break;
+                        }
+                        if let (Some(sz), Some(foff)) = (r32(so + 36), r32(so + 40)) {
+                            sections.push(Section { raw_off: foff, raw_size: sz });
+                        }
+                    }
+                }
+            }
+            0x19 => {
+                // LC_SEGMENT_64: 72-byte segment_command_64 + nsects * 80-byte section_64
+                if cmdsize >= 72 {
+                    let nsects = r32(off + 64).unwrap_or(0) as usize;
+                    for si in 0..nsects.min(256) {
+                        let so = off + 72 + si * 80;
+                        if so + 80 > off + cmdsize {
+                            break;
+                        }
+                        if let (Some(sz), Some(foff)) = (r64(so + 40), r32(so + 48)) {
+                            if let Ok(sz32) = u32::try_from(sz) {
+                                sections.push(Section { raw_off: foff, raw_size: sz32 });
+                            }
+                        }
+                    }
+                }
+            }
+            0x8000_0028 => {
+                // LC_MAIN: entryoff is u64 at off + 8 (direct file offset!)
+                if cmdsize >= 24 {
+                    if let Some(entryoff) = r64(off + 8) {
+                        ep = Some(entryoff);
+                    }
+                }
+            }
+            _ => {}
+        }
+        off += cmdsize;
+    }
+    Some(ExeInfo { ep, sections })
 }

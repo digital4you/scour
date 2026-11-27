@@ -61,6 +61,8 @@ pub struct Config {
     pub unix_socket: Option<PathBuf>,
     pub socket_mode: Option<u32>,
     pub tcp: Option<String>,
+    pub http: Option<String>,
+    pub http_api_key: Option<String>,
     pub threads: usize,
     pub limits: Limits,
     pub stream_max: u64,
@@ -70,26 +72,27 @@ pub struct Config {
     pub cache_size: usize,
 }
 
-struct Shared {
-    cfg: Config,
-    db: RwLock<(u64, Arc<Db>)>,
-    cache: ResultCache,
-    shutdown: AtomicBool,
-    scans: AtomicU64,
-    found: AtomicU64,
-    started: Instant,
+pub(crate) struct Shared {
+    pub cfg: Config,
+    pub db: RwLock<(u64, Arc<Db>)>,
+    pub cache: ResultCache,
+    pub shutdown: AtomicBool,
+    pub scans: AtomicU64,
+    pub found: AtomicU64,
+    pub started: Instant,
 }
 
 enum ClientStream {
     Unix(UnixStream),
     Tcp(TcpStream),
+    Http(TcpStream),
 }
 
 impl Read for ClientStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             ClientStream::Unix(s) => s.read(buf),
-            ClientStream::Tcp(s) => s.read(buf),
+            ClientStream::Tcp(s) | ClientStream::Http(s) => s.read(buf),
         }
     }
 }
@@ -98,13 +101,13 @@ impl Write for ClientStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             ClientStream::Unix(s) => s.write(buf),
-            ClientStream::Tcp(s) => s.write(buf),
+            ClientStream::Tcp(s) | ClientStream::Http(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             ClientStream::Unix(s) => s.flush(),
-            ClientStream::Tcp(s) => s.flush(),
+            ClientStream::Tcp(s) | ClientStream::Http(s) => s.flush(),
         }
     }
 }
@@ -113,7 +116,7 @@ impl ClientStream {
     fn unix_fd(&self) -> Option<RawFd> {
         match self {
             ClientStream::Unix(s) => Some(s.as_raw_fd()),
-            ClientStream::Tcp(_) => None,
+            ClientStream::Tcp(_) | ClientStream::Http(_) => None,
         }
     }
 }
@@ -122,7 +125,7 @@ fn log(msg: &str) {
     eprintln!("clamlite: {msg}");
 }
 
-fn db_version(db: &Db) -> (String, String) {
+pub(crate) fn db_version(db: &Db) -> (String, String) {
     let mut best = ("0".to_string(), String::new());
     for line in db.meta().lines() {
         let f: Vec<&str> = line.splitn(3, ':').collect();
@@ -134,11 +137,11 @@ fn db_version(db: &Db) -> (String, String) {
 }
 
 impl Shared {
-    fn current(&self) -> (u64, Arc<Db>) {
+    pub(crate) fn current(&self) -> (u64, Arc<Db>) {
         self.db.read().unwrap().clone()
     }
 
-    fn reload(&self, force: bool) -> Result<bool> {
+    pub(crate) fn reload(&self, force: bool) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
         let md = std::fs::metadata(&self.cfg.db_path)?;
         let id = (md.dev(), md.ino(), md.mtime());
@@ -322,34 +325,23 @@ pub fn tempfile(dir: &Path) -> Result<File> {
     bail!("could not create temp file")
 }
 
-fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
-    if matches!(data, Data::TooLarge) {
-        sh.scans.fetch_add(1, Ordering::Relaxed);
-        if sh.cfg.limits.alert_exceeds_max {
-            sh.found.fetch_add(1, Ordering::Relaxed);
-            return vec!["Heuristics.Limits.Exceeded.MaxFileSize".to_string()];
-        }
-        return Vec::new();
-    }
-    let slice = data.as_slice();
+pub(crate) fn scan_slice_detailed(sh: &Shared, slice: &[u8], allmatch: bool) -> (Vec<String>, String, bool) {
     let (db_gen, db) = sh.current();
-    let hash = if sh.cache.is_enabled() {
-        let h = ResultCache::hash_data(slice);
+    let h = ResultCache::hash_data(slice);
+    let hex_hash = crate::cvd::hex(&h);
+    if sh.cache.is_enabled() {
         if let Some(hit) = sh.cache.get(db_gen, allmatch, slice.len() as u64, h) {
             sh.scans.fetch_add(1, Ordering::Relaxed);
-            return match hit {
+            let v = match hit {
                 CachedResult::Clean => Vec::new(),
                 CachedResult::Infected(v) => {
                     sh.found.fetch_add(1, Ordering::Relaxed);
                     v
                 }
             };
+            return (v, hex_hash, true);
         }
-        Some(h)
-    } else {
-        None
-    };
-
+    }
     let mut scanner = Scanner::new(&db, &sh.cfg.limits);
     let matches = if allmatch {
         scanner.scan_all(slice)
@@ -360,7 +352,7 @@ fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
     if !matches.is_empty() {
         sh.found.fetch_add(1, Ordering::Relaxed);
     }
-    if let Some(h) = hash {
+    if sh.cache.is_enabled() {
         let cv = if matches.is_empty() {
             CachedResult::Clean
         } else {
@@ -368,7 +360,19 @@ fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
         };
         sh.cache.insert(db_gen, allmatch, slice.len() as u64, h, cv);
     }
-    matches
+    (matches, hex_hash, false)
+}
+
+fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
+    if matches!(data, Data::TooLarge) {
+        sh.scans.fetch_add(1, Ordering::Relaxed);
+        if sh.cfg.limits.alert_exceeds_max {
+            sh.found.fetch_add(1, Ordering::Relaxed);
+            return vec!["Heuristics.Limits.Exceeded.MaxFileSize".to_string()];
+        }
+        return Vec::new();
+    }
+    scan_slice_detailed(sh, data.as_slice(), allmatch).0
 }
 
 fn collect_files(path: &Path) -> (Vec<PathBuf>, Vec<String>) {
@@ -680,7 +684,11 @@ pub fn serve(cfg: Config) -> Result<()> {
                 Ok(s) => s,
                 Err(_) => return,
             };
-            if let Err(e) = handle(s, &sh) {
+            let res = match s {
+                ClientStream::Http(ts) => crate::http::handle_http(ts, &sh),
+                other => handle(other, &sh),
+            };
+            if let Err(e) = res {
                 log(&format!("connection error: {e:#}"));
             }
         });
@@ -757,8 +765,23 @@ pub fn serve(cfg: Config) -> Result<()> {
             }
         }));
     }
+    if let Some(addr) = sh.cfg.http.clone() {
+        let l = TcpListener::bind(&addr).with_context(|| format!("binding http {addr}"))?;
+        log(&format!("listening on http {addr}"));
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let _ = s.set_read_timeout(Some(timeout));
+                let _ = s.set_write_timeout(Some(timeout));
+                let _ = s.set_nodelay(true);
+                if tx.send(ClientStream::Http(s)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
     if handles.is_empty() {
-        bail!("no listener configured (use --socket and/or --tcp)");
+        bail!("no listener configured (use --socket, --tcp, and/or --http)");
     }
     drop(tx);
     for h in handles {

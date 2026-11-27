@@ -5,11 +5,14 @@ mod cvd;
 mod db;
 mod engine;
 mod filetype;
+mod http;
+mod img;
 mod mime;
 mod ole2;
 mod pattern;
 mod pdf;
 mod server;
+mod yara;
 #[cfg(test)]
 mod tests;
 
@@ -23,9 +26,10 @@ const USAGE: &str = "\
 clamlite: fast, low-memory, memory-safe virus scanner using ClamAV signatures
 
 USAGE:
-  clamlite compile -o OUT.cldb DBDIR|FILE...
-      Compile ClamAV databases (.cvd/.cld/.ndb/.ldb/.hdb/...) into one file.
-      Run it after each freshclam update (freshclam's OnUpdateExecute).
+  clamlite compile -o OUT.cldb [--include-pua] DBDIR|FILE...
+      Compile ClamAV databases (.cvd/.cld/.ndb/.ldb/.hdb/.idb/...), YARA rules
+      (.yar/.yara), and hash feeds (.sha256/.md5/.sha1/.csv) into one file.
+      --include-pua          include Potentially Unwanted Application (.pua) rules
 
   clamlite scan --db FILE.cldb [OPTIONS] [LIMITS] PATH...
       Scan files or directories and print results.
@@ -33,13 +37,15 @@ USAGE:
       --allmatch             report all matching signatures per file
       --quiet                only print infected files and errors
 
-  clamlite serve [--config FILE] [--db FILE.cldb] [--socket PATH] [--tcp ADDR] [OPTIONS]
-      Run a clamd-compatible daemon (supports FILDES, INSTREAM, SCAN, MULTISCAN, ALLMATCHSCAN...).
+  clamlite serve [--config FILE] [--db FILE.cldb] [--socket PATH] [--tcp ADDR] [--http ADDR] [OPTIONS]
+      Run a clamd-compatible daemon and/or HTTP/1.1 REST API.
       --config FILE          clamd.conf-compatible configuration file
       --socket-mode OCTAL    Unix socket permissions (e.g. 0666)
+      --http ADDR            listen for HTTP/1.1 API requests (e.g. 127.0.0.1:8080)
+      --api-key KEY          require Authorization: Bearer KEY or X-API-Key on HTTP API
       --threads N            worker threads (default: CPU count)
       --cache-size N         BLAKE3 result cache entries (default 65536, 0 to disable)
-      --stream-max-length N  INSTREAM size limit in bytes (default 100M)
+      --stream-max-length N  INSTREAM / HTTP upload size limit in bytes (default 100M)
       --tmpdir DIR           where large files/streams are spilled (default $TMPDIR or /var/tmp)
       --check-interval S     seconds between database file checks (default 60, 0 to disable)
       --read-timeout S       socket read/write timeout (default 120)
@@ -103,12 +109,13 @@ fn run() -> Result<()> {
     match cmd.as_str() {
         "compile" => {
             let out = args.take("-o").context("missing -o OUT")?;
+            let include_pua = args.has("--include-pua");
             if args.0.is_empty() {
                 bail!("no input databases given");
             }
             let t = Instant::now();
             let inputs: Vec<PathBuf> = args.0.iter().map(PathBuf::from).collect();
-            compile::compile(&inputs, &PathBuf::from(out))?;
+            compile::compile_with_opts(&inputs, &PathBuf::from(out), compile::CompileOptions { include_pua })?;
             eprintln!("Compile took {:.1}s; peak memory {}", t.elapsed().as_secs_f64(), memstats());
         }
         "scan" => {
@@ -263,6 +270,8 @@ fn run() -> Result<()> {
                     format!("{host}:{port}")
                 })
             });
+            let http = args.take("--http").or(fcfg.http_addr);
+            let http_api_key = args.take("--api-key").or(fcfg.http_api_key);
             let threads = match args.take("--threads") {
                 Some(v) => v.parse()?,
                 None => fcfg.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)),
@@ -302,6 +311,8 @@ fn run() -> Result<()> {
                 unix_socket,
                 socket_mode,
                 tcp,
+                http,
+                http_api_key,
                 threads,
                 limits,
                 stream_max,

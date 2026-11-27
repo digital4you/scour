@@ -12,6 +12,8 @@ pub struct FileConfig {
     pub socket_mode: Option<u32>,
     pub tcp_addr: Option<String>,
     pub tcp_port: Option<u16>,
+    pub http_addr: Option<String>,
+    pub http_api_key: Option<String>,
     pub threads: Option<usize>,
     pub stream_max: Option<u64>,
     pub tmpdir: Option<PathBuf>,
@@ -60,6 +62,8 @@ pub fn load_config(path: &Path) -> Result<FileConfig> {
             }
             "TCPAddr" => cfg.tcp_addr = Some(val.to_string()),
             "TCPSocket" => cfg.tcp_port = Some(val.parse().context("bad TCPSocket")?),
+            "HttpAddr" => cfg.http_addr = Some(val.to_string()),
+            "HttpApiKey" => cfg.http_api_key = Some(val.to_string()),
             "MaxThreads" => cfg.threads = Some(val.parse().context("bad MaxThreads")?),
             "StreamMaxLength" => cfg.stream_max = Some(parse_size(val)?),
             "TemporaryDirectory" => cfg.tmpdir = Some(PathBuf::from(val)),

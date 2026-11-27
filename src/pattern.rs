@@ -137,8 +137,11 @@ pub fn parse(sig: &str) -> Result<Vec<Elem>> {
                             }
                             alts.push(parse_hex_run(part)?);
                         }
-                        if neg && alts.iter().any(|(v, _)| v.len() != 1) {
-                            bail!("unsupported negated alternative");
+                        if neg {
+                            let len = alts.first().map_or(0, |(v, _)| v.len());
+                            if len == 0 || alts.iter().any(|(v, _)| v.len() != len) {
+                                bail!("unsupported negated alternative");
+                            }
                         }
                         out.push(Elem::Alt(neg, alts));
                     }
@@ -180,8 +183,7 @@ pub fn widen(elems: &[Elem]) -> Vec<Elem> {
             }
             Elem::Skip(a, b) => out.push(Elem::Skip(a.saturating_mul(2), if *b == UNBOUNDED { UNBOUNDED } else { b.saturating_mul(2) })),
             Elem::Alt(true, alts) => {
-                out.push(Elem::Alt(true, alts.clone()));
-                out.push(Elem::Bytes(vec![0], vec![0xFF]));
+                out.push(Elem::Alt(true, alts.iter().map(|(v, m)| w(v, m)).collect()));
             }
             Elem::Alt(false, alts) => out.push(Elem::Alt(false, alts.iter().map(|(v, m)| w(v, m)).collect())),
             other => out.push(other.clone()),
@@ -370,7 +372,7 @@ impl<'a> Matcher<'a> {
     }
 
     #[inline]
-    fn bytes_at(&self, pos: usize, v: &[u8], m: Option<&[u8]>) -> bool {
+    pub fn bytes_at(&self, pos: usize, v: &[u8], m: Option<&[u8]>) -> bool {
         if pos + v.len() > self.buf.len() {
             return false;
         }
@@ -426,14 +428,14 @@ impl<'a> Matcher<'a> {
             EV::L => self.boundary_l(pos) && self.fwd(els, i + 1, pos, accept),
             EV::Alt(neg, alts) => {
                 if *neg {
-                    if pos >= self.buf.len() {
+                    let len = alts.first().map_or(0, |(v, _)| v.len());
+                    if len == 0 || pos + len > self.buf.len() {
                         return false;
                     }
-                    let b = self.buf[pos];
-                    if alts.iter().any(|(v, m)| self.byte_eq(b, v[0], m[0])) {
+                    if alts.iter().any(|(v, m)| self.bytes_at(pos, v, Some(m))) {
                         return false;
                     }
-                    return self.fwd(els, i + 1, pos + 1, accept);
+                    return self.fwd(els, i + 1, pos + len, accept);
                 }
                 for (v, m) in alts {
                     if self.bytes_at(pos, v, Some(m)) && self.fwd(els, i + 1, pos + v.len(), accept) {
@@ -545,14 +547,14 @@ impl<'a> Matcher<'a> {
             EV::L => self.boundary_l(pos) && self.bwd(els, i - 1, pos, accept),
             EV::Alt(neg, alts) => {
                 if *neg {
-                    if pos == 0 {
+                    let len = alts.first().map_or(0, |(v, _)| v.len());
+                    if len == 0 || pos < len {
                         return false;
                     }
-                    let b = self.buf[pos - 1];
-                    if alts.iter().any(|(v, m)| self.byte_eq(b, v[0], m[0])) {
+                    if alts.iter().any(|(v, m)| self.bytes_at(pos - len, v, Some(m))) {
                         return false;
                     }
-                    return self.bwd(els, i - 1, pos - 1, accept);
+                    return self.bwd(els, i - 1, pos - len, accept);
                 }
                 for (v, m) in alts {
                     if pos >= v.len() && self.bytes_at(pos - v.len(), v, Some(m)) && self.bwd(els, i - 1, pos - v.len(), accept) {

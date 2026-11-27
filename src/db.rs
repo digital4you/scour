@@ -1,10 +1,11 @@
-//! Compiled signature database: a single file, memory-mapped read-only.
+//! Compiled signature database (v6): a single file, memory-mapped read-only.
 //!
 //! Layout: 8-byte magic, section count, then a directory of (id, offset, length).
 //! All integers are little-endian; sections are 8-byte aligned so u32/u64 arrays
 //! can be read in place without copying.
 
 use anyhow::{bail, Context, Result};
+use fancy_regex::{Regex as FancyRegex, RegexBuilder as FancyBuilder};
 use memmap2::Mmap;
 use regex::bytes::{Regex, RegexBuilder};
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use std::sync::{Arc, RwLock};
 #[cfg(not(target_endian = "little"))]
 compile_error!("clamlite reads its database in place and requires a little-endian CPU");
 
-pub const MAGIC: &[u8; 8] = b"CLDB\x05\0\0\0";
+pub const MAGIC: &[u8; 8] = b"CLDB\x06\0\0\0";
 
 pub const SEC_META: u32 = 1;
 pub const SEC_NAMES: u32 = 2;
@@ -28,13 +29,19 @@ pub const SEC_EXPRS: u32 = 8;
 pub const SEC_SIG_SUBS: u32 = 9;
 pub const SEC_PCRES: u32 = 10;
 pub const SEC_PCRE_DATA: u32 = 11;
+/// Sorted 64-bit fuzzy image hashes: `[hash_lo: u32, hash_hi: u32, sig_id: u32, 0]` (16 bytes each).
+pub const SEC_FUZZY_IMG: u32 = 12;
+/// PE `.idb` icon database: `[group1_hash: u32, group2_hash: u32, sig_62: [u8; 62], pad: [u8; 2]]` (72 bytes each).
+pub const SEC_ICONS: u32 = 13;
+/// Unanchorable fallback LDBs (small list): `[target: u32, sig_id: u32]` (8 bytes each).
+pub const SEC_FALLBACK_LDB: u32 = 14;
+/// Byte-compare subsignatures (`0(>>26#ib2#>512)`): 24 bytes each.
+pub const SEC_BYTECMP: u32 = 15;
 /// Hash tables: SEC_HASH + kind * 3 + algo (16..25).
 pub const SEC_HASH: u32 = 16;
-/// 4-byte anchor tables (64-bit word-blocked 3-bit Bloom filter, nocase folded in):
-/// SEC_ANCHOR + target (32..45).
+/// 4-byte anchor tables (64-bit word-blocked 3-bit Bloom filter, nocase folded in): SEC_ANCHOR + target (32..45).
 pub const SEC_ANCHOR: u32 = 32;
-/// Short (2-byte and 3-byte) unified anchor tables (direct 8 KiB u16 bitmap):
-/// SEC_SHORT + target (48..61).
+/// Short (2-byte and 3-byte) unified anchor tables (direct 8 KiB u16 bitmap): SEC_SHORT + target (48..61).
 pub const SEC_SHORT: u32 = 48;
 /// Narrow fixed-offset trigger lists: SEC_FIXED + target (64..77).
 pub const SEC_FIXED: u32 = 64;
@@ -49,9 +56,11 @@ pub const HA_SHA256: u32 = 2;
 pub const HASH_LEN: [usize; 3] = [16, 20, 32];
 
 pub const SIG_SIZE: usize = 20;
-pub const CONS_SIZE: usize = 28;
+pub const CONS_SIZE: usize = 40;
 pub const SUBPAT_SIZE: usize = 32;
 pub const PCRE_SIZE: usize = 28;
+pub const ICON_REC_SIZE: usize = 72;
+pub const BYTECMP_SIZE: usize = 24;
 
 pub const KIND_NDB: u8 = 0;
 pub const KIND_LDB: u8 = 1;
@@ -59,12 +68,15 @@ pub const KIND_LDB: u8 = 1;
 pub const SUB_HEX1: u32 = 0;
 pub const SUB_HEX2: u32 = 1;
 pub const SUB_PCRE: u32 = 2;
+pub const SUB_BYTECMP: u32 = 3;
 
 pub const PCRE_I: u8 = 1 << 0;
 pub const PCRE_S: u8 = 1 << 1;
 pub const PCRE_M: u8 = 1 << 2;
 pub const PCRE_G: u8 = 1 << 3;
 pub const PCRE_U: u8 = 1 << 4;
+pub const PCRE_FANCY: u8 = 1 << 5;
+pub const PCRE_ROLLING: u8 = 1 << 6;
 
 pub const OFF_ANY: u8 = 0;
 pub const OFF_ABS: u8 = 1;
@@ -73,15 +85,14 @@ pub const OFF_EP: u8 = 3;
 pub const OFF_SEC: u8 = 4;
 pub const OFF_SL: u8 = 5;
 pub const OFF_SE: u8 = 6;
+pub const OFF_VI: u8 = 7;
 
 pub const SP_NOCASE: u8 = 1;
 pub const SP_FULLWORD: u8 = 2;
 pub const SP_WIDE: u8 = 4;
 
-/// Flag packed into bit 23 of anchor entry[1] (`rec_id` uses bits 0..23, `conf_rel` uses bits 24..32).
 pub const ENT_NOCASE_BIT: u32 = 1 << 23;
 pub const ENT_RECID_MASK: u32 = (1 << 23) - 1;
-/// For `SEC_SHORT` entries: bit 31 of `ent[0]` indicates a 2-byte key (match `k & 0xFFFF`), else 3-byte (`k & 0xFFFFFF`).
 pub const SHORT_IS2_BIT: u32 = 1 << 31;
 
 pub const CONT_NONE: u32 = 0;
@@ -100,11 +111,26 @@ pub const CONT_RAR: u32 = 13;
 pub const CONT_7Z: u32 = 14;
 pub const CONT_XML_WORD: u32 = 15;
 pub const CONT_XML_XL: u32 = 16;
+pub const CONT_RTF: u32 = 17;
+pub const CONT_MSEXE: u32 = 18;
+pub const CONT_DMG: u32 = 19;
+pub const CONT_AUTOIT: u32 = 20;
+pub const CONT_NULSFT: u32 = 21;
 
 pub const EX_SUB: u8 = 1;
 pub const EX_AND: u8 = 2;
 pub const EX_OR: u8 = 3;
 pub const EX_CMP: u8 = 4;
+
+/// Deterministic 32-bit FNV-1a hash (non-zero) for IconGroup1 / IconGroup2 names.
+pub fn fnv1a_32(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in s.as_bytes() {
+        h ^= b.to_ascii_uppercase() as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == 0 { 1 } else { h }
+}
 
 #[inline(always)]
 pub fn mix32(mut h: u32) -> u32 {
@@ -116,7 +142,6 @@ pub fn mix32(mut h: u32) -> u32 {
     h
 }
 
-/// Compute the 3-bit mask inside a 64-bit Bloom word from `h = mix32(key)`.
 #[inline(always)]
 pub fn bloom_word_mask(h: u32) -> u64 {
     let b0 = h & 63;
@@ -135,21 +160,23 @@ pub fn rd16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
 }
 
+#[inline(always)]
+pub fn rd64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
 fn as_u32s(b: &[u8]) -> &[u32] {
-    // SAFETY: sections are 8-byte aligned within a page-aligned mapping.
     let (pre, mid, _) = unsafe { b.align_to::<u32>() };
     debug_assert!(pre.is_empty(), "misaligned u32 section");
     mid
 }
 
 fn as_u64s(b: &[u8]) -> &[u64] {
-    // SAFETY: sections are 8-byte aligned within a page-aligned mapping.
     let (pre, mid, _) = unsafe { b.align_to::<u64>() };
     debug_assert!(pre.is_empty(), "misaligned u64 section");
     mid
 }
 
-/// Branchless SWAR ASCII lowercase for 4 bytes packed in a u32.
 #[inline(always)]
 pub fn swar_lower4(v: u32) -> u32 {
     let low = v & 0x7F7F_7F7F;
@@ -176,6 +203,9 @@ pub struct Cons {
     pub ep: (u32, u32),
     pub nsect: (u32, u32),
     pub container: u32,
+    pub handler_type: u32, // 0 = any, else Kind as u32 + 1
+    pub icon_group1: u32,  // 0 = any, else fnv1a_32(group1)
+    pub icon_group2: u32,  // 0 = any, else fnv1a_32(group2)
 }
 
 #[derive(Clone, Copy)]
@@ -200,6 +230,7 @@ pub enum SigSub {
     Hex1(u32),
     Hex2(u32, u32),
     Pcre(u32),
+    ByteCmp(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -214,6 +245,21 @@ impl PcreRec<'_> {
     pub fn off_a(&self) -> i64 { rd32(self.0, 16) as i32 as i64 }
     pub fn off_b(&self) -> u64 { rd32(self.0, 20) as u64 }
     pub fn off_sec(&self) -> u8 { self.0[24] }
+}
+
+#[derive(Clone, Copy)]
+pub struct ByteCmpRec {
+    pub trig_sub: u8,
+    pub nbytes: u8,
+    pub big_endian: bool,
+    pub op: u8,
+    pub rel_off: i32,
+    pub val: i64,
+}
+
+pub enum CompiledRegex {
+    Fast(Regex),
+    Fancy(FancyRegex),
 }
 
 pub struct HashTable<'a> {
@@ -261,8 +307,6 @@ impl<'a> HashTable<'a> {
     }
 }
 
-/// 4-byte anchor table backed by a 64-bit word-blocked 3-bit Bloom filter.
-/// 1 memory load per byte, ~0.07% false positive rate!
 #[derive(Clone, Copy)]
 pub struct AnchorTable<'a> {
     pub word_shift: u32,
@@ -310,7 +354,6 @@ impl<'a> AnchorTable<'a> {
     }
 }
 
-/// Unified 2-byte + 3-byte anchor table backed by a direct 8 KiB (65536-bit) u16 prefix bitmap.
 #[derive(Clone, Copy)]
 pub struct ShortTable<'a> {
     pub bk_shift: u32,
@@ -341,10 +384,8 @@ impl<'a> ShortTable<'a> {
                 if (ek & 0xFFFF) != k16 as u32 {
                     continue;
                 }
-            } else {
-                if !full3 || (ek & 0x00FF_FFFF) != k3 {
-                    continue;
-                }
+            } else if !full3 || (ek & 0x00FF_FFFF) != k3 {
+                continue;
             }
             let mask = ent[3];
             if mask != 0 {
@@ -365,26 +406,8 @@ impl<'a> ShortTable<'a> {
     }
 }
 
-/// Fixed-offset trigger table for a target: small list of `[spid, off_a_bits, ...]`
-/// grouped by `off_kind` with 1-byte/2-byte prefix filter for O(1) checks at file offsets!
-/// Actually stored as sorted `(off_kind, off_sec, first_byte, spid)` or direct indexed buckets by `off_kind`!
-/// Layout: `[off_kind_starts: 7 * u32]` (offsets into `items`, 28 bytes + 4 pad = 32 bytes),
-/// followed by `items`: `[spid: u32, key: u32, key_mask: u32, anchor_shift: u32]` (16 bytes each).
-///Wait: even simpler! Every fixed-offset entry has `spid: u32` and we index by `(off_kind, off_sec, off_a)`?
-/// Even better: hash `(off_kind, off_sec, off_a, first_byte_or_2bytes)`?
-/// Let's keep `FixedTable` ultra-simple AND O(1):
-/// For `OFF_ABS`, `OFF_EOF`, `OFF_EP`, `OFF_SEC`, `OFF_SL`:
-/// Group entries by `off_kind` (1..=5); within each group, store sorted by `(off_sec, off_a)`!
-/// Better yet, for `OFF_SEC(sec=0, off_a=0)` which has 40,000 entries, scanning 40,000 entries linearly would be slow —
-/// UNLESS we index fixed-offset entries by their **anchor key** (4-byte or 2-byte) using a tiny hash table OR only check the anchor at the exact offset!
-/// WAIT: Think! If 40,000 signatures all have `S0+0..256`, we just scan the 256 bytes at `S0` against a **mini AnchorTable + ShortTable** for that target's fixed-offset triggers!!
-/// OH!! STOP AND THINK ABOUT THAT!!
-/// A `FixedTable` is literally just a `(AnchorTable, ShortTable)` + list of the exact `(off_kind, off_sec, min_a, max_end)` windows!
-/// Checking ONLY `[0..256]`, `[ep..ep+256]`, `[S0..S0+256]`, `[EOF-256..EOF]` = scanning **~1 KB total** instead of **40 MB**!!
-/// Let's store `FixedRegions`: `[u32; 4]` per distinct `(off_kind, off_sec)` window (`[off_kind | (off_sec << 8), min_off_a, max_end_delta, 0]`)!
-/// That's **GENIUS** — zero special verification code, works for ALL 52,000 fixed-offset signatures in **< 5 microseconds per file**!!
 pub struct FixedTable<'a> {
-    pub regions: &'a [u32], // groups of 4 u32: [kind | (sec<<8), min_a as u32, max_end as u32, 0]
+    pub regions: &'a [u32],
     pub anchor4: Option<AnchorTable<'a>>,
     pub short: Option<ShortTable<'a>>,
 }
@@ -393,18 +416,17 @@ pub struct Db {
     map: Mmap,
     sec: [(usize, usize); MAX_SECTION],
     pub file_id: (u64, u64, i64),
-    pcre_cache: RwLock<HashMap<u32, Option<Arc<Regex>>>>,
+    pcre_cache: RwLock<HashMap<u32, Option<Arc<CompiledRegex>>>>,
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let md = f.metadata()?;
-        // SAFETY: the file is replaced atomically via rename and never modified in place.
         let map = unsafe { Mmap::map(&f)? };
         let _ = map.advise(memmap2::Advice::Random);
         if map.len() < 16 || &map[..8] != MAGIC {
-            bail!("{}: not a clamlite v5 database (recompile with `clamlite compile`)", path.display());
+            bail!("{}: not a clamlite v6 database (recompile with `clamlite compile`)", path.display());
         }
         let n = rd32(&map, 8) as usize;
         let dir_end = 16usize.checked_add(n.checked_mul(24).context("corrupt section count")?).context("corrupt directory")?;
@@ -434,79 +456,42 @@ impl Db {
     }
 
     fn validate_anchor(s: &[u8]) -> Result<AnchorTable<'_>> {
-        if s.len() < 16 {
-            bail!("truncated anchor table");
-        }
+        if s.len() < 16 { bail!("truncated anchor table"); }
         let word_bits = rd32(s, 0);
         let bk_bits = rd32(s, 4);
         let n = rd32(s, 8) as usize;
-        if !(1..=25).contains(&word_bits) || !(1..=28).contains(&bk_bits) {
-            bail!("invalid anchor table bit widths");
-        }
+        if !(1..=25).contains(&word_bits) || !(1..=28).contains(&bk_bits) { bail!("invalid anchor bit widths"); }
         let words_len = (1usize << word_bits) * 8;
         let st_len = ((1usize << bk_bits) + 1) * 4;
         let en_len = n.checked_mul(16).context("anchor entries overflow")?;
-        let total = 16usize
-            .checked_add(words_len)
-            .and_then(|x| x.checked_add(st_len))
-            .and_then(|x| x.checked_add(en_len))
-            .context("anchor table overflow")?;
-        if total > s.len() {
-            bail!("truncated anchor table body");
-        }
+        let total = 16usize.checked_add(words_len).and_then(|x| x.checked_add(st_len)).and_then(|x| x.checked_add(en_len)).context("overflow")?;
+        if total > s.len() { bail!("truncated anchor table body"); }
         let st_off = 16 + words_len;
         let en_off = st_off + st_len;
         let starts = as_u32s(&s[st_off..en_off]);
-        if starts.last().copied().unwrap_or(0) as usize > n {
-            bail!("anchor starts out of range");
-        }
-        Ok(AnchorTable {
-            word_shift: 32 - word_bits,
-            bk_shift: 32 - bk_bits,
-            words: as_u64s(&s[16..st_off]),
-            starts,
-            entries: as_u32s(&s[en_off..en_off + en_len]),
-        })
+        if starts.last().copied().unwrap_or(0) as usize > n { bail!("anchor starts out of range"); }
+        Ok(AnchorTable { word_shift: 32 - word_bits, bk_shift: 32 - bk_bits, words: as_u64s(&s[16..st_off]), starts, entries: as_u32s(&s[en_off..en_off + en_len]) })
     }
 
     fn validate_short(s: &[u8]) -> Result<ShortTable<'_>> {
-        if s.len() < 16 {
-            bail!("truncated short table");
-        }
+        if s.len() < 16 { bail!("truncated short table"); }
         let bk_bits = rd32(s, 4);
         let n = rd32(s, 8) as usize;
-        if !(1..=20).contains(&bk_bits) {
-            bail!("invalid short table bit width");
-        }
-        let bm_len = 8192usize; // 65536 bits
+        if !(1..=20).contains(&bk_bits) { bail!("invalid short table bit width"); }
+        let bm_len = 8192usize;
         let st_len = ((1usize << bk_bits) + 1) * 4;
         let en_len = n.checked_mul(16).context("short entries overflow")?;
-        let total = 16usize
-            .checked_add(bm_len)
-            .and_then(|x| x.checked_add(st_len))
-            .and_then(|x| x.checked_add(en_len))
-            .context("short table overflow")?;
-        if total > s.len() {
-            bail!("truncated short table body");
-        }
+        let total = 16usize.checked_add(bm_len).and_then(|x| x.checked_add(st_len)).and_then(|x| x.checked_add(en_len)).context("overflow")?;
+        if total > s.len() { bail!("truncated short table body"); }
         let st_off = 16 + bm_len;
         let en_off = st_off + st_len;
         let starts = as_u32s(&s[st_off..en_off]);
-        if starts.last().copied().unwrap_or(0) as usize > n {
-            bail!("short starts out of range");
-        }
-        Ok(ShortTable {
-            bk_shift: 32 - bk_bits,
-            bitmap: &s[16..st_off],
-            starts,
-            entries: as_u32s(&s[en_off..en_off + en_len]),
-        })
+        if starts.last().copied().unwrap_or(0) as usize > n { bail!("short starts out of range"); }
+        Ok(ShortTable { bk_shift: 32 - bk_bits, bitmap: &s[16..st_off], starts, entries: as_u32s(&s[en_off..en_off + en_len]) })
     }
 
     fn validate_fixed(s: &[u8]) -> Result<FixedTable<'_>> {
-        if s.len() < 16 {
-            bail!("truncated fixed table");
-        }
+        if s.len() < 16 { bail!("truncated fixed table"); }
         let nreg = rd32(s, 0) as usize;
         let a4_len = rd32(s, 4) as usize;
         let sh_len = rd32(s, 8) as usize;
@@ -515,9 +500,7 @@ impl Db {
         let a4_end = a4_off.checked_add(a4_len).context("overflow")?;
         let sh_off = (a4_end + 7) & !7;
         let sh_end = sh_off.checked_add(sh_len).context("overflow")?;
-        if sh_end > s.len() {
-            bail!("truncated fixed table body");
-        }
+        if sh_end > s.len() { bail!("truncated fixed table body"); }
         let regions = as_u32s(&s[16..a4_off]);
         let anchor4 = if a4_len > 0 { Some(Self::validate_anchor(&s[a4_off..a4_end])?) } else { None };
         let short = if sh_len > 0 { Some(Self::validate_short(&s[sh_off..sh_end])?) } else { None };
@@ -531,6 +514,10 @@ impl Db {
         if self.section(SEC_REFS).len() % 4 != 0 { bail!("corrupt REFS"); }
         if self.section(SEC_SIG_SUBS).len() % 8 != 0 { bail!("corrupt SIG_SUBS"); }
         if self.section(SEC_PCRES).len() % PCRE_SIZE != 0 { bail!("corrupt PCRES"); }
+        if self.section(SEC_FUZZY_IMG).len() % 16 != 0 { bail!("corrupt FUZZY_IMG"); }
+        if self.section(SEC_ICONS).len() % ICON_REC_SIZE != 0 { bail!("corrupt ICONS"); }
+        if self.section(SEC_FALLBACK_LDB).len() % 8 != 0 { bail!("corrupt FALLBACK_LDB"); }
+        if self.section(SEC_BYTECMP).len() % BYTECMP_SIZE != 0 { bail!("corrupt BYTECMP"); }
         for kind in 0..3u32 {
             for algo in 0..3u32 {
                 let s = self.section(SEC_HASH + kind * 3 + algo);
@@ -590,6 +577,9 @@ impl Db {
             ep: (rd32(c, 8), rd32(c, 12)),
             nsect: (rd32(c, 16), rd32(c, 20)),
             container: rd32(c, 24),
+            handler_type: rd32(c, 28),
+            icon_group1: rd32(c, 32),
+            icon_group2: rd32(c, 36),
         })
     }
 
@@ -623,9 +613,7 @@ impl Db {
     }
 
     pub fn sig_sub(&self, sig: &Sig, idx: usize) -> Option<SigSub> {
-        if idx >= sig.nsub() {
-            return None;
-        }
+        if idx >= sig.nsub() { return None; }
         let s = as_u32s(self.section(SEC_SIG_SUBS));
         let off = (sig.subs_off() + idx).checked_mul(2)?;
         let a = *s.get(off)?;
@@ -636,6 +624,7 @@ impl Db {
             SUB_HEX1 => Some(SigSub::Hex1(id0)),
             SUB_HEX2 => Some(SigSub::Hex2(id0, b)),
             SUB_PCRE => Some(SigSub::Pcre(id0)),
+            SUB_BYTECMP => Some(SigSub::ByteCmp(id0)),
             _ => None,
         }
     }
@@ -654,7 +643,7 @@ impl Db {
         std::str::from_utf8(bytes).ok()
     }
 
-    pub fn pcre_regex(&self, id: u32) -> Option<Arc<Regex>> {
+    pub fn pcre_regex(&self, id: u32) -> Option<Arc<CompiledRegex>> {
         if let Ok(g) = self.pcre_cache.read() {
             if let Some(v) = g.get(&id) {
                 return v.clone();
@@ -663,18 +652,74 @@ impl Db {
         let rec = self.pcre_rec(id)?;
         let pat = self.pcre_pattern(&rec)?;
         let flags = rec.flags();
-        let built = build_pcre_regex(pat, flags).ok().map(Arc::new);
+        let built = build_pcre_compiled(pat, flags).ok().map(Arc::new);
         if let Ok(mut g) = self.pcre_cache.write() {
             g.insert(id, built.clone());
         }
         built
     }
 
+    pub fn bytecmp_rec(&self, id: u32) -> Option<ByteCmpRec> {
+        let s = self.section(SEC_BYTECMP);
+        let off = (id as usize).checked_mul(BYTECMP_SIZE)?;
+        let b = s.get(off..off + BYTECMP_SIZE)?;
+        Some(ByteCmpRec {
+            trig_sub: b[0],
+            nbytes: b[1],
+            big_endian: b[2] != 0,
+            op: b[3],
+            rel_off: rd32(b, 4) as i32,
+            val: rd64(b, 8) as i64,
+        })
+    }
+
+    /// Look up matching `sig_id`s for a 64-bit fuzzy image hash.
+    pub fn fuzzy_img_lookup(&self, hash: u64, out: &mut Vec<u32>) {
+        let s = self.section(SEC_FUZZY_IMG);
+        let n = s.len() / 16;
+        if n == 0 { return; }
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let k = rd64(s, mid * 16);
+            if k < hash { lo = mid + 1; } else { hi = mid; }
+        }
+        let mut i = lo;
+        while i < n && rd64(s, i * 16) == hash {
+            out.push(rd32(s, i * 16 + 8));
+            i += 1;
+        }
+    }
+
+    pub fn has_fuzzy_imgs(&self) -> bool {
+        !self.section(SEC_FUZZY_IMG).is_empty()
+    }
+
+    /// Check if any extracted PE icon matches `.idb` entries belonging to `g1` / `g2`.
+    pub fn icon_group_matches(&self, pe_icons: &[[u8; 62]], want_g1: u32, want_g2: u32) -> bool {
+        if pe_icons.is_empty() { return false; }
+        let s = self.section(SEC_ICONS);
+        for chunk in s.chunks_exact(ICON_REC_SIZE) {
+            let g1 = rd32(chunk, 0);
+            let g2 = rd32(chunk, 4);
+            if (want_g1 != 0 && g1 != want_g1) || (want_g2 != 0 && g2 != want_g2) {
+                continue;
+            }
+            let sig: &[u8; 62] = chunk[8..70].try_into().unwrap();
+            if pe_icons.iter().any(|ic| crate::img::icon_matches(ic, sig)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn fallback_ldbs(&self) -> &[u32] {
+        as_u32s(self.section(SEC_FALLBACK_LDB))
+    }
+
     pub fn hash_table(&self, kind: u32, algo: u32) -> Option<HashTable<'_>> {
         let s = self.section(SEC_HASH + kind * 3 + algo);
-        if s.len() < 16 {
-            return None;
-        }
+        if s.len() < 16 { return None; }
         let n = rd32(s, 0) as usize;
         let hlen = rd32(s, 4) as usize;
         let wild = rd32(s, 8) != 0;
@@ -689,39 +734,70 @@ impl Db {
 
     pub fn anchor_table(&self, target: u32) -> Option<AnchorTable<'_>> {
         let s = self.section(SEC_ANCHOR + target);
-        if s.len() < 16 {
-            return None;
-        }
+        if s.len() < 16 { return None; }
         Self::validate_anchor(s).ok()
     }
 
     pub fn short_table(&self, target: u32) -> Option<ShortTable<'_>> {
         let s = self.section(SEC_SHORT + target);
-        if s.len() < 16 {
-            return None;
-        }
+        if s.len() < 16 { return None; }
         Self::validate_short(s).ok()
     }
 
     pub fn fixed_table(&self, target: u32) -> Option<FixedTable<'_>> {
         let s = self.section(SEC_FIXED + target);
-        if s.len() < 16 {
-            return None;
-        }
+        if s.len() < 16 { return None; }
         Self::validate_fixed(s).ok()
     }
 }
 
-/// Build a linear-time ReDoS-safe bytes Regex matching ClamAV PCRE semantics.
-pub fn build_pcre_regex(pat: &str, flags: u8) -> Result<Regex> {
+/// Compile a PCRE pattern: prefers linear-time `regex::bytes`, falls back to
+/// backtrack-bounded `fancy-regex` when `PCRE_FANCY` is set (for backreferences / lookarounds).
+pub fn build_pcre_compiled(pat: &str, flags: u8) -> Result<CompiledRegex> {
     let cleaned = pat.replace(r"\/", "/");
-    let mut b = RegexBuilder::new(&cleaned);
-    b.unicode(false)
-        .case_insensitive(flags & PCRE_I != 0)
-        .dot_matches_new_line(flags & PCRE_S != 0)
-        .multi_line(flags & PCRE_M != 0)
-        .swap_greed(flags & PCRE_U != 0)
-        .size_limit(2 << 20)
-        .dfa_size_limit(2 << 20);
-    Ok(b.build()?)
+    if flags & PCRE_FANCY == 0 {
+        let mut b = RegexBuilder::new(&cleaned);
+        b.unicode(false)
+            .case_insensitive(flags & PCRE_I != 0)
+            .dot_matches_new_line(flags & PCRE_S != 0)
+            .multi_line(flags & PCRE_M != 0)
+            .swap_greed(flags & PCRE_U != 0)
+            .size_limit(2 << 20)
+            .dfa_size_limit(2 << 20);
+        return Ok(CompiledRegex::Fast(b.build()?));
+    }
+    // Fancy-regex fallback for backreferences / lookarounds: prepend inline flags & cap backtracking.
+    // Note: fancy-regex operates on UTF-8 &str (Latin-1 mapped U+0000..U+00FF), so do NOT disable Unicode (?-u),
+    // which regex::Regex rejects whenever a pattern can match non-ASCII bytes like `[^\s]` or `.`.
+    let mut prefix = String::new();
+    if flags & (PCRE_I | PCRE_S | PCRE_M | PCRE_U) != 0 {
+        prefix.push_str("(?");
+        if flags & PCRE_I != 0 { prefix.push('i'); }
+        if flags & PCRE_S != 0 { prefix.push('s'); }
+        if flags & PCRE_M != 0 { prefix.push('m'); }
+        if flags & PCRE_U != 0 { prefix.push('U'); }
+        prefix.push(')');
+    }
+    // Convert PCRE `(?P=name)` to fancy-regex `\k<name>`
+    let mut fixed = String::with_capacity(cleaned.len() + 16);
+    let mut rest = cleaned.as_str();
+    while let Some(pos) = rest.find("(?P=") {
+        fixed.push_str(&rest[..pos]);
+        rest = &rest[pos + 4..];
+        if let Some(end) = rest.find(')') {
+            fixed.push_str(r"\k<");
+            fixed.push_str(&rest[..end]);
+            fixed.push('>');
+            rest = &rest[end + 1..];
+        } else {
+            fixed.push_str("(?P=");
+        }
+    }
+    fixed.push_str(rest);
+    let full = format!("{prefix}{fixed}");
+    let re = FancyBuilder::new(&full)
+        .backtrack_limit(100_000)
+        .delegate_size_limit(2 << 20)
+        .build()?;
+    Ok(CompiledRegex::Fancy(re))
 }

@@ -78,7 +78,14 @@ pub fn detect(b: &[u8]) -> Kind {
     if b.starts_with(b"FWS") || b.starts_with(b"CWS") || b.starts_with(b"ZWS") {
         return Kind::Flash;
     }
-    if b.starts_with(b"\x89PNG") || b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"GIF8") || (b.starts_with(b"BM") && b.len() > 14) {
+    if b.starts_with(b"\x89PNG")
+        || b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"GIF8")
+        || (b.starts_with(b"BM") && b.len() > 14)
+        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"))
+        || b.starts_with(b"II*\0")
+        || b.starts_with(b"MM\0*")
+    {
         return Kind::Graphics;
     }
     let printable = head.iter().filter(|&&c| c == b'\n' || c == b'\r' || c == b'\t' || c >= 0x20).count();

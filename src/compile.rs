@@ -1,20 +1,21 @@
-//! Compile ClamAV signature databases into a clamlite v5 database file.
-//!
-//! Optimizations:
-//! - Trigger-only LDB indexing (~4.5x fewer anchors).
-//! - 64-bit word-blocked 3-bit Bloom filter (~0.07% FPR, 45x fewer bucket probes).
-//! - Folds nocase anchors directly into exact tables (zero nocase work in hot loop!).
-//! - Separates narrow fixed-offset triggers (0, EP, EOF, S0..Sn, SL) into SEC_FIXED
-//!   so they only scan ~1 KB of a file instead of polluting the full-file scan.
-//! - Orders SubPat records by (indexed desc, target asc) for tight RSS & cache locality.
+//! Compile ClamAV databases (.cvd/.cld/.ndb/.ldb/.hdb/.hsb/.mdb/.msb/.idb/...),
+//! YARA rules (.yar/.yara), and threat-intel hash lists (.sha256/.md5/.csv)
+//! into a clamlite v6 database file, streaming sections directly to disk.
 
 use crate::cvd;
 use crate::db::*;
+use crate::filetype::Kind;
 use crate::pattern::{self, Elem, EV};
+use crate::yara;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+#[derive(Default, Clone, Copy)]
+pub struct CompileOptions {
+    pub include_pua: bool,
+}
 
 #[derive(Default)]
 struct Stats {
@@ -57,7 +58,6 @@ struct Anchor {
     conf_rel: i8,
     conf_val: u32,
     conf_mask: u32,
-    /// Maximum distance from pattern start to anchor end (if bounded & <= 4096), else None.
     max_anchor_end: Option<u32>,
 }
 
@@ -73,35 +73,23 @@ fn window_rarity(k: u32, width: usize) -> u32 {
     s
 }
 
-/// Compute maximum byte offset of the end of the anchor relative to the start of the pattern.
-/// Returns None if any unbounded skip or large skip sits before the anchor element.
 fn max_dist_to_anchor_end(evs: &[EV], ae: usize, ab: usize, awidth: usize) -> Option<u32> {
     let mut max_d: u64 = 0;
     for e in &evs[..ae] {
         match e {
             EV::Bytes(v, _) => max_d += v.len() as u64,
             EV::Skip(_, hi) => {
-                if *hi == pattern::UNBOUNDED {
-                    return None;
-                }
+                if *hi == pattern::UNBOUNDED { return None; }
                 max_d += *hi as u64;
             }
-            EV::Alt(true, _) => max_d += 1,
-            EV::Alt(false, alts) => {
-                max_d += alts.iter().map(|(v, _)| v.len() as u64).max().unwrap_or(0);
-            }
+            EV::Alt(true, alts) => max_d += alts.first().map_or(1, |(v, _)| v.len() as u64),
+            EV::Alt(false, alts) => max_d += alts.iter().map(|(v, _)| v.len() as u64).max().unwrap_or(0),
             EV::B | EV::L => {}
         }
-        if max_d > 4096 {
-            return None;
-        }
+        if max_d > 4096 { return None; }
     }
     max_d += (ab + awidth) as u64;
-    if max_d <= 4096 {
-        Some(max_d as u32)
-    } else {
-        None
-    }
+    if max_d <= 4096 { Some(max_d as u32) } else { None }
 }
 
 fn confirmation(evs: &[EV], ae: usize, ab: usize, awidth: usize) -> (i8, u32, u32, i64) {
@@ -139,8 +127,6 @@ fn confirmation(evs: &[EV], ae: usize, ab: usize, awidth: usize) -> (i8, u32, u3
     let max_fixed = fixed.keys().copied().max().unwrap_or(0);
     let aw = awidth as i64;
     let mut best = (0i8, 0u32, 0u32, 0i64);
-    // Constrain `r..r+4` strictly inside `[min_fixed..=max_fixed]` so a genuine
-    // match at offset 0 or EOF can NEVER be rejected by bounds checks in probe_bucket!
     let lo_r = min_fixed.max(-128);
     let hi_r = (max_fixed - 3).min(124);
     for r in lo_r..=hi_r {
@@ -151,7 +137,7 @@ fn confirmation(evs: &[EV], ae: usize, ab: usize, awidth: usize) -> (i8, u32, u3
         for j in 0..4 {
             let pos = r + j;
             if pos >= 0 && pos < aw {
-                prev = None; // already checked by the anchor key itself
+                prev = None;
                 continue;
             }
             match fixed.get(&pos) {
@@ -176,7 +162,6 @@ fn confirmation(evs: &[EV], ae: usize, ab: usize, awidth: usize) -> (i8, u32, u3
     best
 }
 
-/// Expand a lowercase key of `width` (2, 3, or 4) bytes into all ASCII case variants (at most 16).
 fn expand_case_keys(key: u32, width: usize) -> Vec<u32> {
     let b = key.to_le_bytes();
     let mut out = vec![[0u8; 4]];
@@ -192,9 +177,7 @@ fn expand_case_keys(key: u32, width: usize) -> Vec<u32> {
                 out.push(copy);
             }
         } else {
-            for arr in &mut out {
-                arr[i] = c;
-            }
+            for arr in &mut out { arr[i] = c; }
         }
     }
     out.into_iter().map(u32::from_le_bytes).collect()
@@ -240,6 +223,7 @@ fn hash_sub_key(prog: &[u8], off: Offset, flags: u8, target: u8) -> u64 {
 }
 
 struct Builder {
+    opts: CompileOptions,
     stats: Stats,
     ignore: HashSet<String>,
     names: Vec<u8>,
@@ -252,6 +236,12 @@ struct Builder {
     pcres: Vec<u8>,
     npcres: u32,
     pcre_data: Vec<u8>,
+    bytecmps: Vec<u8>,
+    nbytecmps: u32,
+    fuzzy_imgs: Vec<(u64, u32)>,
+    icons: Vec<u8>,
+    nicons: u32,
+    fallback_ldbs: Vec<(u32, u32)>,
     progs: Vec<u8>,
     sub_buckets: HashMap<u64, Vec<u32>>,
     subs: Vec<SubInfo>,
@@ -261,9 +251,8 @@ struct Builder {
 
 fn parse_offset(s: &str) -> Result<Offset> {
     let any = Offset { kind: OFF_ANY, sec: 0, a: 0, b: 0 };
-    if s == "*" {
-        return Ok(any);
-    }
+    if s == "*" { return Ok(any); }
+    if s == "VI" { return Ok(Offset { kind: OFF_VI, sec: 0, a: 0, b: 0 }); }
     let (main, range) = match s.split_once(',') {
         Some((m, r)) => (m, r.parse::<u32>().context("offset range")?),
         None => (s, 0),
@@ -274,18 +263,10 @@ fn parse_offset(s: &str) -> Result<Offset> {
         else if let Some(r) = t.strip_prefix('-') { Ok(-num(r)?) }
         else { bail!("bad offset {s:?}") }
     };
-    if let Some(r) = main.strip_prefix("EOF-") {
-        return Ok(Offset { kind: OFF_EOF, sec: 0, a: num(r)?, b: range });
-    }
-    if let Some(r) = main.strip_prefix("EP") {
-        return Ok(Offset { kind: OFF_EP, sec: 0, a: signed(r)?, b: range });
-    }
-    if let Some(r) = main.strip_prefix("SL") {
-        return Ok(Offset { kind: OFF_SL, sec: 0, a: signed(r)?, b: range });
-    }
-    if let Some(r) = main.strip_prefix("SE") {
-        return Ok(Offset { kind: OFF_SE, sec: r.parse::<u8>().context("SE")?, a: 0, b: 0 });
-    }
+    if let Some(r) = main.strip_prefix("EOF-") { return Ok(Offset { kind: OFF_EOF, sec: 0, a: num(r)?, b: range }); }
+    if let Some(r) = main.strip_prefix("EP") { return Ok(Offset { kind: OFF_EP, sec: 0, a: signed(r)?, b: range }); }
+    if let Some(r) = main.strip_prefix("SL") { return Ok(Offset { kind: OFF_SL, sec: 0, a: signed(r)?, b: range }); }
+    if let Some(r) = main.strip_prefix("SE") { return Ok(Offset { kind: OFF_SE, sec: r.parse::<u8>().context("SE")?, a: 0, b: 0 }); }
     if let Some(r) = main.strip_prefix('S') {
         let p = r.find(['+', '-']).ok_or_else(|| anyhow::anyhow!("bad section offset"))?;
         let sec = r[..p].parse::<u8>().context("section index")?;
@@ -380,7 +361,8 @@ impl ExprParser<'_> {
 }
 
 fn parse_expr(s: &str) -> Result<(ExprAst, usize)> {
-    let mut ep = ExprParser { s: s.as_bytes(), i: 0, max_sub: 0 };
+    let compact: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut ep = ExprParser { s: compact.as_bytes(), i: 0, max_sub: 0 };
     let ast = ep.or()?;
     if ep.i != ep.s.len() { bail!("trailing characters in expression"); }
     Ok((ast, ep.max_sub))
@@ -394,28 +376,50 @@ fn parse_range(v: &str) -> Result<(u32, u32)> {
     })
 }
 
+fn parse_handler_type(v: &str) -> Option<u32> {
+    if v == "CL_TYPE_ZIP" {
+        return Some(100);
+    }
+    let k = match v {
+        "CL_TYPE_MSEXE" => Kind::Pe,
+        "CL_TYPE_MSOLE2" => Kind::Ole2,
+        "CL_TYPE_HTML" => Kind::Html,
+        "CL_TYPE_MAIL" => Kind::Mail,
+        "CL_TYPE_GRAPHICS" => Kind::Graphics,
+        "CL_TYPE_ELF" => Kind::Elf,
+        "CL_TYPE_TEXT_ASCII" | "CL_TYPE_TEXT_UTF8" | "CL_TYPE_TEXT_UTF16LE" | "CL_TYPE_SCRIPT" => Kind::Text,
+        "CL_TYPE_MACHO" | "CL_TYPE_MACHO_UNIBIN" => Kind::MachO,
+        "CL_TYPE_PDF" => Kind::Pdf,
+        "CL_TYPE_SWF" => Kind::Flash,
+        "CL_TYPE_JAVA" => Kind::Java,
+        _ => return None,
+    };
+    Some(k as u32 + 1)
+}
+
 struct Variant {
     elems: Vec<Elem>,
     off: Offset,
     flags: u8,
-    /// Selectivity score for trigger selection:
-    /// (not_magic_header: 0..=1, width: 0..=4, non_nocase: 0..=1, rarity + len_bonus)
     trig_score: (u8, u8, u8, u32),
 }
 
 enum ParsedSub {
     Hex(Vec<Variant>),
     Pcre { trig_ast: ExprAst, trig_code: Vec<u8>, pat: String, flags: u8, off: Offset },
+    ByteCmp { trig_sub: u8, nbytes: u8, big_endian: bool, op: u8, rel_off: i32, val: i64 },
 }
 
 fn variant_trigger_score(elems: &[Elem], off: Offset, flags: u8) -> (u8, u8, u8, u32) {
+    if off.kind == OFF_VI {
+        // VI: only runs on PE VersionInfo resources — never put in full-file anchor table unless needed
+        return (0, 0, 0, 0);
+    }
     let mut prog = Vec::new();
     pattern::serialize(elems, &mut prog);
     let evs = pattern::decode(&prog);
     let width = pattern::max_window_width(elems);
-    if width < 2 {
-        return (0, 0, 0, 0);
-    }
+    if width < 2 { return (0, 0, 0, 0); }
     let cands = pattern::anchor_windows(&evs, width);
     let best_rarity = cands.iter().map(|&(_, _, k)| window_rarity(k, width)).max().unwrap_or(0);
     let total_exact: u32 = elems
@@ -426,11 +430,36 @@ fn variant_trigger_score(elems: &[Elem], off: Offset, flags: u8) -> (u8, u8, u8,
         })
         .sum();
     let len_bonus = total_exact.min(64) * 6;
-    // Flag short file-header magic checks (e.g. `0:7f454c46`, `0:4d5a`, `0:504b0304`, `0:25504446`, `0:cffaedfe`)
-    // so AND expressions NEVER trigger on universal file headers when a real payload branch exists!
     let not_magic_header = if off.kind == OFF_ABS && off.a <= 64 && total_exact <= 12 { 0 } else { 1 };
     let non_nocase = if flags & SP_NOCASE == 0 { 1 } else { 0 };
     (not_magic_header, width as u8, non_nocase, best_rarity + len_bonus)
+}
+
+/// Parse ClamAV byte-compare subsignature like `0(>>26#ib2#>512)`.
+fn parse_bytecmp(raw: &str, max_subs: usize) -> Option<ParsedSub> {
+    let open = raw.find('(')?;
+    if !raw.ends_with(')') || !raw.contains('#') { return None; }
+    let trig_sub: u8 = raw[..open].parse().ok()?;
+    if trig_sub as usize >= max_subs { return None; }
+    let inner = &raw[open + 1..raw.len() - 1];
+    let parts: Vec<&str> = inner.split('#').collect();
+    if parts.len() != 3 { return None; }
+    let rel_off: i32 = if let Some(r) = parts[0].strip_prefix(">>") {
+        r.parse().ok()?
+    } else if let Some(r) = parts[0].strip_prefix("<<") {
+        -(r.parse::<i32>().ok()?)
+    } else {
+        parts[0].parse().ok()?
+    };
+    let opts = parts[1];
+    let big_endian = opts.contains('b');
+    let nbytes: u8 = opts.chars().find(|c| c.is_ascii_digit())?.to_digit(10)? as u8;
+    if !matches!(nbytes, 1 | 2 | 4 | 8) { return None; }
+    let cmp_s = parts[2];
+    let op = *cmp_s.as_bytes().first()?;
+    if !matches!(op, b'>' | b'<' | b'=') { return None; }
+    let val: i64 = cmp_s[1..].parse().ok()?;
+    Some(ParsedSub::ByteCmp { trig_sub, nbytes, big_endian, op, rel_off, val })
 }
 
 fn parse_subsig(raw: &str, max_subs: usize) -> Result<ParsedSub> {
@@ -440,12 +469,13 @@ fn parse_subsig(raw: &str, max_subs: usize) -> Result<ParsedSub> {
     if raw.contains('$') && !raw.contains('/') {
         bail!("macro subsignature");
     }
+    if let Some(bc) = parse_bytecmp(raw, max_subs) {
+        return Ok(bc);
+    }
     // PCRE subsignature: `[offset:]<trigger_expr>/<regex>/<flags>`
     if let Some(first_slash) = raw.find('/') {
         let last_slash = raw.rfind('/').unwrap();
-        if last_slash <= first_slash {
-            bail!("malformed pcre subsignature");
-        }
+        if last_slash <= first_slash { bail!("malformed pcre subsignature"); }
         let prefix = &raw[..first_slash];
         let pat = &raw[first_slash + 1..last_slash];
         let flag_str = &raw[last_slash + 1..];
@@ -454,9 +484,7 @@ fn parse_subsig(raw: &str, max_subs: usize) -> Result<ParsedSub> {
             None => (Offset { kind: OFF_ANY, sec: 0, a: 0, b: 0 }, prefix),
         };
         let (trig_ast, trig_max) = parse_expr(trig_str).context("pcre trigger expression")?;
-        if trig_max > max_subs {
-            bail!("pcre trigger references missing subsignature");
-        }
+        if trig_max > max_subs { bail!("pcre trigger references missing subsignature"); }
         let mut flags = 0u8;
         for c in flag_str.bytes() {
             match c {
@@ -465,10 +493,15 @@ fn parse_subsig(raw: &str, max_subs: usize) -> Result<ParsedSub> {
                 b'm' => flags |= PCRE_M,
                 b'g' => flags |= PCRE_G,
                 b'U' => flags |= PCRE_U,
+                b'r' => flags |= PCRE_ROLLING,
                 _ => bail!("unsupported pcre flag {:?}", c as char),
             }
         }
-        build_pcre_regex(pat, flags).map_err(|_| anyhow::anyhow!("unsupported pcre feature"))?;
+        // Try linear-time regex::bytes first; if it fails (backrefs/lookarounds), fall back to backtrack-bounded fancy-regex!
+        if build_pcre_compiled(pat, flags).is_err() {
+            flags |= PCRE_FANCY;
+            build_pcre_compiled(pat, flags).map_err(|_| anyhow::anyhow!("unsupported pcre feature"))?;
+        }
         let mut trig_code = Vec::new();
         trig_ast.emit(&mut trig_code);
         return Ok(ParsedSub::Pcre { trig_ast, trig_code, pat: pat.to_string(), flags, off });
@@ -483,9 +516,6 @@ fn parse_subsig(raw: &str, max_subs: usize) -> Result<ParsedSub> {
         Some((o, h)) => (parse_offset(o)?, h),
         None => (Offset { kind: OFF_ANY, sec: 0, a: 0, b: 0 }, body),
     };
-    if hex.bytes().next().is_some_and(|c| c.is_ascii_digit()) && hex.contains('(') && (hex.contains('#') || hex.contains(">>") || hex.contains("<<")) {
-        bail!("byte-compare subsignature");
-    }
     let mut nocase = false;
     let mut wide = false;
     let mut ascii = false;
@@ -535,20 +565,20 @@ fn trigger_set_score(set: &[usize], subs: &[ParsedSub]) -> (u8, u8, std::cmp::Re
             }
         }
     }
-    // Strongly prefer avoiding file-magic headers and 2-byte anchors (unless set explodes > 32 anchors)
     let hdr_ok = if total_anchors <= 32 { min_not_hdr } else { 0 };
     let width_ok = if total_anchors <= 32 { min_w } else { 0 };
     (hdr_ok, width_ok, std::cmp::Reverse(total_anchors), min_nc, min_r)
 }
 
 fn required_triggers(ast: &ExprAst, subs: &[ParsedSub], depth: u8) -> Option<Vec<usize>> {
-    if depth > 16 { return None; }
+    if depth > 64 { return None; }
     match ast {
         ExprAst::Sub(idx) => match subs.get(*idx)? {
             ParsedSub::Hex(vs) => {
                 if vs.iter().all(|v| v.trig_score.1 >= 2) { Some(vec![*idx]) } else { None }
             }
             ParsedSub::Pcre { trig_ast, .. } => required_triggers(trig_ast, subs, depth + 1),
+            ParsedSub::ByteCmp { trig_sub, .. } => required_triggers(&ExprAst::Sub(*trig_sub as usize), subs, depth + 1),
         },
         ExprAst::And(a, b) => {
             let ta = required_triggers(a, subs, depth + 1);
@@ -565,9 +595,7 @@ fn required_triggers(ast: &ExprAst, subs: &[ParsedSub], depth: u8) -> Option<Vec
         ExprAst::Or(a, b) => {
             let mut ta = required_triggers(a, subs, depth + 1)?;
             let tb = required_triggers(b, subs, depth + 1)?;
-            for x in tb {
-                if !ta.contains(&x) { ta.push(x); }
-            }
+            for x in tb { if !ta.contains(&x) { ta.push(x); } }
             Some(ta)
         }
         ExprAst::Cmp(x, op, n, m) => {
@@ -580,11 +608,9 @@ fn required_triggers(ast: &ExprAst, subs: &[ParsedSub], depth: u8) -> Option<Vec
     }
 }
 
-/// Build a 64-bit word-blocked 3-bit Bloom filter anchor table (4-byte keys).
 fn build_anchor_section(mut ents: Vec<[u32; 4]>) -> Vec<u8> {
     let n = ents.len();
     let ceil_log2 = |x: usize| usize::BITS - x.max(1).saturating_sub(1).leading_zeros();
-    // Target ~1 key per 64-bit word (~64 bits/key -> ~0.07% FPR), clamped to [64 words (512B) .. 2^19 words (4 MiB)]
     let word_bits = ceil_log2(n).clamp(6, 19);
     let bk_bits = ceil_log2(n).clamp(8, 26);
     let bucket = |k: u32| (mix32(k) >> (32 - bk_bits)) as usize;
@@ -597,28 +623,15 @@ fn build_anchor_section(mut ents: Vec<[u32; 4]>) -> Vec<u8> {
         words[(h >> word_shift) as usize] |= bloom_word_mask(h);
         starts[(h >> (32 - bk_bits)) as usize + 1] += 1;
     }
-    for i in 1..starts.len() {
-        starts[i] += starts[i - 1];
-    }
+    for i in 1..starts.len() { starts[i] += starts[i - 1]; }
     let mut b = Vec::with_capacity(16 + words.len() * 8 + starts.len() * 4 + n * 16);
-    for x in [word_bits, bk_bits, n as u32, 0] {
-        b.extend_from_slice(&x.to_le_bytes());
-    }
-    for w in words {
-        b.extend_from_slice(&w.to_le_bytes());
-    }
-    for s in starts {
-        b.extend_from_slice(&s.to_le_bytes());
-    }
-    for e in ents {
-        for x in e {
-            b.extend_from_slice(&x.to_le_bytes());
-        }
-    }
+    for x in [word_bits, bk_bits, n as u32, 0] { b.extend_from_slice(&x.to_le_bytes()); }
+    for w in words { b.extend_from_slice(&w.to_le_bytes()); }
+    for s in starts { b.extend_from_slice(&s.to_le_bytes()); }
+    for e in ents { for x in e { b.extend_from_slice(&x.to_le_bytes()); } }
     b
 }
 
-/// Build a unified 2-byte + 3-byte short anchor table with a direct 8 KiB u16 bitmap.
 fn build_short_section(mut ents: Vec<[u32; 4]>) -> Vec<u8> {
     let n = ents.len();
     let ceil_log2 = |x: usize| usize::BITS - x.max(1).saturating_sub(1).leading_zeros();
@@ -632,28 +645,19 @@ fn build_short_section(mut ents: Vec<[u32; 4]>) -> Vec<u8> {
         bitmap[k16 >> 3] |= 1 << (k16 & 7);
         starts[bucket(e[0]) + 1] += 1;
     }
-    for i in 1..starts.len() {
-        starts[i] += starts[i - 1];
-    }
+    for i in 1..starts.len() { starts[i] += starts[i - 1]; }
     let mut b = Vec::with_capacity(16 + 8192 + starts.len() * 4 + n * 16);
-    for x in [16u32, bk_bits, n as u32, 0] {
-        b.extend_from_slice(&x.to_le_bytes());
-    }
+    for x in [16u32, bk_bits, n as u32, 0] { b.extend_from_slice(&x.to_le_bytes()); }
     b.extend_from_slice(&bitmap);
-    for s in starts {
-        b.extend_from_slice(&s.to_le_bytes());
-    }
-    for e in ents {
-        for x in e {
-            b.extend_from_slice(&x.to_le_bytes());
-        }
-    }
+    for s in starts { b.extend_from_slice(&s.to_le_bytes()); }
+    for e in ents { for x in e { b.extend_from_slice(&x.to_le_bytes()); } }
     b
 }
 
 impl Builder {
-    fn new() -> Self {
+    fn new(opts: CompileOptions) -> Self {
         Builder {
+            opts,
             stats: Stats::default(),
             ignore: HashSet::new(),
             names: vec![0],
@@ -666,6 +670,12 @@ impl Builder {
             pcres: Vec::new(),
             npcres: 0,
             pcre_data: Vec::new(),
+            bytecmps: Vec::new(),
+            nbytecmps: 0,
+            fuzzy_imgs: Vec::new(),
+            icons: Vec::new(),
+            nicons: 0,
+            fallback_ldbs: Vec::new(),
             progs: Vec::new(),
             sub_buckets: HashMap::new(),
             subs: Vec::new(),
@@ -711,6 +721,32 @@ impl Builder {
         let name = if kind == HK_FP { 0 } else { self.add_name(name) };
         self.hashes[(kind * 3 + algo) as usize].push(&hash, size, name);
         self.stats.ok(what);
+    }
+
+    fn add_idb(&mut self, line: &str) {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() < 4 || f[3].len() != 124 {
+            self.stats.skip("idb: malformed");
+            return;
+        }
+        let g1 = fnv1a_32(f[1]);
+        let g2 = fnv1a_32(f[2]);
+        let mut sig = [0u8; 62];
+        for i in 0..62 {
+            match u8::from_str_radix(&f[3][i * 2..i * 2 + 2], 16) {
+                Ok(b) => sig[i] = b,
+                Err(_) => {
+                    self.stats.skip("idb: bad hex");
+                    return;
+                }
+            }
+        }
+        self.icons.extend_from_slice(&g1.to_le_bytes());
+        self.icons.extend_from_slice(&g2.to_le_bytes());
+        self.icons.extend_from_slice(&sig);
+        self.icons.extend_from_slice(&[0u8; 2]);
+        self.nicons += 1;
+        self.stats.ok("PE icon signature (idb)");
     }
 
     fn register_sub(&mut self, v: &Variant, target: u8, trigger_sig: Option<u32>) -> u32 {
@@ -768,7 +804,20 @@ impl Builder {
         id
     }
 
-    fn push_sig(&mut self, name: &str, kind: u8, nsub: usize, expr: &[u8], cons: Option<[u32; 7]>, subs_off: u32) -> u32 {
+    fn push_bytecmp(&mut self, trig_sub: u8, nbytes: u8, big_endian: bool, op: u8, rel_off: i32, val: i64) -> u32 {
+        let id = self.nbytecmps;
+        self.nbytecmps += 1;
+        self.bytecmps.push(trig_sub);
+        self.bytecmps.push(nbytes);
+        self.bytecmps.push(big_endian as u8);
+        self.bytecmps.push(op);
+        self.bytecmps.extend_from_slice(&rel_off.to_le_bytes());
+        self.bytecmps.extend_from_slice(&val.to_le_bytes());
+        self.bytecmps.extend_from_slice(&[0u8; 8]);
+        id
+    }
+
+    fn push_sig(&mut self, name: &str, kind: u8, nsub: usize, expr: &[u8], cons: Option<[u32; 10]>, subs_off: u32) -> u32 {
         let id = self.nsigs;
         self.nsigs += 1;
         let name_off = self.add_name(name);
@@ -809,21 +858,49 @@ impl Builder {
     }
 
     fn add_ldb(&mut self, line: &str) -> Result<()> {
-        let f: Vec<&str> = line.split(';').collect();
-        if f.len() < 4 { bail!("ldb: too few fields"); }
-        let name = f[0];
+        // Split `;` while preserving literal `;` inside PCRE subsignatures (`trigger/.../flags`)
+        let raw_fields: Vec<&str> = line.split(';').collect();
+        if raw_fields.len() < 4 { bail!("ldb: too few fields"); }
+        let mut owned_subs: Vec<String> = Vec::with_capacity(raw_fields.len() - 3);
+        let mut i = 3;
+        while i < raw_fields.len() {
+            let mut cur = raw_fields[i].to_string();
+            // If a PCRE subsig opened with `/` (not fuzzy_img) and doesn't have a closing unescaped `/` yet, rejoin `;`
+            if !cur.starts_with("fuzzy_img#") && cur.contains('/') {
+                let first = cur.find('/').unwrap();
+                let mut closed = cur[first + 1..].rfind('/').is_some();
+                while !closed && i + 1 < raw_fields.len() {
+                    i += 1;
+                    cur.push(';');
+                    cur.push_str(raw_fields[i]);
+                    closed = cur[first + 1..].rfind('/').is_some();
+                }
+            }
+            owned_subs.push(cur);
+            i += 1;
+        }
+        let name = raw_fields[0];
+        let tdb = raw_fields[1];
+        let expr_str = raw_fields[2];
         if self.ignored(name) { bail!("ignored by .ign/.ign2"); }
         let mut target: Option<u8> = None;
-        let mut cons = [0, u32::MAX, 0, u32::MAX, 0, u32::MAX, CONT_NONE];
+        // [fsize_lo, fsize_hi, ep_lo, ep_hi, nsect_lo, nsect_hi, container, handler_type, icon_g1, icon_g2]
+        let mut cons = [0, u32::MAX, 0, u32::MAX, 0, u32::MAX, CONT_NONE, 0, 0, 0];
         let mut has_cons = false;
-        for kv in f[1].split(',') {
+        for kv in tdb.split(',') {
             let (k, v) = kv.split_once(':').ok_or_else(|| anyhow::anyhow!("bad TDB"))?;
             match k {
                 "Target" => target = Some(v.parse().context("Target")?),
-                "Engine" => {}
+                "Engine" | "Intermediates" => {}
                 "FileSize" => { (cons[0], cons[1]) = parse_range(v)?; has_cons = true; }
                 "EntryPoint" => { (cons[2], cons[3]) = parse_range(v)?; has_cons = true; }
                 "NumberOfSections" => { (cons[4], cons[5]) = parse_range(v)?; has_cons = true; }
+                "HandlerType" => {
+                    cons[7] = parse_handler_type(v).ok_or_else(|| anyhow::anyhow!("HandlerType {v} not supported"))?;
+                    has_cons = true;
+                }
+                "IconGroup1" => { cons[8] = fnv1a_32(v); has_cons = true; }
+                "IconGroup2" => { cons[9] = fnv1a_32(v); has_cons = true; }
                 "Container" => {
                     cons[6] = match v {
                         "CL_TYPE_ZIP" => CONT_ZIP,
@@ -840,6 +917,11 @@ impl Builder {
                         "CL_TYPE_7Z" => CONT_7Z,
                         "CL_TYPE_XML_WORD" => CONT_XML_WORD,
                         "CL_TYPE_XML_XL" => CONT_XML_XL,
+                        "CL_TYPE_RTF" => CONT_RTF,
+                        "CL_TYPE_MSEXE" => CONT_MSEXE,
+                        "CL_TYPE_DMG" => CONT_DMG,
+                        "CL_TYPE_AUTOIT" => CONT_AUTOIT,
+                        "CL_TYPE_NULSFT" => CONT_NULSFT,
                         _ => bail!("container type {v} not supported"),
                     };
                     has_cons = true;
@@ -849,26 +931,47 @@ impl Builder {
         }
         let target = target.ok_or_else(|| anyhow::anyhow!("ldb without Target"))?;
         if target > 12 { bail!("ldb: unknown target"); }
-        let (ast, max_sub) = parse_expr(f[2])?;
-        let subs_raw = &f[3..];
+        let subs_raw: Vec<&str> = owned_subs.iter().map(|s| s.as_str()).collect();
+
+        // Special fast path: fuzzy image hash signature (`0;fuzzy_img#<16hex>[#0]`)
+        if subs_raw.len() == 1 && subs_raw[0].starts_with("fuzzy_img#") && expr_str.trim() == "0" {
+            let parts: Vec<&str> = subs_raw[0].split('#').collect();
+            if parts.len() >= 2 && parts[1].len() == 16 {
+                let hash = u64::from_str_radix(parts[1], 16).context("bad fuzzy_img hex")?;
+                let id = self.push_sig(name, KIND_LDB, 0, &[], has_cons.then_some(cons), 0);
+                self.fuzzy_imgs.push((hash, id));
+                self.stats.ok("fuzzy image hash (fuzzy_img)");
+                return Ok(());
+            }
+            bail!("malformed fuzzy_img");
+        }
+
+        let (ast, max_sub) = parse_expr(expr_str)?;
         if max_sub > subs_raw.len() || subs_raw.len() > 64 {
             bail!("expression references missing subsignature");
         }
         let mut parsed_subs = Vec::with_capacity(subs_raw.len());
-        for s in subs_raw {
+        for s in &subs_raw {
             parsed_subs.push(parse_subsig(s, subs_raw.len())?);
         }
-        let Some(triggers) = required_triggers(&ast, &parsed_subs, 0) else {
-            bail!("no anchorable trigger subsignature");
-        };
+        let triggers = required_triggers(&ast, &parsed_subs, 0);
         let mut expr_code = Vec::new();
         ast.emit(&mut expr_code);
 
         let subs_off = self.sig_subs_raw.len() as u32;
         let id = self.push_sig(name, KIND_LDB, parsed_subs.len(), &expr_code, has_cons.then_some(cons), subs_off);
 
+        let trig_list = match triggers {
+            Some(t) => t,
+            None => {
+                // Unanchorable fallback (e.g. VI:-only or pure-wildcard): checked in tiny SEC_FALLBACK_LDB!
+                self.fallback_ldbs.push((target as u32, id));
+                Vec::new()
+            }
+        };
+
         for (idx, ps) in parsed_subs.iter().enumerate() {
-            let is_trig = triggers.contains(&idx);
+            let is_trig = trig_list.contains(&idx);
             let trig_arg = is_trig.then_some(id);
             match ps {
                 ParsedSub::Hex(vs) => {
@@ -885,9 +988,131 @@ impl Builder {
                     let pid = self.push_pcre(trig_code, pat, *flags, *off);
                     self.sig_subs_raw.push(((SUB_PCRE << 30) | pid, 0));
                 }
+                ParsedSub::ByteCmp { trig_sub, nbytes, big_endian, op, rel_off, val } => {
+                    let bcid = self.push_bytecmp(*trig_sub, *nbytes, *big_endian, *op, *rel_off, *val);
+                    self.sig_subs_raw.push(((SUB_BYTECMP << 30) | bcid, 0));
+                }
             }
         }
         Ok(())
+    }
+
+    fn add_yara_rule(&mut self, rule: yara::YaraRule) -> Result<()> {
+        if self.ignored(&rule.name) { bail!("ignored by .ign/.ign2"); }
+        let (ast, max_sub) = parse_expr(&rule.clam_expr)?;
+        if max_sub > rule.strings.len() || rule.strings.len() > 64 {
+            bail!("yara expr out of bounds");
+        }
+        let mut parsed_subs = Vec::with_capacity(rule.strings.len());
+        for ys in &rule.strings {
+            match &ys.kind {
+                yara::YaraStringKind::Hex(h) => {
+                    let base = pattern::parse(h)?;
+                    let base_flags = (if ys.nocase { SP_NOCASE } else { 0 }) | (if ys.fullword { SP_FULLWORD } else { 0 });
+                    let off = Offset { kind: OFF_ANY, sec: 0, a: 0, b: 0 };
+                    let mut vs = Vec::new();
+                    if !ys.wide || ys.ascii {
+                        let mut elems = base.clone();
+                        if ys.nocase { pattern::lowercase(&mut elems); }
+                        let trig_score = variant_trigger_score(&elems, off, base_flags);
+                        vs.push(Variant { elems, off, flags: base_flags, trig_score });
+                    }
+                    if ys.wide {
+                        let mut elems = pattern::widen(&base);
+                        if ys.nocase { pattern::lowercase(&mut elems); }
+                        let wflags = base_flags | SP_WIDE;
+                        let trig_score = variant_trigger_score(&elems, off, wflags);
+                        vs.push(Variant { elems, off, flags: wflags, trig_score });
+                    }
+                    parsed_subs.push(ParsedSub::Hex(vs));
+                }
+                yara::YaraStringKind::Regex { pat, flags } => {
+                    let mut fl = *flags;
+                    if ys.nocase { fl |= PCRE_I; }
+                    if build_pcre_compiled(pat, fl).is_err() {
+                        fl |= PCRE_FANCY;
+                        build_pcre_compiled(pat, fl)?;
+                    }
+                    // YARA regex has no hex trigger expr — create an always-true empty trigger or depend on first hex subsig
+                    let trig_ast = ExprAst::Sub(0);
+                    let mut trig_code = Vec::new();
+                    trig_ast.emit(&mut trig_code);
+                    parsed_subs.push(ParsedSub::Pcre {
+                        trig_ast,
+                        trig_code,
+                        pat: pat.clone(),
+                        flags: fl,
+                        off: Offset { kind: OFF_ANY, sec: 0, a: 0, b: 0 },
+                    });
+                }
+            }
+        }
+        let triggers = required_triggers(&ast, &parsed_subs, 0);
+        let mut expr_code = Vec::new();
+        ast.emit(&mut expr_code);
+        let has_cons = rule.min_fsize > 0 || rule.max_fsize < u32::MAX;
+        let cons = [rule.min_fsize, rule.max_fsize, 0, u32::MAX, 0, u32::MAX, CONT_NONE, 0, 0, 0];
+        let subs_off = self.sig_subs_raw.len() as u32;
+        let id = self.push_sig(&rule.name, KIND_LDB, parsed_subs.len(), &expr_code, has_cons.then_some(cons), subs_off);
+        let trig_list = match triggers {
+            Some(t) => t,
+            None => {
+                self.fallback_ldbs.push((rule.target as u32, id));
+                Vec::new()
+            }
+        };
+        for (idx, ps) in parsed_subs.iter().enumerate() {
+            let is_trig = trig_list.contains(&idx);
+            let trig_arg = is_trig.then_some(id);
+            match ps {
+                ParsedSub::Hex(vs) => {
+                    if vs.len() == 1 {
+                        let sp0 = self.register_sub(&vs[0], rule.target, trig_arg);
+                        self.sig_subs_raw.push(((SUB_HEX1 << 30) | sp0, 0));
+                    } else {
+                        let sp0 = self.register_sub(&vs[0], rule.target, trig_arg);
+                        let sp1 = self.register_sub(&vs[1], rule.target, trig_arg);
+                        self.sig_subs_raw.push(((SUB_HEX2 << 30) | sp0, sp1));
+                    }
+                }
+                ParsedSub::Pcre { trig_code, pat, flags, off, .. } => {
+                    let pid = self.push_pcre(trig_code, pat, *flags, *off);
+                    self.sig_subs_raw.push(((SUB_PCRE << 30) | pid, 0));
+                }
+                ParsedSub::ByteCmp { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Import flat threat-intel hash feeds (`.sha256`, `.md5`, `.sha1`, `.txt`, `.csv` — e.g. MalwareBazaar).
+    fn add_hash_feed_line(&mut self, line: &str, source: &str) {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with("\"first_seen") || l.starts_with("sha256") {
+            return;
+        }
+        // Supports: `<hash>`, `<hash> <name>`, `<hash>,<name>`, or MalwareBazaar CSV (`"date","sha256","md5","sha1",...,"sig"`)
+        let cols: Vec<&str> = if l.contains(',') {
+            l.split(',').map(|c| c.trim().trim_matches('"')).collect()
+        } else {
+            l.split_whitespace().collect()
+        };
+        for (idx, col) in cols.iter().enumerate() {
+            if matches!(col.len(), 32 | 40 | 64) && col.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let sig_label = if cols.len() >= 9 && !cols[8].is_empty() && !cols[8].eq_ignore_ascii_case("n/a") {
+                    Some(cols[8])
+                } else {
+                    cols.get(idx + 1)
+                        .copied()
+                        .filter(|s| !s.is_empty() && !matches!(s.len(), 32 | 40 | 64))
+                };
+                let name = sig_label
+                    .map(|s| format!("Feed.{source}.{s}"))
+                    .unwrap_or_else(|| format!("Feed.{source}.{}", &col[..12]));
+                self.add_hash(HK_FILE, col, "*", &name, "threat-intel hash feed");
+                return;
+            }
+        }
     }
 
     fn member_stream(&mut self, name: &str, reader: &mut dyn BufRead, pass: u8) -> Result<()> {
@@ -910,20 +1135,25 @@ impl Builder {
             }
             return Ok(());
         }
+        let is_pua = matches!(ext.as_str(), "hdu" | "hsu" | "mdu" | "msu" | "ndu" | "ldu");
+        if is_pua && !self.opts.include_pua {
+            self.stats.skip(format!("PUA database .{ext} (pass --include-pua to load)"));
+            return Ok(());
+        }
         match ext.as_str() {
-            "hdb" | "hsb" | "mdb" | "msb" | "fp" | "sfp" | "ndb" | "ldb" => {
+            "hdb" | "hsb" | "hdu" | "hsu" | "mdb" | "msb" | "mdu" | "msu" | "fp" | "sfp" | "ndb" | "ndu" | "ldb" | "ldu" | "idb" => {
                 let mut line_buf = Vec::new();
                 while reader.read_until(b'\n', &mut line_buf)? > 0 {
                     let s = String::from_utf8_lossy(&line_buf);
                     let l = s.trim_end_matches(['\r', '\n']);
                     if !l.is_empty() && !l.starts_with('#') {
                         match ext.as_str() {
-                            "hdb" | "hsb" => {
+                            "hdb" | "hsb" | "hdu" | "hsu" => {
                                 let f: Vec<&str> = l.split(':').collect();
                                 if f.len() >= 3 { self.add_hash(HK_FILE, f[0], f[1], f[2], "file hash (hdb/hsb)"); }
                                 else { self.stats.skip("hdb/hsb: malformed"); }
                             }
-                            "mdb" | "msb" => {
+                            "mdb" | "msb" | "mdu" | "msu" => {
                                 let f: Vec<&str> = l.split(':').collect();
                                 if f.len() >= 3 { self.add_hash(HK_PESECT, f[1], f[0], f[2], "PE section hash (mdb/msb)"); }
                                 else { self.stats.skip("mdb/msb: malformed"); }
@@ -932,22 +1162,43 @@ impl Builder {
                                 let f: Vec<&str> = l.split(':').collect();
                                 if f.len() >= 2 { self.add_hash(HK_FP, f[0], f[1], "", "allow-list hash (fp/sfp)"); }
                             }
-                            "ndb" => match self.add_ndb(l) {
+                            "ndb" | "ndu" => match self.add_ndb(l) {
                                 Ok(()) => self.stats.ok("body signature (ndb)"),
                                 Err(e) => self.stats.skip(format!("ndb: {e}")),
                             },
-                            "ldb" => match self.add_ldb(l) {
+                            "ldb" | "ldu" => match self.add_ldb(l) {
                                 Ok(()) => self.stats.ok("logical signature (ldb)"),
                                 Err(e) => self.stats.skip(format!("ldb: {e}")),
                             },
+                            "idb" => self.add_idb(l),
                             _ => {}
                         }
                     }
                     line_buf.clear();
                 }
             }
+            "yar" | "yara" => {
+                let mut src = String::new();
+                reader.read_to_string(&mut src)?;
+                let (rules, skipped) = yara::parse_yara_file(&src);
+                for _ in 0..skipped { self.stats.skip("yara: unsupported syntax"); }
+                for r in rules {
+                    match self.add_yara_rule(r) {
+                        Ok(()) => self.stats.ok("YARA rule (yar)"),
+                        Err(e) => self.stats.skip(format!("yara: {e}")),
+                    }
+                }
+            }
+            "sha256" | "md5" | "sha1" | "csv" | "txt" => {
+                let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("feed").to_string();
+                let mut line_buf = Vec::new();
+                while reader.read_until(b'\n', &mut line_buf)? > 0 {
+                    let s = String::from_utf8_lossy(&line_buf);
+                    self.add_hash_feed_line(&s, &stem);
+                    line_buf.clear();
+                }
+            }
             "ign" | "ign2" | "info" | "cfg" | "COPYING" | "" => {}
-            "hdu" | "hsu" | "mdu" | "msu" | "ndu" | "ldu" => self.stats.skip(format!("PUA database .{ext} (not loaded)")),
             other => self.stats.skip(format!("unsupported database .{other}")),
         }
         Ok(())
@@ -984,7 +1235,6 @@ impl Builder {
             }
             (Vec::new(), 0)
         };
-
         let mut freq: HashMap<(u8, u32), u32> = HashMap::new();
         let mut evs_buf = Vec::new();
         for s in &self.subs {
@@ -993,19 +1243,29 @@ impl Builder {
             let (cands, _) = best_width_cands(&evs_buf);
             let mut seen = HashSet::new();
             for (_, _, k) in cands {
-                if seen.insert(k) {
-                    *freq.entry((s.target, k)).or_default() += 1;
-                }
+                if seen.insert(k) { *freq.entry((s.target, k)).or_default() += 1; }
             }
         }
-
         self.subs
             .iter()
             .map(|s| {
                 let evs = pattern::decode(prog(s));
-                let (cands, width) = best_width_cands(&evs);
+                let (mut cands, width) = best_width_cands(&evs);
                 if width == 0 {
                     return Anchor { elem: 0, byte: 0, len: 0, key: 0, conf_rel: 0, conf_val: 0, conf_mask: 0, max_anchor_end: None };
+                }
+                // For narrow fixed-offset indexed signatures (e.g. `0:wget -O*/tmp/...`), always prefer an
+                // anchor within the bounded prefix before any unbounded `*` so it goes into `SEC_FIXED`
+                // instead of scanning the entire file on a common post-wildcard token.
+                if s.indexed && matches!(s.off.kind, OFF_ABS | OFF_EOF | OFF_EP | OFF_SEC | OFF_SL) && s.off.b <= 4096 {
+                    let bounded: Vec<_> = cands
+                        .iter()
+                        .copied()
+                        .filter(|&(el, by, _)| max_dist_to_anchor_end(&evs, el as usize, by as usize, width).is_some())
+                        .collect();
+                    if !bounded.is_empty() {
+                        cands = bounded;
+                    }
                 }
                 let (elem, byte, key) = if s.indexed {
                     cands
@@ -1024,29 +1284,93 @@ impl Builder {
                 } else {
                     (0, 0, 0)
                 };
-                let max_anchor_end = if s.indexed {
-                    max_dist_to_anchor_end(&evs, elem as usize, byte as usize, width)
-                } else {
-                    None
-                };
+                let max_anchor_end = if s.indexed { max_dist_to_anchor_end(&evs, elem as usize, byte as usize, width) } else { None };
                 Anchor { elem, byte, len: width as u8, key, conf_rel, conf_val, conf_mask, max_anchor_end }
             })
             .collect()
     }
 
+    /// Stream sections directly to the temporary output file and free each memory
+    /// buffer immediately after writing to keep peak compiler RAM low!
     fn write(mut self, out: &Path) -> Result<()> {
         self.sub_buckets = HashMap::new();
         self.ignore = HashSet::new();
 
-        // Reorder `self.subs` by `(indexed desc, target asc)` AND pack `self.progs` in the same order
-        // so active targets sit contiguously on disk -> minimal RSS and superior cache locality!
+        // Reserve space for directory header at offset 0 (max MAX_SECTION entries)
+        let tmp: PathBuf = out.with_extension("tmp");
+        let dir_reserve = (16 + MAX_SECTION * 24 + 7) & !7;
+        let mut f = std::io::BufWriter::with_capacity(256 << 10, std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?);
+        f.write_all(&vec![0u8; dir_reserve])?;
+        let mut cur_off = dir_reserve as u64;
+        let mut dir_entries: Vec<(u32, u64, u64)> = Vec::new();
+
+        let mut emit_section = |id: u32, data: &[u8]| -> Result<()> {
+            if data.is_empty() { return Ok(()); }
+            let start = cur_off;
+            f.write_all(data)?;
+            let pad = (8 - data.len() % 8) % 8;
+            if pad > 0 { f.write_all(&[0u8; 8][..pad])?; }
+            cur_off += (data.len() + pad) as u64;
+            dir_entries.push((id, start, data.len() as u64));
+            Ok(())
+        };
+
+        // 1. Write & immediately drop large standalone sections FIRST to slash peak RAM!
+        let mut meta = String::new();
+        for i in &self.infos { meta.push_str(&format!("{}:{}:{}\n", i.name, i.version, i.date)); }
+        emit_section(SEC_META, meta.as_bytes())?;
+        drop(meta);
+
+        let names_buf = std::mem::take(&mut self.names);
+        emit_section(SEC_NAMES, &names_buf)?;
+        drop(names_buf);
+
+        for (i, hv) in std::mem::take(&mut self.hashes).into_iter().enumerate() {
+            if let Some(b) = build_hash_section(hv) {
+                emit_section(SEC_HASH + i as u32, &b)?;
+            }
+        }
+        emit_section(SEC_SIGS, &std::mem::take(&mut self.sigs))?;
+        emit_section(SEC_CONS, &std::mem::take(&mut self.cons))?;
+        emit_section(SEC_EXPRS, &std::mem::take(&mut self.exprs))?;
+        emit_section(SEC_PCRES, &std::mem::take(&mut self.pcres))?;
+        emit_section(SEC_PCRE_DATA, &std::mem::take(&mut self.pcre_data))?;
+        emit_section(SEC_BYTECMP, &std::mem::take(&mut self.bytecmps))?;
+        emit_section(SEC_ICONS, &std::mem::take(&mut self.icons))?;
+
+        // Fuzzy image hashes (sorted by 64-bit hash)
+        let mut fimgs = std::mem::take(&mut self.fuzzy_imgs);
+        if !fimgs.is_empty() {
+            fimgs.sort_unstable();
+            let mut b = Vec::with_capacity(fimgs.len() * 16);
+            for (h, sid) in &fimgs {
+                b.extend_from_slice(&h.to_le_bytes());
+                b.extend_from_slice(&sid.to_le_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+            }
+            emit_section(SEC_FUZZY_IMG, &b)?;
+        }
+        let nfuzzy = fimgs.len();
+        drop(fimgs);
+
+        let fls = std::mem::take(&mut self.fallback_ldbs);
+        if !fls.is_empty() {
+            let mut b = Vec::with_capacity(fls.len() * 8);
+            for (t, sid) in &fls {
+                b.extend_from_slice(&t.to_le_bytes());
+                b.extend_from_slice(&sid.to_le_bytes());
+            }
+            emit_section(SEC_FALLBACK_LDB, &b)?;
+        }
+        let nfallback = fls.len();
+        drop(fls);
+
+        // 2. Reorder SubPats by `(indexed desc, target asc)` & pack `progs`
         let nsubs = self.subs.len();
         let mut order: Vec<usize> = (0..nsubs).collect();
         order.sort_by_key(|&i| (!self.subs[i].indexed, self.subs[i].target));
         let mut old_to_new = vec![0u32; nsubs];
-        for (new_id, &old_id) in order.iter().enumerate() {
-            old_to_new[old_id] = new_id as u32;
-        }
+        for (new_id, &old_id) in order.iter().enumerate() { old_to_new[old_id] = new_id as u32; }
         let old_subs = std::mem::take(&mut self.subs);
         let old_progs = std::mem::take(&mut self.progs);
         let mut new_subs = Vec::with_capacity(nsubs);
@@ -1063,7 +1387,7 @@ impl Builder {
         self.subs = new_subs;
         self.progs = new_progs;
 
-        // Remap `sig_subs_raw` to new subpat IDs and serialize SEC_SIG_SUBS
+        // Remap and stream SEC_SIG_SUBS immediately
         let mut sig_subs = Vec::with_capacity(self.sig_subs_raw.len() * 8);
         for (w0, w1) in std::mem::take(&mut self.sig_subs_raw) {
             let tag = w0 >> 30;
@@ -1087,21 +1411,15 @@ impl Builder {
             }
         }
         drop(old_to_new);
+        emit_section(SEC_SIG_SUBS, &sig_subs)?;
+        drop(sig_subs);
 
-        let mut sections: Vec<(u32, Vec<u8>)> = Vec::new();
-        let mut meta = String::new();
-        for i in &self.infos {
-            meta.push_str(&format!("{}:{}:{}\n", i.name, i.version, i.date));
-        }
-        sections.push((SEC_META, meta.into_bytes()));
-
+        // 3. Choose anchors, stream SUBPATS / REFS / PROGS, then stream anchor tables
         let anchors = self.choose_anchors();
         let mut subrecs = Vec::with_capacity(self.subs.len() * SUBPAT_SIZE);
         let mut refs: Vec<u8> = Vec::new();
-        // Per-target full-file anchor tables (nocase folded into exact!)
         let mut anchor4_tables: BTreeMap<u32, Vec<[u32; 4]>> = BTreeMap::new();
         let mut short_tables: BTreeMap<u32, Vec<[u32; 4]>> = BTreeMap::new();
-        // Per-target fixed-offset tables: (regions_map, anchor4_ents, short_ents)
         let mut fixed_regions: BTreeMap<u32, BTreeMap<(u8, u8), (i32, i32)>> = BTreeMap::new();
         let mut fixed_a4: BTreeMap<u32, Vec<[u32; 4]>> = BTreeMap::new();
         let mut fixed_short: BTreeMap<u32, Vec<[u32; 4]>> = BTreeMap::new();
@@ -1112,9 +1430,7 @@ impl Builder {
             let rec_id = rec_id as u32;
             let refs_off = (refs.len() / 4) as u32;
             let nrefs = s.refs.len() as u32;
-            for &r in &s.refs {
-                refs.extend_from_slice(&r.to_le_bytes());
-            }
+            for &r in &s.refs { refs.extend_from_slice(&r.to_le_bytes()); }
             subrecs.extend_from_slice(&s.prog_off.to_le_bytes());
             subrecs.extend_from_slice(&s.prog_len.to_le_bytes());
             subrecs.extend_from_slice(&refs_off.to_le_bytes());
@@ -1133,18 +1449,13 @@ impl Builder {
                 let nc_bit = if nocase { ENT_NOCASE_BIT } else { 0 };
                 let ent_meta = rec_id | nc_bit | ((a.conf_rel as u8 as u32) << 24);
                 let keys = if nocase { expand_case_keys(a.key, a.len as usize) } else { vec![a.key] };
-
-                // Check if this trigger qualifies as a narrow fixed-offset trigger!
                 let is_fixed = matches!(s.off.kind, OFF_ABS | OFF_EOF | OFF_EP | OFF_SEC | OFF_SL)
                     && s.off.b <= 256
                     && a.max_anchor_end.is_some();
-
                 let tgt = s.target as u32;
                 if is_fixed {
                     fixed_cnt += 1;
                     let max_end = a.max_anchor_end.unwrap() as i32;
-                    // For OFF_EOF, base is `len - off_a`, so anchor sits in `[len - off_a .. len - off_a + off_b + max_end]`.
-                    // Store relative signed interval `(lo_delta, hi_delta)` relative to the anchor base!
                     let (lo_d, hi_d) = if s.off.kind == OFF_EOF {
                         (-s.off.a, -s.off.a + s.off.b as i32 + max_end)
                     } else {
@@ -1154,18 +1465,16 @@ impl Builder {
                     reg.0 = reg.0.min(lo_d);
                     reg.1 = reg.1.max(hi_d);
                     for k in keys {
-                        if a.len == 4 {
-                            fixed_a4.entry(tgt).or_default().push([k, ent_meta, a.conf_val, a.conf_mask]);
-                        } else {
+                        if a.len == 4 { fixed_a4.entry(tgt).or_default().push([k, ent_meta, a.conf_val, a.conf_mask]); }
+                        else {
                             let ek = if a.len == 2 { k | SHORT_IS2_BIT } else { k };
                             fixed_short.entry(tgt).or_default().push([ek, ent_meta, a.conf_val, a.conf_mask]);
                         }
                     }
                 } else {
                     for k in keys {
-                        if a.len == 4 {
-                            anchor4_tables.entry(tgt).or_default().push([k, ent_meta, a.conf_val, a.conf_mask]);
-                        } else {
+                        if a.len == 4 { anchor4_tables.entry(tgt).or_default().push([k, ent_meta, a.conf_val, a.conf_mask]); }
+                        else {
                             let ek = if a.len == 2 { k | SHORT_IS2_BIT } else { k };
                             short_tables.entry(tgt).or_default().push([ek, ent_meta, a.conf_val, a.conf_mask]);
                         }
@@ -1178,28 +1487,24 @@ impl Builder {
         self.subs = Vec::new();
         drop(anchors);
 
-        sections.push((SEC_SUBPATS, subrecs));
-        sections.push((SEC_REFS, refs));
-        sections.push((SEC_PROGS, std::mem::take(&mut self.progs)));
-        sections.push((SEC_SIGS, std::mem::take(&mut self.sigs)));
-        sections.push((SEC_CONS, std::mem::take(&mut self.cons)));
-        sections.push((SEC_EXPRS, std::mem::take(&mut self.exprs)));
-        sections.push((SEC_SIG_SUBS, sig_subs));
-        sections.push((SEC_PCRES, std::mem::take(&mut self.pcres)));
-        sections.push((SEC_PCRE_DATA, std::mem::take(&mut self.pcre_data)));
+        emit_section(SEC_SUBPATS, &subrecs)?;
+        drop(subrecs);
+        emit_section(SEC_REFS, &refs)?;
+        drop(refs);
+        emit_section(SEC_PROGS, &std::mem::take(&mut self.progs))?;
 
         let mut table_stats = Vec::new();
         for (tgt, ents) in anchor4_tables {
             let n = ents.len();
             let b = build_anchor_section(ents);
             table_stats.push(format!("target {tgt} (4-byte full): {n} entries, {} KiB", b.len() / 1024));
-            sections.push((SEC_ANCHOR + tgt, b));
+            emit_section(SEC_ANCHOR + tgt, &b)?;
         }
         for (tgt, ents) in short_tables {
             let n = ents.len();
             let b = build_short_section(ents);
             table_stats.push(format!("target {tgt} (2/3-byte full): {n} entries, {} KiB", b.len() / 1024));
-            sections.push((SEC_SHORT + tgt, b));
+            emit_section(SEC_SHORT + tgt, &b)?;
         }
         for (tgt, regs) in fixed_regions {
             let a4_ents = fixed_a4.remove(&tgt).unwrap_or_default();
@@ -1208,9 +1513,7 @@ impl Builder {
             let a4_sec = if a4_ents.is_empty() { Vec::new() } else { build_anchor_section(a4_ents) };
             let sh_sec = if sh_ents.is_empty() { Vec::new() } else { build_short_section(sh_ents) };
             let mut b = Vec::with_capacity(16 + regs.len() * 16 + a4_sec.len() + sh_sec.len() + 8);
-            for x in [regs.len() as u32, a4_sec.len() as u32, sh_sec.len() as u32, 0] {
-                b.extend_from_slice(&x.to_le_bytes());
-            }
+            for x in [regs.len() as u32, a4_sec.len() as u32, sh_sec.len() as u32, 0] { b.extend_from_slice(&x.to_le_bytes()); }
             for ((kind, sec), (lo_d, hi_d)) in &regs {
                 let tag = (*kind as u32) | ((*sec as u32) << 8);
                 b.extend_from_slice(&tag.to_le_bytes());
@@ -1222,63 +1525,41 @@ impl Builder {
             while b.len() % 8 != 0 { b.push(0); }
             b.extend_from_slice(&sh_sec);
             table_stats.push(format!("target {tgt} (fixed-offset, {} regions): {n_total} entries, {} KiB", regs.len(), b.len() / 1024));
-            sections.push((SEC_FIXED + tgt, b));
+            emit_section(SEC_FIXED + tgt, &b)?;
         }
 
-        for (i, hv) in std::mem::take(&mut self.hashes).into_iter().enumerate() {
-            if let Some(b) = build_hash_section(hv) {
-                sections.push((SEC_HASH + i as u32, b));
-            }
-        }
-        sections.push((SEC_NAMES, std::mem::take(&mut self.names)));
-
-        let tmp: PathBuf = out.with_extension("tmp");
-        {
-            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?);
-            let dir_len = 16 + sections.len() * 24;
-            let mut off = (dir_len + 7) & !7;
-            let mut dir = Vec::new();
-            dir.extend_from_slice(MAGIC);
-            dir.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+        // Write directory at offset 0 and sync
+        f.flush()?;
+        let mut file = f.into_inner()?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut dir = Vec::with_capacity(dir_reserve);
+        dir.extend_from_slice(MAGIC);
+        dir.extend_from_slice(&(dir_entries.len() as u32).to_le_bytes());
+        dir.extend_from_slice(&0u32.to_le_bytes());
+        for (id, off, len) in &dir_entries {
+            dir.extend_from_slice(&id.to_le_bytes());
             dir.extend_from_slice(&0u32.to_le_bytes());
-            for (id, data) in &sections {
-                dir.extend_from_slice(&id.to_le_bytes());
-                dir.extend_from_slice(&0u32.to_le_bytes());
-                dir.extend_from_slice(&(off as u64).to_le_bytes());
-                dir.extend_from_slice(&(data.len() as u64).to_le_bytes());
-                off = (off + data.len() + 7) & !7;
-            }
-            dir.resize((dir_len + 7) & !7, 0);
-            f.write_all(&dir)?;
-            for (_, data) in &sections {
-                f.write_all(data)?;
-                let pad = (8 - data.len() % 8) % 8;
-                f.write_all(&[0u8; 8][..pad])?;
-            }
-            f.flush()?;
-            f.get_ref().sync_all()?;
+            dir.extend_from_slice(&off.to_le_bytes());
+            dir.extend_from_slice(&len.to_le_bytes());
         }
+        file.write_all(&dir)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, out)?;
 
         let size = std::fs::metadata(out)?.len();
         eprintln!("Loaded:");
-        for (k, v) in &self.stats.loaded {
-            eprintln!("  {v:>9}  {k}");
-        }
+        for (k, v) in &self.stats.loaded { eprintln!("  {v:>9}  {k}"); }
         let total_skip: u64 = self.stats.skipped.values().sum();
         eprintln!("Skipped ({total_skip}):");
         let mut sk: Vec<_> = self.stats.skipped.iter().collect();
         sk.sort_by(|a, b| b.1.cmp(a.1));
-        for (k, v) in sk {
-            eprintln!("  {v:>9}  {k}");
-        }
+        for (k, v) in sk { eprintln!("  {v:>9}  {k}"); }
         eprintln!(
-            "Unique subpatterns: {nsubs} ({indexed_cnt} indexed triggers: {} full-file + {fixed_cnt} fixed-offset -> {nrefs} refs, {} PCREs, {} total signatures)",
-            indexed_cnt - fixed_cnt, self.npcres, self.nsigs
+            "Unique subpatterns: {nsubs} ({indexed_cnt} triggers: {} full + {fixed_cnt} fixed -> {nrefs} refs; {} PCREs, {nfuzzy} fuzzy_img, {} icons, {nfallback} fallback LDBs, {} total sigs)",
+            indexed_cnt - fixed_cnt, self.npcres, self.nicons, self.nsigs
         );
-        for t in table_stats {
-            eprintln!("  {t}");
-        }
+        for t in table_stats { eprintln!("  {t}"); }
         eprintln!("Wrote {} ({:.1} MiB)", out.display(), size as f64 / 1048576.0);
         Ok(())
     }
@@ -1293,9 +1574,7 @@ fn build_hash_section_typed<const N: usize>(mut ents: Vec<([u8; N], u32, u32)>) 
     sizes.sort_unstable();
     sizes.dedup();
     let mut index = vec![0u32; 65537];
-    for e in &ents {
-        index[(((e.0[0] as usize) << 8) | e.0[1] as usize) + 1] += 1;
-    }
+    for e in &ents { index[(((e.0[0] as usize) << 8) | e.0[1] as usize) + 1] += 1; }
     for j in 1..index.len() { index[j] += index[j - 1]; }
     let mut b = Vec::with_capacity(16 + sizes.len() * 4 + index.len() * 4 + ents.len() * (N + 8));
     for x in [ents.len() as u32, N as u32, wild as u32, sizes.len() as u32] { b.extend_from_slice(&x.to_le_bytes()); }
@@ -1317,7 +1596,12 @@ fn build_hash_section(hv: HashVec) -> Option<Vec<u8>> {
     }
 }
 
+#[allow(dead_code)]
 pub fn compile(inputs: &[PathBuf], out: &Path) -> Result<()> {
+    compile_with_opts(inputs, out, CompileOptions::default())
+}
+
+pub fn compile_with_opts(inputs: &[PathBuf], out: &Path, opts: CompileOptions) -> Result<()> {
     let mut files: Vec<PathBuf> = Vec::new();
     for p in inputs {
         if p.is_dir() {
@@ -1331,7 +1615,7 @@ pub fn compile(inputs: &[PathBuf], out: &Path) -> Result<()> {
         }
     }
     if files.is_empty() { bail!("no database files found"); }
-    let mut b = Builder::new();
+    let mut b = Builder::new(opts);
     for pass in 0..2 {
         for f in &files {
             b.load_path(f, pass).with_context(|| format!("loading {}", f.display()))?;

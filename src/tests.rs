@@ -310,7 +310,7 @@ fn test_archives_and_heuristics_and_malformed_inputs() {
 
     // Corrupt .cldb must return clean Err without panicking
     let corrupt_path = dir.join("corrupt.cldb");
-    std::fs::write(&corrupt_path, b"CLDB\x05\0\0\0\xFF\xFF\xFF\xFF\0\0\0\0").unwrap();
+    std::fs::write(&corrupt_path, b"CLDB\x06\0\0\0\xFF\xFF\xFF\xFF\0\0\0\0").unwrap();
     assert!(Db::open(&corrupt_path).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -333,13 +333,176 @@ fn test_cache_and_config() {
     let cp = dir.join("clamlite.conf");
     std::fs::write(
         &cp,
-        "DatabaseFile /tmp/a.cldb\nLocalSocket /tmp/a.sock\nLocalSocketMode 0660\nMaxThreads 6\nCacheSize 1024\nAlertEncrypted yes\n",
+        "DatabaseFile /tmp/a.cldb\nLocalSocket /tmp/a.sock\nLocalSocketMode 0660\nHttpAddr 127.0.0.1:8080\nHttpApiKey secret123\nMaxThreads 6\nCacheSize 1024\nAlertEncrypted yes\n",
     )
     .unwrap();
     let cfg = load_config(&cp).unwrap();
     assert_eq!(cfg.threads, Some(6));
     assert_eq!(cfg.socket_mode, Some(0o660));
+    assert_eq!(cfg.http_addr.as_deref(), Some("127.0.0.1:8080"));
+    assert_eq!(cfg.http_api_key.as_deref(), Some("secret123"));
     assert_eq!(cfg.cache_size, Some(1024));
     assert!(cfg.limits.alert_encrypted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fuzzy_img_parity_and_ldb() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    let make_png = |f: &dyn Fn(u32, u32) -> [u8; 3]| -> Vec<u8> {
+        let mut im = RgbImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                im.put_pixel(x, y, Rgb(f(x, y)));
+            }
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        im.write_to(&mut buf, ImageFormat::Png).unwrap();
+        buf.into_inner()
+    };
+
+    // Exact bit-for-bit parity with `sigtool --fuzzy-img` (ClamAV 1.5.4)
+    let checker = make_png(&|x, y| if ((x / 8) + (y / 8)) % 2 == 0 { [255; 3] } else { [0; 3] });
+    let quad = make_png(&|x, y| {
+        if x < 32 && y < 32 { [255, 0, 0] }
+        else if x >= 32 && y < 32 { [0, 255, 0] }
+        else if x < 32 { [0, 0, 255] }
+        else { [255, 255, 255] }
+    });
+    assert_eq!(crate::img::fuzzy_image_hash(&checker), Some(0x8055_0055_0055_0055));
+    assert_eq!(crate::img::fuzzy_image_hash(&quad), Some(0xb34c_b2b3_494c_b2b3));
+
+    // Also verify real system PNGs if present on host
+    for (path, expected) in [
+        ("/usr/share/pixmaps/debian-logo.png", 0xc495_4f5a_1c69_7939u64),
+        ("/usr/share/pixmaps/htop.png", 0xc2b6_27b2_c8e3_3f18u64),
+    ] {
+        if let Ok(b) = std::fs::read(path) {
+            assert_eq!(crate::img::fuzzy_image_hash(&b), Some(expected), "mismatch on {path}");
+        }
+    }
+
+    // Corrupt / truncated images must cleanly return None
+    assert_eq!(crate::img::fuzzy_image_hash(b"\x89PNG\r\n\x1a\ncorrupt"), None);
+    assert_eq!(crate::img::fuzzy_image_hash(b""), None);
+
+    // End-to-end LDB detection on raw PNG AND embedded HTML data:image/png;base64,...
+    let sigs = "Test.Phish.Logo;Engine:150-255,Target:5;0;fuzzy_img#b34cb2b3494cb2b3#0\n";
+    let (dir, db) = compile_sig_files("fuzzy", &[("f.ldb", sigs)]);
+    let lim = Limits::default();
+    assert_eq!(Scanner::new(&db, &lim).scan(&quad), Some("Test.Phish.Logo".into()));
+    assert_eq!(Scanner::new(&db, &lim).scan(&checker), None);
+
+    // Embed the quad PNG as base64 inside an HTML page
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in quad.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        b64.push(B64[((n >> 18) & 63) as usize] as char);
+        b64.push(B64[((n >> 12) & 63) as usize] as char);
+        b64.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+        b64.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+    }
+    let html = format!("<html><body><img src=\"data:image/png;base64,{b64}\"></body></html>");
+    assert_eq!(Scanner::new(&db, &lim).scan(html.as_bytes()), Some("Test.Phish.Logo".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v6_parity_features() {
+    let ldb = concat!(
+        // 1. Fancy-regex backreference + named backreference (?P=name)
+        "Test.FancyBackref;Target:0;0&1;46414e43595f;0/FANCY_(?<tok>[a-z]{4})_(?P=tok)/i\n",
+        // 2. Fancy-regex negative lookbehind
+        "Test.FancyLookbehind;Target:0;0&1;696e6a656374;0/(?<!\\w)inject\\d+\\.js/\n",
+        // 3. Multi-byte negated alternative !(536574) ("Set")
+        "Test.NegMultiAlt;Target:0;0;41424344!(536574)45464748\n",
+        // 4. ByteCmp: 2-byte big-endian unsigned > 512 at offset +4 from subsig 0
+        "Test.ByteCmp;Target:0;0&1;42434d50;0(>>4#ib2#>512)\n",
+        // 5. Semicolon inside PCRE + spaces in expression
+        "Test.SemiPcre;Target:0;0 & 1;53454d49;0/SEMI;BAR/i\n",
+        // 6. HandlerType:CL_TYPE_HTML
+        "Test.HandlerHtml;Target:0,HandlerType:CL_TYPE_HTML;0;48414e444c45525f48544d4c\n",
+    );
+    let (dir, db) = compile_sig_files("v6feat", &[("v6.ldb", ldb)]);
+    let lim = Limits::default();
+
+    // Fancy backreference
+    assert_eq!(Scanner::new(&db, &lim).scan(b"xx FANCY_abcd_ABCD yy"), Some("Test.FancyBackref".into()));
+    assert_eq!(Scanner::new(&db, &lim).scan(b"xx FANCY_abcd_efgh yy"), None);
+
+    // Fancy lookbehind
+    assert_eq!(Scanner::new(&db, &lim).scan(b"run inject42.js now"), Some("Test.FancyLookbehind".into()));
+    assert_eq!(Scanner::new(&db, &lim).scan(b"run myinject42.js now"), None);
+
+    // Multi-byte negated alternative
+    assert_eq!(Scanner::new(&db, &lim).scan(b"ABCDXyzEFGH"), Some("Test.NegMultiAlt".into()));
+    assert_eq!(Scanner::new(&db, &lim).scan(b"ABCDSetEFGH"), None);
+
+    // ByteCmp: big-endian u16 at +4 from "BCMP"
+    assert_eq!(Scanner::new(&db, &lim).scan(b"BCMP\x02\x01"), Some("Test.ByteCmp".into())); // 513 > 512
+    assert_eq!(Scanner::new(&db, &lim).scan(b"BCMP\x02\x00"), None); // 512 not > 512
+
+    // Semicolon inside PCRE + spaces in expr
+    assert_eq!(Scanner::new(&db, &lim).scan(b"prefix SEMI;bar suffix"), Some("Test.SemiPcre".into()));
+
+    // HandlerType:CL_TYPE_HTML
+    assert_eq!(Scanner::new(&db, &lim).scan(b"<html><body>HANDLER_HTML</body></html>"), Some("Test.HandlerHtml".into()));
+    assert_eq!(Scanner::new(&db, &lim).scan(b"plain text HANDLER_HTML"), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_yara_and_hash_feeds() {
+    let yar = r#"
+rule Yara_WebShell_Demo {
+    strings:
+        $a = "eval(base64_decode(" ascii nocase
+        $b = "powershell -enc" wide
+        $h = { DE AD BE EF ?? 42 }
+    condition:
+        (any of ($a, $b) or $h) and filesize < 4KB
+}
+"#;
+    let payload_hash_target = b"known-malware-sample-bytes-12345";
+    let sha256_hex = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(payload_hash_target);
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let csv_feed = format!(
+        "# MalwareBazaar-style CSV\n\"2026-01-01\",\"{sha256_hex}\",\"00000000000000000000000000000000\",\"0000000000000000000000000000000000000000\",\"rep\",\"dropper.exe\",\"exe\",\"application/x-dosexec\",\"AgentTesla\"\n"
+    );
+    let plain_target = b"plain-sha256-list-malware";
+    let plain_hex = {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(plain_target);
+        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let (dir, db) = compile_sig_files("yara_feed", &[("rules.yar", yar), ("bazaar.csv", &csv_feed), ("ioc.sha256", &format!("{plain_hex}\n"))]);
+    let lim = Limits::default();
+
+    // YARA ASCII nocase
+    assert_eq!(Scanner::new(&db, &lim).scan(b"<?php EVAL(BASE64_DECODE($_POST[x])); ?>"), Some("Yara.Yara_WebShell_Demo".into()));
+    // YARA wide
+    let wide_ps: Vec<u8> = b"powershell -enc".iter().flat_map(|&b| [b, 0]).collect();
+    assert_eq!(Scanner::new(&db, &lim).scan(&wide_ps), Some("Yara.Yara_WebShell_Demo".into()));
+    // YARA hex wildcard
+    assert_eq!(Scanner::new(&db, &lim).scan(b"xx\xDE\xAD\xBE\xEF\x99\x42yy"), Some("Yara.Yara_WebShell_Demo".into()));
+    // YARA filesize < 4KB constraint respected
+    let mut big = vec![b'A'; 5000];
+    big[..20].copy_from_slice(b"eval(base64_decode(x");
+    assert_eq!(Scanner::new(&db, &lim).scan(&big), None);
+
+    // Threat-intel CSV SHA-256 feed + plain .sha256 feed
+    let hit = Scanner::new(&db, &lim).scan(payload_hash_target);
+    assert!(hit.as_deref().is_some_and(|s| s.contains("AgentTesla")), "got {hit:?}");
+    let hit2 = Scanner::new(&db, &lim).scan(plain_target);
+    assert!(hit2.as_deref().is_some_and(|s| s.starts_with("Feed.ioc.")), "got {hit2:?}");
+    assert_eq!(Scanner::new(&db, &lim).scan(b"clean file bytes"), None);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

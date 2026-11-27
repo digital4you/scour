@@ -2,6 +2,9 @@
 DatabaseFile /var/lib/clamlite/sigs.cldb
 LocalSocket /run/clamlite/clamlite.sock
 LocalSocketMode 0666
+# Optional HTTP/1.1 REST API for file upload scanning (POST /scan, GET /health, GET /stats, POST /reload)
+# HttpAddr 127.0.0.1:8080
+# HttpApiKey change-me-strong-token
 MaxThreads 4
 CacheSize 65536
 MaxFileSize 100M

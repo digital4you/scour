@@ -1,0 +1,50 @@
+# Tier 3: Maximum Isolation / Air-Gapped Unix Socket Container
+# Adds on top of Tier 2:
+# - `network_mode: none` (zero network interfaces besides loopback)
+# - 64 MiB hard RAM ceiling (0 swap)
+# - Exposes ONLY a Unix domain socket (`INSTREAM` / `FILDES`) into a shared volume;
+#   `SCAN`/`CONTSCAN`/`MULTISCAN` path commands are disabled by `--sandbox=strict`
+# - For host-kernel escape isolation against actively hostile uploads, uncomment `runtime: runsc` (gVisor)
+services:
+  clamlite:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: clamlite:latest
+    # runtime: runsc
+    command:
+      - serve
+      - --db=/db/sigs.cldb
+      - --socket=/run/clamlite/clamlite.sock
+      - --socket-mode=0666
+      - --tmpdir=/tmp
+      - --stream-max-length=100M
+      - --threads=4
+      - --sandbox=strict
+    network_mode: none
+    user: "65532:65532"
+    read_only: true
+    ipc: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp-clamlite.json
+    pids_limit: 32
+    mem_limit: 64m
+    memswap_limit: 64m
+    cpus: "2.0"
+    ulimits:
+      core: 0
+      nofile:
+        soft: 1024
+        hard: 1024
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    volumes:
+      - ${CLAMLITE_DB_DIR:-/var/lib/clamlite}:/db:ro
+      - clamlite_sock:/run/clamlite:rw
+    restart: unless-stopped
+
+volumes:
+  clamlite_sock:

@@ -116,22 +116,27 @@ pub fn detect(b: &[u8]) -> Kind {
 }
 
 /// Lowercase and collapse whitespace runs to one space.
+/// Text normalization matching ClamAV's `textnorm.c`:
+/// strips NULs, normalizes CRLF/CR to LF, and lowercases ASCII while preserving
+/// horizontal spacing (multiple spaces remain intact for space-sensitive Target:7 rules).
 pub fn normalize_text(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
-    let mut in_ws = false;
-    for &c in b {
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
         if c == 0 {
+            i += 1;
             continue;
         }
-        if c.is_ascii_whitespace() || c == 0x0b {
-            if !in_ws {
-                out.push(b' ');
-                in_ws = true;
+        if c == b'\r' {
+            if b.get(i + 1) == Some(&b'\n') {
+                i += 1;
             }
+            out.push(b'\n');
         } else {
             out.push(c.to_ascii_lowercase());
-            in_ws = false;
         }
+        i += 1;
     }
     out
 }

@@ -58,8 +58,13 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         }
         let raw = &data[sstart..send];
 
-        // Inspect enclosing dictionary (up to 4096 bytes before `stream`)
-        let dict_start = kw.saturating_sub(4096);
+        // Inspect enclosing object dictionary ONLY (stop at previous `endobj` / `endstream`
+        // so we never inherit a `/Filter` from an earlier PDF object, e.g. uncompressed `/EmbeddedFile`!)
+        let window_start = kw.saturating_sub(4096);
+        let pre = &data[window_start..kw];
+        let after_endobj = memchr::memmem::rfind(pre, b"endobj").map(|p| window_start + p + 6).unwrap_or(window_start);
+        let after_endstream = memchr::memmem::rfind(pre, b"endstream").map(|p| window_start + p + 9).unwrap_or(window_start);
+        let dict_start = after_endobj.max(after_endstream);
         let dict = &data[dict_start..kw];
         let filters = parse_filters(dict);
         let early_change = !memchr::memmem::find(dict, b"/EarlyChange 0").is_some();

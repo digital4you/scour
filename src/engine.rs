@@ -189,28 +189,30 @@ impl<'a> Scanner<'a> {
         let mut obj = Obj::new(data, kind, exe, container);
         let size = data.len() as u64;
 
-        // 1. whole-file hashes (single-pass chunked hashing when multiple algos want this size)
-        let want_md5 = self.db.hash_table(HK_FILE, HA_MD5).filter(|t| t.wants_size(size));
-        let want_sha1 = self.db.hash_table(HK_FILE, HA_SHA1).filter(|t| t.wants_size(size));
-        let want_sha256 = self.db.hash_table(HK_FILE, HA_SHA256).filter(|t| t.wants_size(size));
-        let needed_cnt = want_md5.is_some() as u8 + want_sha1.is_some() as u8 + want_sha256.is_some() as u8;
-        if needed_cnt >= 2 {
-            let mut h_md5 = want_md5.is_some().then(Md5::new);
-            let mut h_sha1 = want_sha1.is_some().then(Sha1::new);
-            let mut h_sha256 = want_sha256.is_some().then(Sha256::new);
-            for chunk in data.chunks(64 << 10) {
-                if let Some(h) = &mut h_md5 { h.update(chunk); }
-                if let Some(h) = &mut h_sha1 { h.update(chunk); }
-                if let Some(h) = &mut h_sha256 { h.update(chunk); }
+        // 1. whole-file hashes (skip < 5 bytes matching ClamAV's CL_MIN_FILE_SIZE to avoid bogus 2-byte hash FPs)
+        if size >= 5 {
+            let want_md5 = self.db.hash_table(HK_FILE, HA_MD5).filter(|t| t.wants_size(size));
+            let want_sha1 = self.db.hash_table(HK_FILE, HA_SHA1).filter(|t| t.wants_size(size));
+            let want_sha256 = self.db.hash_table(HK_FILE, HA_SHA256).filter(|t| t.wants_size(size));
+            let needed_cnt = want_md5.is_some() as u8 + want_sha1.is_some() as u8 + want_sha256.is_some() as u8;
+            if needed_cnt >= 2 {
+                let mut h_md5 = want_md5.is_some().then(Md5::new);
+                let mut h_sha1 = want_sha1.is_some().then(Sha1::new);
+                let mut h_sha256 = want_sha256.is_some().then(Sha256::new);
+                for chunk in data.chunks(64 << 10) {
+                    if let Some(h) = &mut h_md5 { h.update(chunk); }
+                    if let Some(h) = &mut h_sha1 { h.update(chunk); }
+                    if let Some(h) = &mut h_sha256 { h.update(chunk); }
+                }
+                if let Some(h) = h_md5 { obj.hashes[HA_MD5 as usize] = Some(h.finalize().to_vec()); }
+                if let Some(h) = h_sha1 { obj.hashes[HA_SHA1 as usize] = Some(h.finalize().to_vec()); }
+                if let Some(h) = h_sha256 { obj.hashes[HA_SHA256 as usize] = Some(h.finalize().to_vec()); }
             }
-            if let Some(h) = h_md5 { obj.hashes[HA_MD5 as usize] = Some(h.finalize().to_vec()); }
-            if let Some(h) = h_sha1 { obj.hashes[HA_SHA1 as usize] = Some(h.finalize().to_vec()); }
-            if let Some(h) = h_sha256 { obj.hashes[HA_SHA256 as usize] = Some(h.finalize().to_vec()); }
-        }
-        for (algo, tbl) in [(HA_MD5, want_md5), (HA_SHA1, want_sha1), (HA_SHA256, want_sha256)] {
-            if let Some(t) = tbl {
-                if let Some(n) = t.lookup(obj.hash(algo), size) {
-                    if self.record_hit(&mut obj, n) { return; }
+            for (algo, tbl) in [(HA_MD5, want_md5), (HA_SHA1, want_sha1), (HA_SHA256, want_sha256)] {
+                if let Some(t) = tbl {
+                    if let Some(n) = t.lookup(obj.hash(algo), size) {
+                        if self.record_hit(&mut obj, n) { return; }
+                    }
                 }
             }
         }
@@ -248,17 +250,16 @@ impl<'a> Scanner<'a> {
             }
         }
 
-        // 3. content signatures (raw targets — include HTML/Mail/Text raw too so signatures
-        // with literal whitespace runs or raw HTML entities like `&nbsp;` match just like clamd)
+        // 3. content signatures (raw targets — include raw HTML so literal `&nbsp;` & spacing match,
+        // while Target:7 Text runs on lowercased `normalize_text` matching ClamAV's `textnorm.c`)
         let text_like = matches!(kind, Kind::Html | Kind::Mail | Kind::Text);
-        let raw_t1 = if kind != Kind::Any { Some(kind as u32) } else { None };
+        let raw_t1 = if kind != Kind::Any && kind != Kind::Text { Some(kind as u32) } else { None };
         let mut triggered_ldbs: Vec<(u32, u32)> = Vec::new();
         let mut matched_ndbs: Vec<u32> = Vec::new();
         self.scan_patterns(data, 0, raw_t1, &obj, &mut matched_ndbs, &mut triggered_ldbs);
-        let extra_raw_t = match (kind, container) {
-            (Kind::Html, _) => Some(Kind::Text as u32),
-            (_, CONT_OLE2) if raw_t1 != Some(Kind::Ole2 as u32) => Some(Kind::Ole2 as u32),
-            (_, CONT_PDF) if raw_t1 != Some(Kind::Pdf as u32) => Some(Kind::Pdf as u32),
+        let extra_raw_t = match container {
+            CONT_OLE2 if raw_t1 != Some(Kind::Ole2 as u32) => Some(Kind::Ole2 as u32),
+            CONT_PDF if raw_t1 != Some(Kind::Pdf as u32) => Some(Kind::Pdf as u32),
             _ => None,
         };
         if let Some(ct) = extra_raw_t {
@@ -311,6 +312,27 @@ impl<'a> Scanner<'a> {
                 self.collect_triggered_ldbs(&mut triggered_ldbs, &norm, &nobj, &mut found_names);
                 for name in found_names {
                     if self.record_hit_name(&mut obj, name) { return; }
+                }
+            }
+            if kind == Kind::Html {
+                let tnorm = filetype::normalize_text(data);
+                if tnorm != norm {
+                    let tobj = Obj::new(&tnorm, kind, None, container);
+                    triggered_ldbs.clear();
+                    matched_ndbs.clear();
+                    self.scan_patterns(&tnorm, Kind::Text as u32, None, &tobj, &mut matched_ndbs, &mut triggered_ldbs);
+                    for sig_id in matched_ndbs.drain(..) {
+                        if let Some(sig) = self.db.sig(sig_id) {
+                            if self.record_hit(&mut obj, sig.name_off()) { return; }
+                        }
+                    }
+                    if !triggered_ldbs.is_empty() {
+                        let mut found_names = Vec::new();
+                        self.collect_triggered_ldbs(&mut triggered_ldbs, &tnorm, &tobj, &mut found_names);
+                        for name in found_names {
+                            if self.record_hit_name(&mut obj, name) { return; }
+                        }
+                    }
                 }
             }
         }

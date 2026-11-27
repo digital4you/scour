@@ -22,7 +22,9 @@ memory doubling and zero scan pause.
 | 4.3 MiB Linux binary (`git`), fresh | 307.8 ms | – | **61.9 ms** (**5.0× faster**) |
 | Repeat scan (`clambc`), cached | 36.7 ms | no cache | **10.8 ms** (**3.4× faster**) |
 | 1,505 clean system files (72.8 MiB: ELF/HTML/TXT/PDF/PNG/Py/tar.gz) | – | – | **1.12 s (65.0 MiB/s, 0.74 ms/file, 0 FPs)** |
-| Differential parity (1,334 real-sig samples vs `clamd 1.5.4`) | 1,257 confirmed | – | **1,257 / 1,257 (100.00%)** in 0.32 s |
+| Apache Tika 367 real Office docs (56.9 MiB: `.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.msg`) | 122.7 s (2 timeouts) | – | **2.51 s (22.7 MiB/s, 0 FPs, 49× faster)** |
+| CPython 65 real `.eml` emails + ClamAV 56 `other+htmlnorm` files | 2.35 s | – | **0.13 s (18× faster, 100% agreement)** |
+| Differential parity (1,334 real-sig samples vs `clamd 1.5.4`) | 1,257 confirmed | – | **1,257 / 1,257 (100.00%)** in 0.26 s |
 | Official signatures loaded | 100% | 99.93% (2,620 skipped) | **99.9998%** (only 8 body/LDB rules skipped out of 3.63M) |
 | Compile time / peak RAM (`VmHWM`) | – | 32.6 s / 1.31 GB | **18.1 s / 573 MB** |
 | Concurrent soak (HTTP + clamd + 5 live reloads) | – | – | **27,066 scans in 12.0 s (2,249 req/s, 0 errors)** |
@@ -64,6 +66,8 @@ Not supported:
 - **Memory-safe Rust** for all parsers (PE, ELF, Mach-O, PNG/JPEG/GIF/BMP/TIFF/WebP, ZIP, gzip, bzip2, xz, tar, OLE2/VBA, MIME, PDF, hex patterns, HTTP/1.1) with checked arithmetic and strict resource limits.
 - **No `SIGBUS` on concurrent file truncation:** external scanned files are never `mmap`'d directly (read into RAM up to 4 MiB or copied into a private unlinked `0600` temp file).
 - **TOCTOU & FIFO/symlink defense:** scanned paths are opened with `O_NOFOLLOW | O_NONBLOCK` and `fstat`-verified as regular files (`S_ISREG`).
+- **In-process Linux Landlock self-sandbox (`--sandbox=auto|strict|off`):** applied right after opening `.cldb` and binding listeners (inherited by all threads). On Linux kernels with Landlock ABI v1–v8, enforces a strict read-only DB / no-exec `--tmpdir` filesystem allowlist, **blocks 100% of outbound TCP `connect()` and new `bind()`** (preventing SSRF/reverse shells even when serving `--http`), and scopes abstract Unix sockets & signals. `--sandbox=strict` is fail-closed and disables `SCAN` path-scanning commands.
+- **3-tier locked-down Docker deployments (`deploy/`):** ~13 MiB `FROM scratch` image (zero shell, non-root `65532`) with Tier 1 Standard (`deploy/docker-compose.tier1-standard.yml`), Tier 2 Strict Seccomp + `--internal` network (`deploy/seccomp-clamlite.json`, `deploy/docker-compose.tier2-strict.yml`), and Tier 3 Air-Gapped `--network=none` 64 MiB Unix socket (`deploy/docker-compose.tier3-airgap.yml`).
 - **ReDoS & decompression-bomb defense:** linear-time regex by default + hard `100,000`-step backtrack cap on fancy PCREs, image dimension/allocation caps (`16384×16384` / 64 MiB), O(N) incremental wildcard verification, capped ZIP header reservations, FAT/MiniFAT cycle detection in OLE2, cyclic PE `.rsrc` guard, constant-time API key comparison, socket read + write timeouts, structural `.cldb` validation on open, and Linux `PR_SET_NO_NEW_PRIVS` + hardened systemd service.
 
 ## Usage

@@ -11,6 +11,7 @@ mod mime;
 mod ole2;
 mod pattern;
 mod pdf;
+mod sandbox;
 mod server;
 mod yara;
 #[cfg(test)]
@@ -43,6 +44,7 @@ USAGE:
       --socket-mode OCTAL    Unix socket permissions (e.g. 0666)
       --http ADDR            listen for HTTP/1.1 API requests (e.g. 127.0.0.1:8080)
       --api-key KEY          require Authorization: Bearer KEY or X-API-Key on HTTP API
+      --sandbox MODE         Linux Landlock self-sandbox: auto (default), strict, or off
       --threads N            worker threads (default: CPU count)
       --cache-size N         BLAKE3 result cache entries (default 65536, 0 to disable)
       --stream-max-length N  INSTREAM / HTTP upload size limit in bytes (default 100M)
@@ -65,6 +67,11 @@ pub fn memstats() -> String {
 struct Args(Vec<String>);
 impl Args {
     fn take(&mut self, flag: &str) -> Option<String> {
+        let eq_prefix = format!("{flag}=");
+        if let Some(i) = self.0.iter().position(|a| a.starts_with(&eq_prefix)) {
+            let v = self.0.remove(i);
+            return Some(v[eq_prefix.len()..].to_string());
+        }
         let i = self.0.iter().position(|a| a == flag)?;
         if i + 1 >= self.0.len() {
             return None;
@@ -272,6 +279,8 @@ fn run() -> Result<()> {
             });
             let http = args.take("--http").or(fcfg.http_addr);
             let http_api_key = args.take("--api-key").or(fcfg.http_api_key);
+            let sandbox_str = args.take("--sandbox").or(fcfg.sandbox).unwrap_or_else(|| "auto".into());
+            let sandbox = sandbox::SandboxMode::parse(&sandbox_str)?;
             let threads = match args.take("--threads") {
                 Some(v) => v.parse()?,
                 None => fcfg.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)),
@@ -313,6 +322,7 @@ fn run() -> Result<()> {
                 tcp,
                 http,
                 http_api_key,
+                sandbox,
                 threads,
                 limits,
                 stream_max,

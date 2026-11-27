@@ -506,3 +506,47 @@ rule Yara_WebShell_Demo {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_pdf_uncompressed_after_flate_and_landlock_enforcement() {
+    // Regression test from ClamAV's real `clam.pdf`: an uncompressed `/EmbeddedFile` object
+    // right after a `/FlateDecode` object must NOT inherit the earlier object's `/Filter`.
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(b"page content").unwrap();
+    let flate_bytes = enc.finish().unwrap();
+    let mut pdf_doc = Vec::new();
+    pdf_doc.extend_from_slice(b"%PDF-1.4\n14 0 obj\n<< /Filter /FlateDecode >>\nstream\n");
+    pdf_doc.extend_from_slice(&flate_bytes);
+    pdf_doc.extend_from_slice(b"\nendstream\nendobj\n15 0 obj\n<< /Type /EmbeddedFile /Length 12 >>\nstream\nEMBED_TARGET\nendstream\nendobj\n%%EOF\n");
+    let streams = pdf::extract_streams(&pdf_doc, 1 << 20, 4 << 20);
+    assert!(streams.iter().any(|s| s == b"page content"), "missing decoded flate stream");
+    assert!(streams.iter().any(|s| s == b"EMBED_TARGET"), "missing uncompressed EmbeddedFile stream");
+
+    // Verify Linux Landlock actively blocks disallowed FS reads and outbound TCP connect() in a child process!
+    #[cfg(target_os = "linux")]
+    {
+        use crate::sandbox::{self, SandboxMode};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let dir = std::env::temp_dir();
+            let rep = sandbox::apply(SandboxMode::Strict, true, &[dir.as_path()], &[dir.as_path()], &[]);
+            let code = match rep {
+                Ok(r) if r.active => {
+                    // 1. Disallowed FS path (/etc/passwd) MUST fail with EACCES
+                    let fs_blocked = std::fs::read("/etc/passwd").is_err();
+                    // 2. Outbound TCP connect() MUST fail with EACCES on ABI v4+
+                    let net_blocked = !r.net_restricted || std::net::TcpStream::connect(("127.0.0.1", port)).is_err();
+                    if fs_blocked && net_blocked { 0 } else { 2 }
+                }
+                _ => 3,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        assert!(pid > 0);
+        let mut status: libc::c_int = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "Landlock child check failed: status={status}");
+    }
+}

@@ -13,6 +13,7 @@
 use crate::cache::{CachedResult, ResultCache};
 use crate::db::Db;
 use crate::engine::{Limits, Scanner};
+use crate::sandbox::{self, SandboxMode};
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use std::fs::File;
@@ -63,6 +64,7 @@ pub struct Config {
     pub tcp: Option<String>,
     pub http: Option<String>,
     pub http_api_key: Option<String>,
+    pub sandbox: SandboxMode,
     pub threads: usize,
     pub limits: Limits,
     pub stream_max: u64,
@@ -80,6 +82,7 @@ pub(crate) struct Shared {
     pub scans: AtomicU64,
     pub found: AtomicU64,
     pub started: Instant,
+    pub sandbox_status: String,
 }
 
 enum ClientStream {
@@ -636,7 +639,11 @@ fn handle(mut stream: ClientStream, sh: &Shared) -> Result<()> {
                 },
             },
             "SCAN" | "CONTSCAN" | "MULTISCAN" | "ALLMATCHSCAN" if !arg.is_empty() => {
-                replies = scan_path(sh, Path::new(&arg), verb.as_str());
+                if sh.cfg.sandbox == SandboxMode::Strict {
+                    replies.push(format!("{arg}: Path scanning disabled in strict sandbox mode. ERROR"));
+                } else {
+                    replies = scan_path(sh, Path::new(&arg), verb.as_str());
+                }
             }
             _ => {
                 replies.push("UNKNOWN COMMAND".into());
@@ -662,6 +669,64 @@ pub fn serve(cfg: Config) -> Result<()> {
     let db = Arc::new(Db::open(&cfg.db_path)?);
     let (v, d) = db_version(&db);
     log(&format!("database {} loaded (version {v}, {d}); cache={} entries", cfg.db_path.display(), cfg.cache_size));
+
+    // Bind ALL listeners BEFORE applying Landlock (so Landlock can block all future bind/connect!)
+    let unix_listener = if let Some(p) = cfg.unix_socket.clone() {
+        if p.exists() {
+            if UnixStream::connect(&p).is_ok() {
+                bail!("{} is in use by another server", p.display());
+            }
+            std::fs::remove_file(&p)?;
+        }
+        let l = UnixListener::bind(&p).with_context(|| format!("binding {}", p.display()))?;
+        if let Some(mode) = cfg.socket_mode {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("chmod {:o} {}", mode, p.display()))?;
+        }
+        log(&format!("listening on {}", p.display()));
+        Some(l)
+    } else {
+        None
+    };
+    let tcp_listener = if let Some(addr) = cfg.tcp.clone() {
+        let l = TcpListener::bind(&addr).with_context(|| format!("binding {addr}"))?;
+        log(&format!("listening on tcp {addr}"));
+        Some(l)
+    } else {
+        None
+    };
+    let http_listener = if let Some(addr) = cfg.http.clone() {
+        let l = TcpListener::bind(&addr).with_context(|| format!("binding http {addr}"))?;
+        log(&format!("listening on http {addr}"));
+        Some(l)
+    } else {
+        None
+    };
+    if unix_listener.is_none() && tcp_listener.is_none() && http_listener.is_none() {
+        bail!("no listener configured (use --socket, --tcp, and/or --http)");
+    }
+
+    // Apply Linux Landlock self-sandbox BEFORE spawning worker/listener threads so every thread inherits it!
+    let restrict_fs = cfg.sandbox == SandboxMode::Strict || (unix_listener.is_none() && tcp_listener.is_none());
+    let db_dir = cfg.db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut ro_paths: Vec<&Path> = vec![db_dir, cfg.db_path.as_path()];
+    ro_paths.dedup();
+    let rw_tmp: Vec<&Path> = vec![cfg.tmpdir.as_path()];
+    let sock_dir_owned = cfg.unix_socket.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let sock_dirs: Vec<&Path> = sock_dir_owned.as_deref().into_iter().collect();
+    let sb = sandbox::apply(cfg.sandbox, restrict_fs, &ro_paths, &rw_tmp, &sock_dirs)?;
+    let sandbox_status = if sb.active {
+        let mut caps = Vec::new();
+        if sb.fs_restricted { caps.push("fs"); }
+        if sb.net_restricted { caps.push("no-net"); }
+        if sb.scope_restricted { caps.push("scope"); }
+        format!("landlock-v{}({})", sb.abi, caps.join(","))
+    } else {
+        "off".to_string()
+    };
+    log(&format!("sandbox: {sandbox_status}"));
+
     let threads = cfg.threads.max(1);
     let cache = ResultCache::new(cfg.cache_size);
     let sh = Arc::new(Shared {
@@ -672,6 +737,7 @@ pub fn serve(cfg: Config) -> Result<()> {
         scans: AtomicU64::new(0),
         found: AtomicU64::new(0),
         started: Instant::now(),
+        sandbox_status,
     });
 
     let (tx, rx) = mpsc::sync_channel::<ClientStream>(threads * 4);
@@ -725,20 +791,7 @@ pub fn serve(cfg: Config) -> Result<()> {
 
     let mut handles = Vec::new();
     let timeout = sh.cfg.read_timeout;
-    if let Some(p) = sh.cfg.unix_socket.clone() {
-        if p.exists() {
-            if UnixStream::connect(&p).is_ok() {
-                bail!("{} is in use by another server", p.display());
-            }
-            std::fs::remove_file(&p)?;
-        }
-        let l = UnixListener::bind(&p).with_context(|| format!("binding {}", p.display()))?;
-        if let Some(mode) = sh.cfg.socket_mode {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))
-                .with_context(|| format!("chmod {:o} {}", mode, p.display()))?;
-        }
-        log(&format!("listening on {}", p.display()));
+    if let Some(l) = unix_listener {
         let tx = tx.clone();
         handles.push(std::thread::spawn(move || {
             for s in l.incoming().flatten() {
@@ -750,9 +803,7 @@ pub fn serve(cfg: Config) -> Result<()> {
             }
         }));
     }
-    if let Some(addr) = sh.cfg.tcp.clone() {
-        let l = TcpListener::bind(&addr).with_context(|| format!("binding {addr}"))?;
-        log(&format!("listening on tcp {addr}"));
+    if let Some(l) = tcp_listener {
         let tx = tx.clone();
         handles.push(std::thread::spawn(move || {
             for s in l.incoming().flatten() {
@@ -765,9 +816,7 @@ pub fn serve(cfg: Config) -> Result<()> {
             }
         }));
     }
-    if let Some(addr) = sh.cfg.http.clone() {
-        let l = TcpListener::bind(&addr).with_context(|| format!("binding http {addr}"))?;
-        log(&format!("listening on http {addr}"));
+    if let Some(l) = http_listener {
         let tx = tx.clone();
         handles.push(std::thread::spawn(move || {
             for s in l.incoming().flatten() {
@@ -779,9 +828,6 @@ pub fn serve(cfg: Config) -> Result<()> {
                 }
             }
         }));
-    }
-    if handles.is_empty() {
-        bail!("no listener configured (use --socket, --tcp, and/or --http)");
     }
     drop(tx);
     for h in handles {

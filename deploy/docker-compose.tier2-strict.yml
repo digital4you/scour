@@ -1,0 +1,49 @@
+# Tier 2: Strict Seccomp + Internal-Network HTTP REST API Container
+# Adds on top of Tier 1:
+# - Custom default-deny seccomp-bpf profile (blocks connect, fork, vfork, execveat,
+#   io_uring_setup, userfaultfd, ptrace, bpf, mount, unshare, etc.)
+# - `--sandbox=strict` (fail-closed Landlock FS + zero outbound TCP + IPC/signal scope)
+# - Docker `internal: true` network (zero default route / zero internet egress)
+services:
+  clamlite:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: clamlite:latest
+    command:
+      - serve
+      - --db=/db/sigs.cldb
+      - --http=0.0.0.0:8080
+      - --api-key=${CLAMLITE_API_KEY:?set CLAMLITE_API_KEY}
+      - --tmpdir=/tmp
+      - --stream-max-length=100M
+      - --threads=4
+      - --sandbox=strict
+    user: "65532:65532"
+    read_only: true
+    ipc: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp-clamlite.json
+    pids_limit: 32
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: "2.0"
+    ulimits:
+      core: 0
+      nofile:
+        soft: 1024
+        hard: 1024
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    volumes:
+      - ${CLAMLITE_DB_DIR:-/var/lib/clamlite}:/db:ro
+    networks:
+      - scan_internal
+    restart: unless-stopped
+
+networks:
+  scan_internal:
+    internal: true

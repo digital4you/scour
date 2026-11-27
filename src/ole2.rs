@@ -221,6 +221,16 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
             }
         }
 
+        // Unwrap OLE 1.0 Native Package (`\x01Ole10Native`) embedded payloads (common in .doc/.xls/.ppt droppers)
+        if name.ends_with("Ole10Native") || name.eq_ignore_ascii_case("Ole10Native") {
+            if let Some((emb_name, emb_data)) = extract_ole10native(&content) {
+                if !emb_data.is_empty() && total + emb_data.len() <= max_total_size {
+                    total += emb_data.len();
+                    streams.push(OleStream { name: emb_name, data: emb_data });
+                }
+            }
+        }
+
         streams.push(OleStream { name, data: content });
     }
 
@@ -252,6 +262,47 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
     }
     streams.extend(extra_vba);
     streams
+}
+
+/// Extract an embedded file payload from an OLE 1.0 Native (`\x01Ole10Native`) stream.
+/// Layout: u32 total_size, u16 flags (0x0002), NUL-term label, NUL-term filename,
+/// u16 flags2, u16 unknown, u32 cmd_len + NUL-term cmd (or NUL-term temp path), u32 payload_size, payload[..].
+fn extract_ole10native(b: &[u8]) -> Option<(String, Vec<u8>)> {
+    if b.len() < 16 {
+        return None;
+    }
+    let total_sz = rd32(b, 0)? as usize;
+    let body = b.get(4..4usize.checked_add(total_sz)?.min(b.len()))?;
+    // Standard Ole10Native package starts with u16 flags == 0x0002
+    if rd16(body, 0) != Some(2) {
+        return None;
+    }
+    let mut i = 2usize;
+    let next_cstr = |buf: &[u8], pos: &mut usize| -> Option<String> {
+        let rel = memchr::memchr(0, buf.get(*pos..)?)?;
+        let s = String::from_utf8_lossy(&buf[*pos..*pos + rel]).into_owned();
+        *pos += rel + 1;
+        Some(s)
+    };
+    let label = next_cstr(body, &mut i)?;
+    let _orig_path = next_cstr(body, &mut i)?;
+    // Skip u16 flags2 + u16 type (4 bytes), then u32 temp_path_len + temp_path
+    i = i.checked_add(4)?;
+    let tp_len = rd32(body, i)? as usize;
+    i = i.checked_add(4)?;
+    if tp_len > 0 && tp_len <= 1024 && i + tp_len <= body.len() {
+        i += tp_len;
+    } else {
+        // Some producers store NUL-terminated string directly without length prefix
+        let _ = next_cstr(body, &mut i);
+    }
+    let payload_sz = rd32(body, i)? as usize;
+    i = i.checked_add(4)?;
+    if payload_sz == 0 || payload_sz > body.len().saturating_sub(i) {
+        return None;
+    }
+    let name = if label.is_empty() { "ole10native.bin".to_string() } else { label };
+    Some((name, body[i..i + payload_sz].to_vec()))
 }
 
 /// Parse MS-OVBA decompressed `dir` stream for `(MODULESTREAMNAME, MODULEOFFSET)` pairs.

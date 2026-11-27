@@ -1,0 +1,43 @@
+# Tier 1: Standard Hardened HTTP REST API Container
+# - FROM scratch (~13 MiB, zero shell, non-root 65532)
+# - Read-only rootfs, all capabilities dropped, no-new-privileges, IPC disabled
+# - Hard 128 MiB RAM cap (0 swap), PIDs cap 32, core dumps disabled
+# - In-process Linux Landlock (FS allowlist + zero outbound TCP + IPC/signal scope)
+services:
+  clamlite:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: clamlite:latest
+    command:
+      - serve
+      - --db=/db/sigs.cldb
+      - --http=0.0.0.0:8080
+      - --api-key=${CLAMLITE_API_KEY:?set CLAMLITE_API_KEY}
+      - --tmpdir=/tmp
+      - --stream-max-length=100M
+      - --threads=4
+      - --sandbox=auto
+    user: "65532:65532"
+    read_only: true
+    ipc: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 32
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: "2.0"
+    ulimits:
+      core: 0
+      nofile:
+        soft: 1024
+        hard: 1024
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    volumes:
+      - ${CLAMLITE_DB_DIR:-/var/lib/clamlite}:/db:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped

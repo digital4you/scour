@@ -285,10 +285,11 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
         let (_, db) = sh.current();
         let (v, d) = server::db_version(&db);
         let body = format!(
-            "{{\"status\":\"ok\",\"version\":{},\"db_version\":{},\"db_date\":{},\"uptime_s\":{}}}",
+            "{{\"status\":\"ok\",\"version\":{},\"db_version\":{},\"db_date\":{},\"sandbox\":{},\"uptime_s\":{}}}",
             json_escape(env!("CARGO_PKG_VERSION")),
             json_escape(&v),
             json_escape(&d),
+            json_escape(&sh.sandbox_status),
             sh.started.elapsed().as_secs()
         );
         send_json(&mut s, 200, "OK", &body)?;

@@ -1,6 +1,7 @@
 mod cache;
 mod compile;
 mod config;
+mod containers;
 mod cvd;
 mod db;
 mod engine;
@@ -54,7 +55,8 @@ USAGE:
 
 LIMITS & ALERTS (scan and serve):
   --max-file-size N   --max-scan-size N   --max-recursion N   --max-files N
-  --alert-encrypted   --alert-exceeds-max
+  --alert-encrypted   --alert-exceeds-max --alert-macros      --alert-pdf-js
+  --alert-svg-script  --alert-polyglot
   Sizes accept K/M/G suffixes.
 ";
 
@@ -95,6 +97,10 @@ impl Args {
         if let Some(v) = self.take("--max-files") { l.max_files = v.parse()?; }
         if self.has("--alert-encrypted") { l.alert_encrypted = true; }
         if self.has("--alert-exceeds-max") { l.alert_exceeds_max = true; }
+        if self.has("--alert-macros") { l.alert_macros = true; }
+        if self.has("--alert-pdf-js") { l.alert_pdf_js = true; }
+        if self.has("--alert-svg-script") { l.alert_svg_script = true; }
+        if self.has("--alert-polyglot") { l.alert_polyglot = true; }
         Ok(())
     }
 }

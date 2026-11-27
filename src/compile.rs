@@ -242,6 +242,9 @@ struct Builder {
     icons: Vec<u8>,
     nicons: u32,
     fallback_ldbs: Vec<(u32, u32)>,
+    cdb_recs: Vec<u8>,
+    cdb_data: Vec<u8>,
+    ncdbs: u32,
     progs: Vec<u8>,
     sub_buckets: HashMap<u64, Vec<u32>>,
     subs: Vec<SubInfo>,
@@ -676,6 +679,9 @@ impl Builder {
             icons: Vec::new(),
             nicons: 0,
             fallback_ldbs: Vec::new(),
+            cdb_recs: Vec::new(),
+            cdb_data: Vec::new(),
+            ncdbs: 0,
             progs: Vec::new(),
             sub_buckets: HashMap::new(),
             subs: Vec::new(),
@@ -747,6 +753,72 @@ impl Builder {
         self.icons.extend_from_slice(&[0u8; 2]);
         self.nicons += 1;
         self.stats.ok("PE icon signature (idb)");
+    }
+
+    fn add_cdb(&mut self, line: &str) {
+        // Format: Name:ContainerType:ContainerSize:FileNameREGEX:FileSizeInContainer:FileSizeReal:IsEncrypted:FilePos:Res1:Res2
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() < 9 {
+            self.stats.skip("cdb: malformed");
+            return;
+        }
+        let name = f[0];
+        if self.ignored(name) {
+            self.stats.skip("cdb: ignored by .ign/.ign2");
+            return;
+        }
+        let cont = match f[1] {
+            "*" | "CL_TYPE_ANY" => CONT_NONE,
+            "CL_TYPE_ZIP" => CONT_ZIP,
+            "CL_TYPE_7Z" => CONT_7Z,
+            "CL_TYPE_RAR" => CONT_RAR,
+            "CL_TYPE_MSCAB" => CONT_CAB,
+            "CL_TYPE_ISO9660" | "CL_TYPE_ISO" => CONT_ISO,
+            "CL_TYPE_POSIX_TAR" | "CL_TYPE_OLD_TAR" | "CL_TYPE_TAR" => CONT_TAR,
+            _ => {
+                self.stats.skip(format!("cdb: unsupported container {}", f[1]));
+                return;
+            }
+        };
+        let parse_opt_range = |s: &str| -> Result<(u32, u32)> {
+            if s == "*" || s.is_empty() { Ok((0, u32::MAX)) } else { parse_range(s) }
+        };
+        let Ok((cs_lo, cs_hi)) = parse_opt_range(f[2]) else { self.stats.skip("cdb: bad container size"); return; };
+        let Ok((fc_lo, fc_hi)) = parse_opt_range(f[4]) else { self.stats.skip("cdb: bad compressed size"); return; };
+        let Ok((fr_lo, fr_hi)) = parse_opt_range(f[5]) else { self.stats.skip("cdb: bad real size"); return; };
+        let Ok((fp_lo, fp_hi)) = parse_opt_range(f[7]) else { self.stats.skip("cdb: bad file pos"); return; };
+
+        let mut flags = 0u32;
+        match f[6] {
+            "*" | "" => {}
+            "0" => flags |= CDB_FLAG_ENC,
+            "1" => flags |= CDB_FLAG_ENC | CDB_FLAG_ENC_WANT,
+            _ => { self.stats.skip("cdb: bad encrypted flag"); return; }
+        }
+        let mut crc32 = 0u32;
+        if f[8] != "*" && !f[8].is_empty() {
+            match u32::from_str_radix(f[8], 16) {
+                Ok(c) => { crc32 = c; flags |= CDB_FLAG_CRC; }
+                Err(_) => { self.stats.skip("cdb: bad crc32"); return; }
+            }
+        }
+        let (roff, rlen) = if f[3] == "*" || f[3].is_empty() {
+            (0u32, 0u32)
+        } else {
+            if regex::bytes::RegexBuilder::new(f[3]).unicode(false).size_limit(1 << 20).build().is_err() {
+                self.stats.skip("cdb: unsupported regex");
+                return;
+            }
+            let off = self.cdb_data.len() as u32;
+            self.cdb_data.extend_from_slice(f[3].as_bytes());
+            (off, f[3].len() as u32)
+        };
+        let name_off = self.add_name(name);
+        for x in [name_off, cont, cs_lo, cs_hi, fc_lo, fc_hi, fr_lo, fr_hi, fp_lo, fp_hi, crc32, flags, roff, rlen] {
+            self.cdb_recs.extend_from_slice(&x.to_le_bytes());
+        }
+        self.ncdbs += 1;
+        self.stats.ok("container rule (cdb)");
     }
 
     fn register_sub(&mut self, v: &Variant, target: u8, trigger_sig: Option<u32>) -> u32 {
@@ -1141,7 +1213,7 @@ impl Builder {
             return Ok(());
         }
         match ext.as_str() {
-            "hdb" | "hsb" | "hdu" | "hsu" | "mdb" | "msb" | "mdu" | "msu" | "fp" | "sfp" | "ndb" | "ndu" | "ldb" | "ldu" | "idb" => {
+            "hdb" | "hsb" | "hdu" | "hsu" | "mdb" | "msb" | "mdu" | "msu" | "fp" | "sfp" | "ndb" | "ndu" | "ldb" | "ldu" | "idb" | "cdb" => {
                 let mut line_buf = Vec::new();
                 while reader.read_until(b'\n', &mut line_buf)? > 0 {
                     let s = String::from_utf8_lossy(&line_buf);
@@ -1171,6 +1243,7 @@ impl Builder {
                                 Err(e) => self.stats.skip(format!("ldb: {e}")),
                             },
                             "idb" => self.add_idb(l),
+                            "cdb" => self.add_cdb(l),
                             _ => {}
                         }
                     }
@@ -1337,6 +1410,8 @@ impl Builder {
         emit_section(SEC_PCRE_DATA, &std::mem::take(&mut self.pcre_data))?;
         emit_section(SEC_BYTECMP, &std::mem::take(&mut self.bytecmps))?;
         emit_section(SEC_ICONS, &std::mem::take(&mut self.icons))?;
+        emit_section(SEC_CDB, &std::mem::take(&mut self.cdb_recs))?;
+        emit_section(SEC_CDB_DATA, &std::mem::take(&mut self.cdb_data))?;
 
         // Fuzzy image hashes (sorted by 64-bit hash)
         let mut fimgs = std::mem::take(&mut self.fuzzy_imgs);
@@ -1556,8 +1631,8 @@ impl Builder {
         sk.sort_by(|a, b| b.1.cmp(a.1));
         for (k, v) in sk { eprintln!("  {v:>9}  {k}"); }
         eprintln!(
-            "Unique subpatterns: {nsubs} ({indexed_cnt} triggers: {} full + {fixed_cnt} fixed -> {nrefs} refs; {} PCREs, {nfuzzy} fuzzy_img, {} icons, {nfallback} fallback LDBs, {} total sigs)",
-            indexed_cnt - fixed_cnt, self.npcres, self.nicons, self.nsigs
+            "Unique subpatterns: {nsubs} ({indexed_cnt} triggers: {} full + {fixed_cnt} fixed -> {nrefs} refs; {} PCREs, {nfuzzy} fuzzy_img, {} icons, {} cdbs, {nfallback} fallback LDBs, {} total sigs)",
+            indexed_cnt - fixed_cnt, self.npcres, self.nicons, self.ncdbs, self.nsigs
         );
         for t in table_stats { eprintln!("  {t}"); }
         eprintln!("Wrote {} ({:.1} MiB)", out.display(), size as f64 / 1048576.0);

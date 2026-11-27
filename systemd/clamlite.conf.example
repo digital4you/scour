@@ -18,3 +18,7 @@ SelfCheck 60
 ReadTimeout 120
 AlertEncrypted no
 AlertExceedsMax no
+AlertMacros no
+AlertPdfJs no
+AlertSvgScript no
+AlertPolyglot no

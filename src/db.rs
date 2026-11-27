@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 #[cfg(not(target_endian = "little"))]
 compile_error!("clamlite reads its database in place and requires a little-endian CPU");
 
-pub const MAGIC: &[u8; 8] = b"CLDB\x06\0\0\0";
+pub const MAGIC: &[u8; 8] = b"CLDB\x07\0\0\0";
 
 pub const SEC_META: u32 = 1;
 pub const SEC_NAMES: u32 = 2;
@@ -39,6 +39,10 @@ pub const SEC_FALLBACK_LDB: u32 = 14;
 pub const SEC_BYTECMP: u32 = 15;
 /// Hash tables: SEC_HASH + kind * 3 + algo (16..25).
 pub const SEC_HASH: u32 = 16;
+/// Container metadata rules (`.cdb`): 56 bytes each.
+pub const SEC_CDB: u32 = 26;
+/// Regex pattern bytes for `.cdb` filename matchers.
+pub const SEC_CDB_DATA: u32 = 27;
 /// 4-byte anchor tables (64-bit word-blocked 3-bit Bloom filter, nocase folded in): SEC_ANCHOR + target (32..45).
 pub const SEC_ANCHOR: u32 = 32;
 /// Short (2-byte and 3-byte) unified anchor tables (direct 8 KiB u16 bitmap): SEC_SHORT + target (48..61).
@@ -61,6 +65,10 @@ pub const SUBPAT_SIZE: usize = 32;
 pub const PCRE_SIZE: usize = 28;
 pub const ICON_REC_SIZE: usize = 72;
 pub const BYTECMP_SIZE: usize = 24;
+pub const CDB_REC_SIZE: usize = 56;
+pub const CDB_FLAG_CRC: u32 = 1 << 0;
+pub const CDB_FLAG_ENC: u32 = 1 << 1;
+pub const CDB_FLAG_ENC_WANT: u32 = 1 << 2;
 
 pub const KIND_NDB: u8 = 0;
 pub const KIND_LDB: u8 = 1;
@@ -116,6 +124,8 @@ pub const CONT_MSEXE: u32 = 18;
 pub const CONT_DMG: u32 = 19;
 pub const CONT_AUTOIT: u32 = 20;
 pub const CONT_NULSFT: u32 = 21;
+pub const CONT_ISO: u32 = 22;
+pub const CONT_TAR: u32 = 23;
 
 pub const EX_SUB: u8 = 1;
 pub const EX_AND: u8 = 2;
@@ -417,6 +427,7 @@ pub struct Db {
     sec: [(usize, usize); MAX_SECTION],
     pub file_id: (u64, u64, i64),
     pcre_cache: RwLock<HashMap<u32, Option<Arc<CompiledRegex>>>>,
+    cdb_cache: RwLock<HashMap<u32, Option<Arc<Regex>>>>,
 }
 
 impl Db {
@@ -426,7 +437,7 @@ impl Db {
         let map = unsafe { Mmap::map(&f)? };
         let _ = map.advise(memmap2::Advice::Random);
         if map.len() < 16 || &map[..8] != MAGIC {
-            bail!("{}: not a clamlite v6 database (recompile with `clamlite compile`)", path.display());
+            bail!("{}: not a clamlite v7 database (recompile with `clamlite compile`)", path.display());
         }
         let n = rd32(&map, 8) as usize;
         let dir_end = 16usize.checked_add(n.checked_mul(24).context("corrupt section count")?).context("corrupt directory")?;
@@ -450,6 +461,7 @@ impl Db {
             sec,
             file_id: (md.dev(), md.ino(), md.mtime()),
             pcre_cache: RwLock::new(HashMap::new()),
+            cdb_cache: RwLock::new(HashMap::new()),
         };
         db.validate().with_context(|| format!("validating {}", path.display()))?;
         Ok(db)
@@ -518,6 +530,7 @@ impl Db {
         if self.section(SEC_ICONS).len() % ICON_REC_SIZE != 0 { bail!("corrupt ICONS"); }
         if self.section(SEC_FALLBACK_LDB).len() % 8 != 0 { bail!("corrupt FALLBACK_LDB"); }
         if self.section(SEC_BYTECMP).len() % BYTECMP_SIZE != 0 { bail!("corrupt BYTECMP"); }
+        if self.section(SEC_CDB).len() % CDB_REC_SIZE != 0 { bail!("corrupt CDB"); }
         for kind in 0..3u32 {
             for algo in 0..3u32 {
                 let s = self.section(SEC_HASH + kind * 3 + algo);
@@ -715,6 +728,85 @@ impl Db {
 
     pub fn fallback_ldbs(&self) -> &[u32] {
         as_u32s(self.section(SEC_FALLBACK_LDB))
+    }
+
+    pub fn has_cdbs(&self) -> bool {
+        !self.section(SEC_CDB).is_empty()
+    }
+
+    fn cdb_regex(&self, id: u32, off: usize, len: usize) -> Option<Arc<Regex>> {
+        if let Some(hit) = self.cdb_cache.read().unwrap().get(&id) {
+            return hit.clone();
+        }
+        let raw = self.section(SEC_CDB_DATA).get(off..off + len)?;
+        let pat = std::str::from_utf8(raw).ok()?;
+        let compiled = RegexBuilder::new(pat).unicode(false).size_limit(1 << 20).build().ok().map(Arc::new);
+        self.cdb_cache.write().unwrap().insert(id, compiled.clone());
+        compiled
+    }
+
+    /// Match a container entry against `.cdb` container metadata rules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_cdb(
+        &self,
+        container: u32,
+        container_size: u64,
+        fname: &str,
+        csize: u64,
+        rsize: u64,
+        encrypted: bool,
+        fpos: u32,
+        crc32: Option<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        let s = self.section(SEC_CDB);
+        if s.is_empty() {
+            return;
+        }
+        let within = |v: u64, lo: u32, hi: u32| v >= lo as u64 && v <= hi as u64;
+        for (idx, rec) in s.chunks_exact(CDB_REC_SIZE).enumerate() {
+            let want_cont = rd32(rec, 4);
+            if want_cont != CONT_NONE && want_cont != container {
+                continue;
+            }
+            let (cs_lo, cs_hi) = (rd32(rec, 8), rd32(rec, 12));
+            if !within(container_size, cs_lo, cs_hi) {
+                continue;
+            }
+            let (fc_lo, fc_hi) = (rd32(rec, 16), rd32(rec, 20));
+            if !within(csize, fc_lo, fc_hi) {
+                continue;
+            }
+            let (fr_lo, fr_hi) = (rd32(rec, 24), rd32(rec, 28));
+            if !within(rsize, fr_lo, fr_hi) {
+                continue;
+            }
+            let (fp_lo, fp_hi) = (rd32(rec, 32), rd32(rec, 36));
+            if !within(fpos as u64, fp_lo, fp_hi) {
+                continue;
+            }
+            let flags = rd32(rec, 44);
+            if (flags & CDB_FLAG_CRC) != 0 {
+                if crc32 != Some(rd32(rec, 40)) {
+                    continue;
+                }
+            }
+            if (flags & CDB_FLAG_ENC) != 0 {
+                let want_enc = (flags & CDB_FLAG_ENC_WANT) != 0;
+                if encrypted != want_enc {
+                    continue;
+                }
+            }
+            let roff = rd32(rec, 48) as usize;
+            let rlen = rd32(rec, 52) as usize;
+            if rlen > 0 {
+                let Some(re) = self.cdb_regex(idx as u32, roff, rlen) else { continue };
+                if !re.is_match(fname.as_bytes()) {
+                    continue;
+                }
+            }
+            out.push(rd32(rec, 0));
+        }
     }
 
     pub fn hash_table(&self, kind: u32, algo: u32) -> Option<HashTable<'_>> {

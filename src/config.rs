@@ -77,6 +77,10 @@ pub fn load_config(path: &Path) -> Result<FileConfig> {
             "MaxFiles" => cfg.limits.max_files = val.parse().context("bad MaxFiles")?,
             "AlertEncrypted" | "AlertEncryptedArchive" => cfg.limits.alert_encrypted = parse_bool(val)?,
             "AlertExceedsMax" => cfg.limits.alert_exceeds_max = parse_bool(val)?,
+            "AlertMacros" => cfg.limits.alert_macros = parse_bool(val)?,
+            "AlertPdfJs" => cfg.limits.alert_pdf_js = parse_bool(val)?,
+            "AlertSvgScript" => cfg.limits.alert_svg_script = parse_bool(val)?,
+            "AlertPolyglot" => cfg.limits.alert_polyglot = parse_bool(val)?,
             "DisableCache" => {
                 if parse_bool(val)? {
                     cfg.cache_size = Some(0);

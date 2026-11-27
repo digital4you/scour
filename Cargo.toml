@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes = "0.8.4"
 anyhow = "1.0.105"
 blake3 = "1.8.7"
 bzip2-rs = "0.1.2"
@@ -16,9 +17,11 @@ md-5 = "0.11.0"
 memchr = "2.8.3"
 memmap2 = "0.9.12"
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf"] }
+ruzstd = "0.9.1"
+sevenz-rust2 = { version = "0.20", default-features = false }
 sha1 = "0.11.0"
 sha2 = "0.11.2"
-zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.8.2", default-features = false, features = ["deflate", "deflate64"] }
 
 [profile.release]
 lto = "thin"

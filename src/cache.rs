@@ -4,6 +4,7 @@
 //! and BLAKE3 (cryptographically collision-resistant, ~1+ GiB/s) so cache
 //! lookups are both instant and immune to hash-collision poisoning.
 
+use crate::engine::ScanReport;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -20,8 +21,7 @@ struct CacheKey {
 
 #[derive(Clone)]
 pub enum CachedResult {
-    Clean,
-    Infected(Vec<String>),
+    Report(ScanReport),
 }
 
 struct Shard {

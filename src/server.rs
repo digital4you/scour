@@ -328,42 +328,29 @@ pub fn tempfile(dir: &Path) -> Result<File> {
     bail!("could not create temp file")
 }
 
-pub(crate) fn scan_slice_detailed(sh: &Shared, slice: &[u8], allmatch: bool) -> (Vec<String>, String, bool) {
+pub(crate) fn scan_slice_detailed(sh: &Shared, slice: &[u8], allmatch: bool) -> (crate::engine::ScanReport, String, bool) {
     let (db_gen, db) = sh.current();
     let h = ResultCache::hash_data(slice);
     let hex_hash = crate::cvd::hex(&h);
     if sh.cache.is_enabled() {
-        if let Some(hit) = sh.cache.get(db_gen, allmatch, slice.len() as u64, h) {
+        if let Some(CachedResult::Report(rep)) = sh.cache.get(db_gen, allmatch, slice.len() as u64, h) {
             sh.scans.fetch_add(1, Ordering::Relaxed);
-            let v = match hit {
-                CachedResult::Clean => Vec::new(),
-                CachedResult::Infected(v) => {
-                    sh.found.fetch_add(1, Ordering::Relaxed);
-                    v
-                }
-            };
-            return (v, hex_hash, true);
+            if !rep.matches.is_empty() {
+                sh.found.fetch_add(1, Ordering::Relaxed);
+            }
+            return (rep, hex_hash, true);
         }
     }
     let mut scanner = Scanner::new(&db, &sh.cfg.limits);
-    let matches = if allmatch {
-        scanner.scan_all(slice)
-    } else {
-        scanner.scan(slice).into_iter().collect()
-    };
+    let rep = scanner.scan_report(slice, allmatch);
     sh.scans.fetch_add(1, Ordering::Relaxed);
-    if !matches.is_empty() {
+    if !rep.matches.is_empty() {
         sh.found.fetch_add(1, Ordering::Relaxed);
     }
     if sh.cache.is_enabled() {
-        let cv = if matches.is_empty() {
-            CachedResult::Clean
-        } else {
-            CachedResult::Infected(matches.clone())
-        };
-        sh.cache.insert(db_gen, allmatch, slice.len() as u64, h, cv);
+        sh.cache.insert(db_gen, allmatch, slice.len() as u64, h, CachedResult::Report(rep.clone()));
     }
-    (matches, hex_hash, false)
+    (rep, hex_hash, false)
 }
 
 fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
@@ -375,7 +362,7 @@ fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
         }
         return Vec::new();
     }
-    scan_slice_detailed(sh, data.as_slice(), allmatch).0
+    scan_slice_detailed(sh, data.as_slice(), allmatch).0.matches
 }
 
 fn collect_files(path: &Path) -> (Vec<PathBuf>, Vec<String>) {

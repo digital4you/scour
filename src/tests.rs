@@ -310,7 +310,7 @@ fn test_archives_and_heuristics_and_malformed_inputs() {
 
     // Corrupt .cldb must return clean Err without panicking
     let corrupt_path = dir.join("corrupt.cldb");
-    std::fs::write(&corrupt_path, b"CLDB\x06\0\0\0\xFF\xFF\xFF\xFF\0\0\0\0").unwrap();
+    std::fs::write(&corrupt_path, b"CLDB\x07\0\0\0\xFF\xFF\xFF\xFF\0\0\0\0").unwrap();
     assert!(Db::open(&corrupt_path).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -318,11 +318,13 @@ fn test_archives_and_heuristics_and_malformed_inputs() {
 
 #[test]
 fn test_cache_and_config() {
+    use crate::engine::{ScanReport, ScanSignals};
     let cache = ResultCache::new(64);
     let h = ResultCache::hash_data(b"hello world");
+    let clean_rep = ScanReport { matches: Vec::new(), detected_type: "text", entropy: 2.8, signals: ScanSignals::default() };
     assert!(cache.get(1, false, 11, h).is_none());
-    cache.insert(1, false, 11, h, CachedResult::Clean);
-    assert!(matches!(cache.get(1, false, 11, h), Some(CachedResult::Clean)));
+    cache.insert(1, false, 11, h, CachedResult::Report(clean_rep));
+    assert!(matches!(cache.get(1, false, 11, h), Some(CachedResult::Report(ref r)) if r.matches.is_empty()));
     // Different db_gen or allmatch must miss
     assert!(cache.get(2, false, 11, h).is_none());
     assert!(cache.get(1, true, 11, h).is_none());
@@ -549,4 +551,104 @@ fn test_pdf_uncompressed_after_flate_and_landlock_enforcement() {
         unsafe { libc::waitpid(pid, &mut status, 0) };
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "Landlock child check failed: status={status}");
     }
+}
+
+#[test]
+fn test_v7_deep_containers_cdb_deobf_and_policy_signals() {
+    let cdb = "Test.DoubleExt.Zip:CL_TYPE_ZIP:*:^[^/\\\\]+\\.pdf\\.exe$:*:*:*:*:*:\n";
+    let ndb = "Test.SmuggledPayload:0:*:534d5547474c45445f4556494c5f5041594c4f4144\n"; // SMUGGLED_EVIL_PAYLOAD
+    let (dir, db) = compile_sig_files("v7deep", &[("c.cdb", cdb), ("p.ndb", ndb)]);
+    let lim = Limits::default();
+
+    // 1. .cdb container filename regex rule inside a ZIP
+    let mut zbuf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zbuf);
+        zw.start_file("invoice.pdf.exe", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"harmless bytes").unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = zbuf.into_inner();
+    assert_eq!(Scanner::new(&db, &lim).scan(&zip_bytes), Some("Test.DoubleExt.Zip".into()));
+
+    // 2. JPEG + trailing ZIP polyglot detection + --alert-polyglot policy
+    let mut z2 = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut z2);
+        zw.start_file("payload.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"xx SMUGGLED_EVIL_PAYLOAD yy").unwrap();
+        zw.finish().unwrap();
+    }
+    let mut poly = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00".to_vec();
+    poly.extend_from_slice(&z2.into_inner());
+    let rep = Scanner::new(&db, &lim).scan_report(&poly, false);
+    assert_eq!(rep.detected_type, "jpeg");
+    assert!(rep.signals.is_polyglot);
+    assert_eq!(rep.matches, vec!["Test.SmuggledPayload"]);
+
+    let mut plim = Limits::default();
+    plim.alert_polyglot = true;
+    let mut clean_z = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut clean_z);
+        zw.start_file("a.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"benign").unwrap();
+        zw.finish().unwrap();
+    }
+    let mut clean_poly = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00".to_vec();
+    clean_poly.extend_from_slice(&clean_z.into_inner());
+    assert_eq!(Scanner::new(&db, &plim).scan(&clean_poly), Some("Heuristics.Policy.Polyglot".into()));
+
+    // 3. SVG script detection + --alert-svg-script
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+    let mut slim = Limits::default();
+    slim.alert_svg_script = true;
+    let srep = Scanner::new(&db, &slim).scan_report(svg, false);
+    assert_eq!(srep.detected_type, "svg");
+    assert!(srep.signals.has_svg_script);
+    assert_eq!(srep.matches, vec!["Heuristics.Policy.SvgScript"]);
+
+    // 4. PDF /JS octal-escaped literal extraction & has_pdf_js signal (proves unescaping + child scan!)
+    let pdf_js = b"%PDF-1.4\n1 0 obj << /S /JavaScript /JS (var x='SMUGGLED\\137EVIL\\137PAYLOAD';) >> endobj\n%%EOF\n";
+    let prep = Scanner::new(&db, &lim).scan_report(pdf_js, false);
+    assert!(prep.signals.has_pdf_js);
+    assert_eq!(prep.matches, vec!["Test.SmuggledPayload"]);
+
+    // 5. HTML smuggling `atob(...)` & PowerShell `-enc <UTF-16LE base64>` deobfuscation
+    // base64("SMUGGLED_EVIL_PAYLOAD") = "U01VR0dMRURfRVZJTF9QQVlMT0FE"
+    let html_smug = b"<html><script>var x = atob(\"U01VR0dMRURfRVZJTF9QQVlMT0FE\");</script></html>";
+    assert_eq!(Scanner::new(&db, &lim).scan(html_smug), Some("Test.SmuggledPayload".into()));
+    // UTF-16LE base64 of "SMUGGLED_EVIL_PAYLOAD"
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let u16_bytes: Vec<u8> = b"SMUGGLED_EVIL_PAYLOAD".iter().flat_map(|&b| [b, 0]).collect();
+    let mut ps_b64 = String::new();
+    for ch in u16_bytes.chunks(3) {
+        let n = ((ch[0] as u32) << 16) | ((*ch.get(1).unwrap_or(&0) as u32) << 8) | (*ch.get(2).unwrap_or(&0) as u32);
+        ps_b64.push(B64[((n >> 18) & 63) as usize] as char);
+        ps_b64.push(B64[((n >> 12) & 63) as usize] as char);
+        ps_b64.push(if ch.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+        ps_b64.push(if ch.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+    }
+    let ps = format!("powershell.exe -NoP -enc {ps_b64}");
+    assert_eq!(Scanner::new(&db, &lim).scan(ps.as_bytes()), Some("Test.SmuggledPayload".into()));
+
+    // 6. OneNote embedded FileDataStoreObject
+    let mut one = vec![
+        0xE4, 0x52, 0x5C, 0x7B, 0x8C, 0xD8, 0xA7, 0x4D,
+        0xAE, 0xB1, 0x53, 0x78, 0xD0, 0x29, 0x96, 0xD3,
+        0, 0, 0, 0,
+    ];
+    one.extend_from_slice(&[
+        0xE7, 0x16, 0xE3, 0xBD, 0x65, 0x26, 0x11, 0x45,
+        0xA4, 0xC4, 0x8D, 0x4D, 0x0B, 0x7A, 0x9E, 0xAC,
+    ]);
+    let pay = b"xx SMUGGLED_EVIL_PAYLOAD yy";
+    one.extend_from_slice(&(pay.len() as u64).to_le_bytes());
+    one.extend_from_slice(&[0u8; 12]);
+    one.extend_from_slice(pay);
+    let orep = Scanner::new(&db, &lim).scan_report(&one, false);
+    assert_eq!(orep.detected_type, "onenote");
+    assert_eq!(orep.matches, vec!["Test.SmuggledPayload"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,9 +1,19 @@
-//! Safe PDF stream extraction and filter decoding (/FlateDecode, /ASCIIHexDecode,
-//! /ASCII85Decode, /LZWDecode, chained filter arrays, and /JS string literals).
+//! Safe PDF stream extraction, empty-password RC4/AES-128 decryption, `/ObjStm`
+//! object-stream unpacking, filter decoding (/FlateDecode, /ASCIIHexDecode,
+//! /ASCII85Decode, /LZWDecode, chained filter arrays), and `/JS` extraction.
 
+use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::Aes128;
+use md5::{Digest, Md5};
 use std::io::Read;
 
 const MAX_PDF_STREAMS: usize = 512;
+
+pub struct PdfAnalysis {
+    pub streams: Vec<Vec<u8>>,
+    pub has_js: bool,
+    pub is_encrypted: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Filter {
@@ -14,20 +24,31 @@ enum Filter {
 }
 
 /// Extract and decode streams from a PDF document under strict size limits.
+#[cfg(test)]
 pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usize) -> Vec<Vec<u8>> {
+    analyze_pdf(data, max_stream_size, max_total_size).streams
+}
+
+/// Full PDF deep inspection: empty-password decryption (R=2/3 RC4, R=4 AES-128),
+/// stream decoding, `/ObjStm` object-stream unpacking, and `/JS`/`/Launch` extraction.
+pub fn analyze_pdf(data: &[u8], max_stream_size: usize, max_total_size: usize) -> PdfAnalysis {
     let mut out = Vec::new();
     let mut total = 0usize;
-    let mut pos = 0usize;
+    let is_encrypted = memchr::memmem::find(data, b"/Encrypt").is_some();
+    let crypt = if is_encrypted { parse_pdf_encrypt_empty_pw(data) } else { None };
+    let mut has_js = detect_pdf_active(data);
 
+    // Extract inline `/JS (...)` and `/JS <hex>` literals from top-level PDF
+    extract_js_strings(data, max_stream_size, max_total_size, &mut total, &mut out);
+
+    let mut pos = 0usize;
     while pos < data.len() && out.len() < MAX_PDF_STREAMS && total < max_total_size {
         let Some(rel) = memchr::memmem::find(&data[pos..], b"stream") else { break };
         let kw = pos + rel;
-        // Must not be `endstream`
         if kw >= 3 && &data[kw - 3..kw] == b"end" {
             pos = kw + 6;
             continue;
         }
-        // After `stream`, PDF requires `\r\n` or `\n` (some broken PDFs have spaces before newline)
         let mut sstart = kw + 6;
         while sstart < data.len() && (data[sstart] == b' ' || data[sstart] == b'\t') {
             sstart += 1;
@@ -44,7 +65,6 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         let Some(end_rel) = memchr::memmem::find(&data[sstart..], b"endstream") else { break };
         let mut send = sstart + end_rel;
         pos = send + 9;
-        // Trim trailing EOL before endstream
         if send > sstart && data[send - 1] == b'\n' {
             send -= 1;
             if send > sstart && data[send - 1] == b'\r' {
@@ -56,10 +76,9 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         if send <= sstart {
             continue;
         }
-        let raw = &data[sstart..send];
+        let raw_slice = &data[sstart..send];
 
-        // Inspect enclosing object dictionary ONLY (stop at previous `endobj` / `endstream`
-        // so we never inherit a `/Filter` from an earlier PDF object, e.g. uncompressed `/EmbeddedFile`!)
+        // Inspect enclosing object dictionary ONLY (stop at previous `endobj` / `endstream`)
         let window_start = kw.saturating_sub(4096);
         let pre = &data[window_start..kw];
         let after_endobj = memchr::memmem::rfind(pre, b"endobj").map(|p| window_start + p + 6).unwrap_or(window_start);
@@ -67,7 +86,25 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         let dict_start = after_endobj.max(after_endstream);
         let dict = &data[dict_start..kw];
         let filters = parse_filters(dict);
-        let early_change = !memchr::memmem::find(dict, b"/EarlyChange 0").is_some();
+        let early_change = memchr::memmem::find(dict, b"/EarlyChange 0").is_none();
+        let is_objstm = memchr::memmem::find(dict, b"/ObjStm").is_some();
+
+        // If PDF is encrypted with the empty password, decrypt the stream before applying filters
+        let decrypted_owned;
+        let raw: &[u8] = if let Some(ref c) = crypt {
+            if let Some((obj_num, gen_num)) = parse_obj_header(dict) {
+                if let Some(dec) = c.decrypt_stream(raw_slice, obj_num, gen_num) {
+                    decrypted_owned = dec;
+                    &decrypted_owned
+                } else {
+                    raw_slice
+                }
+            } else {
+                raw_slice
+            }
+        } else {
+            raw_slice
+        };
 
         let budget = max_stream_size.min(max_total_size.saturating_sub(total));
         if budget == 0 {
@@ -86,12 +123,285 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
 
         if let Some(buf) = decoded {
             if !buf.is_empty() {
+                if is_objstm {
+                    if detect_pdf_active(&buf) {
+                        has_js = true;
+                    }
+                    extract_js_strings(&buf, max_stream_size, max_total_size, &mut total, &mut out);
+                }
                 total += buf.len();
                 out.push(buf);
             }
         }
     }
+    PdfAnalysis { streams: out, has_js, is_encrypted }
+}
+
+fn detect_pdf_active(b: &[u8]) -> bool {
+    memchr::memmem::find(b, b"/JavaScript").is_some()
+        || memchr::memmem::find(b, b"/JS ").is_some()
+        || memchr::memmem::find(b, b"/JS(").is_some()
+        || memchr::memmem::find(b, b"/JS<").is_some()
+        || memchr::memmem::find(b, b"/JS\n").is_some()
+        || memchr::memmem::find(b, b"/JS\r").is_some()
+        || memchr::memmem::find(b, b"/Launch").is_some()
+}
+
+/// Extract inline `/JS (...)` literal strings and `/JS <hex>` strings for recursive scanning.
+fn extract_js_strings(data: &[u8], max_one: usize, max_total: usize, total: &mut usize, out: &mut Vec<Vec<u8>>) {
+    let mut pos = 0usize;
+    let mut found = 0usize;
+    while pos < data.len() && found < 32 && *total < max_total {
+        let Some(rel) = memchr::memmem::find(&data[pos..], b"/JS") else { break };
+        let mut i = pos + rel + 3;
+        pos = i;
+        if i >= data.len() { break; }
+        // Must be delimiter or whitespace after `/JS` (not `/JSLib`)
+        if data[i].is_ascii_alphanumeric() { continue; }
+        while i < data.len() && data[i].is_ascii_whitespace() { i += 1; }
+        let budget = max_one.min(max_total.saturating_sub(*total));
+        if budget < 8 { break; }
+        match data.get(i) {
+            Some(&b'(') => {
+                i += 1;
+                let (s, next_i) = unescape_pdf_literal(data, i, budget);
+                pos = next_i;
+                if s.len() >= 8 {
+                    *total += s.len();
+                    out.push(s);
+                    found += 1;
+                }
+            }
+            Some(&b'<') if data.get(i + 1) != Some(&b'<') => {
+                i += 1;
+                let end = memchr::memchr(b'>', &data[i..]).map_or(data.len(), |x| i + x);
+                pos = (end + 1).min(data.len());
+                let dec = decode_ascii_hex(&data[i..end], budget);
+                if dec.len() >= 8 {
+                    *total += dec.len();
+                    out.push(dec);
+                    found += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn unescape_pdf_literal(data: &[u8], mut i: usize, max_out: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut depth = 1i32;
+    while i < data.len() && out.len() < max_out {
+        let b = data[i];
+        i += 1;
+        match b {
+            b'(' => { depth += 1; out.push(b'('); }
+            b')' => {
+                depth -= 1;
+                if depth == 0 { break; }
+                out.push(b')');
+            }
+            b'\\' if i < data.len() => {
+                let c = data[i];
+                i += 1;
+                match c {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'(' | b')' | b'\\' => out.push(c),
+                    b'\r' => { if data.get(i) == Some(&b'\n') { i += 1; } }
+                    b'\n' => {}
+                    b'0'..=b'7' => {
+                        let mut oct = (c - b'0') as u32;
+                        for _ in 0..2 {
+                            if let Some(&d @ b'0'..=b'7') = data.get(i) {
+                                oct = oct * 8 + (d - b'0') as u32;
+                                i += 1;
+                            } else { break; }
+                        }
+                        out.push((oct & 0xFF) as u8);
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    (out, i)
+}
+
+fn parse_obj_header(dict: &[u8]) -> Option<(u32, u16)> {
+    let obj_pos = memchr::memmem::rfind(dict, b" obj")?;
+    let pre = std::str::from_utf8(&dict[..obj_pos]).ok()?;
+    let mut toks = pre.split_whitespace().rev();
+    let gen_num: u16 = toks.next()?.parse().ok()?;
+    let obj_num: u32 = toks.next()?.parse().ok()?;
+    Some((obj_num, gen_num))
+}
+
+struct PdfCrypt {
+    file_key: Vec<u8>,
+    aes128: bool,
+}
+
+impl PdfCrypt {
+    fn decrypt_stream(&self, raw: &[u8], obj_num: u32, gen_num: u16) -> Option<Vec<u8>> {
+        let mut h = Md5::new();
+        h.update(&self.file_key);
+        h.update(&obj_num.to_le_bytes()[..3]);
+        h.update(&gen_num.to_le_bytes()[..2]);
+        if self.aes128 {
+            h.update(b"sAlT");
+        }
+        let digest = h.finalize();
+        let klen = (self.file_key.len() + 5).min(16);
+        let obj_key = &digest[..klen];
+        if self.aes128 {
+            if raw.len() < 32 || raw.len() % 16 != 0 {
+                return None;
+            }
+            let iv = &raw[..16];
+            let cipher = Aes128::new_from_slice(obj_key).ok()?;
+            let mut out = Vec::with_capacity(raw.len() - 16);
+            let mut prev = [0u8; 16];
+            prev.copy_from_slice(iv);
+            for blk in raw[16..].chunks_exact(16) {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(blk);
+                let mut block = aes::Block::from(arr);
+                cipher.decrypt_block(&mut block);
+                for j in 0..16 {
+                    out.push(block[j] ^ prev[j]);
+                }
+                prev.copy_from_slice(blk);
+            }
+            if let Some(&pad) = out.last() {
+                if (1..=16).contains(&pad) && out.len() >= pad as usize {
+                    let n = out.len() - pad as usize;
+                    out.truncate(n);
+                }
+            }
+            Some(out)
+        } else {
+            Some(rc4(obj_key, raw))
+        }
+    }
+}
+
+fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut s = [0u8; 256];
+    for (i, v) in s.iter_mut().enumerate() { *v = i as u8; }
+    let mut j = 0u8;
+    for i in 0..256 {
+        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+        s.swap(i, j as usize);
+    }
+    let mut i = 0u8;
+    let mut j = 0u8;
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[i as usize]);
+        s.swap(i as usize, j as usize);
+        let k = s[s[i as usize].wrapping_add(s[j as usize]) as usize];
+        out.push(b ^ k);
+    }
     out
+}
+
+/// Attempt to derive the PDF Standard Security Handler encryption key using the empty
+/// user password `""` (R=2/3 RC4-40/128 and R=4 AES-128-CBC).
+fn parse_pdf_encrypt_empty_pw(data: &[u8]) -> Option<PdfCrypt> {
+    const PAD: [u8; 32] = [
+        0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
+        0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+        0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
+        0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+    ];
+    // Locate the encryption dictionary (contains `/Filter /Standard` and `/O` and `/P`)
+    let std_pos = memchr::memmem::find(data, b"/Standard")?;
+    let d_lo = std_pos.saturating_sub(512);
+    let d_hi = (std_pos + 1024).min(data.len());
+    let edict = &data[d_lo..d_hi];
+
+    let parse_int = |key: &[u8]| -> Option<i32> {
+        let p = memchr::memmem::find(edict, key)? + key.len();
+        let mut i = p;
+        while i < edict.len() && edict[i].is_ascii_whitespace() { i += 1; }
+        let st = i;
+        if edict.get(i) == Some(&b'-') { i += 1; }
+        while i < edict.len() && edict[i].is_ascii_digit() { i += 1; }
+        std::str::from_utf8(&edict[st..i]).ok()?.parse().ok()
+    };
+    let parse_bytes = |buf: &[u8], key: &[u8]| -> Option<Vec<u8>> {
+        let p = memchr::memmem::find(buf, key)? + key.len();
+        let mut i = p;
+        while i < buf.len() && buf[i].is_ascii_whitespace() { i += 1; }
+        match buf.get(i) {
+            Some(&b'<') => {
+                let end = memchr::memchr(b'>', &buf[i + 1..])?;
+                Some(decode_ascii_hex(&buf[i + 1..i + 1 + end], 128))
+            }
+            Some(&b'(') => Some(unescape_pdf_literal(buf, i + 1, 128).0),
+            _ => None,
+        }
+    };
+
+    let rev = parse_int(b"/R")?;
+    if !(2..=4).contains(&rev) {
+        return None;
+    }
+    let perm = parse_int(b"/P")?;
+    let o_val = parse_bytes(edict, b"/O")?;
+    let u_val = parse_bytes(edict, b"/U")?;
+    if o_val.len() < 32 || u_val.len() < 32 {
+        return None;
+    }
+    let key_bits = parse_int(b"/Length").unwrap_or(if rev == 2 { 40 } else { 128 }) as usize;
+    let key_len = (key_bits / 8).clamp(5, 16);
+    let aes128 = rev == 4 && memchr::memmem::find(edict, b"/AESV2").is_some();
+
+    // Extract first element of trailer `/ID [ <hex> ... ]`
+    let id_pos = memchr::memmem::rfind(data, b"/ID")?;
+    let id_slice = &data[id_pos..data.len().min(id_pos + 256)];
+    let br = memchr::memchr(b'[', id_slice)?;
+    let id0 = parse_bytes(&id_slice[br..], b"[")?;
+
+    let mut h = Md5::new();
+    h.update(PAD);
+    h.update(&o_val[..32]);
+    h.update(perm.to_le_bytes());
+    h.update(&id0);
+    if rev >= 4 && memchr::memmem::find(edict, b"/EncryptMetadata false").is_some() {
+        h.update([0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+    let mut digest = h.finalize();
+    if rev >= 3 {
+        for _ in 0..50 {
+            let mut h2 = Md5::new();
+            h2.update(&digest[..key_len]);
+            digest = h2.finalize();
+        }
+    }
+    let file_key = digest[..key_len].to_vec();
+
+    // Verify empty password against `/U`!
+    let ok = if rev == 2 {
+        rc4(&file_key, &PAD) == u_val[..32]
+    } else {
+        let mut hu = Md5::new();
+        hu.update(PAD);
+        hu.update(&id0);
+        let mut cur = hu.finalize().to_vec();
+        for iter in 0..20u8 {
+            let tk: Vec<u8> = file_key.iter().map(|&b| b ^ iter).collect();
+            cur = rc4(&tk, &cur);
+        }
+        cur.len() >= 16 && cur[..16] == u_val[..16]
+    };
+    ok.then_some(PdfCrypt { file_key, aes128 })
 }
 
 fn parse_filters(dict: &[u8]) -> Vec<Filter> {

@@ -25,21 +25,73 @@ pub enum Archive {
     Bzip2,
     Xz,
     Tar,
+    SevenZ,
+    Zstd,
+    Iso,
 }
 
 pub fn archive(b: &[u8]) -> Option<Archive> {
     if b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06") {
         Some(Archive::Zip)
+    } else if b.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        Some(Archive::SevenZ)
     } else if b.starts_with(&[0x1f, 0x8b]) {
         Some(Archive::Gzip)
     } else if b.starts_with(b"BZh") && b.len() >= 10 && (b'1'..=b'9').contains(&b[3]) {
         Some(Archive::Bzip2)
     } else if b.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
         Some(Archive::Xz)
+    } else if b.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        Some(Archive::Zstd)
     } else if b.len() >= 512 && &b[257..262] == b"ustar" {
         Some(Archive::Tar)
+    } else if crate::containers::is_iso9660(b) {
+        Some(Archive::Iso)
     } else {
         None
+    }
+}
+
+/// Human-readable detected format label for `/scan` JSON metadata & policy checks.
+pub fn detected_label(b: &[u8], kind: Kind) -> &'static str {
+    if let Some(a) = archive(b) {
+        return match a {
+            Archive::Zip => "zip",
+            Archive::SevenZ => "7z",
+            Archive::Gzip => "gzip",
+            Archive::Bzip2 => "bzip2",
+            Archive::Xz => "xz",
+            Archive::Zstd => "zstd",
+            Archive::Tar => "tar",
+            Archive::Iso => "iso",
+        };
+    }
+    if crate::containers::is_rtf(b) { return "rtf"; }
+    if crate::containers::is_onenote(b) { return "onenote"; }
+    match kind {
+        Kind::Pe => "pe",
+        Kind::Elf => "elf",
+        Kind::MachO => "macho",
+        Kind::Java => "java_class",
+        Kind::Ole2 => "ole2",
+        Kind::Pdf => "pdf",
+        Kind::Flash => "swf",
+        Kind::Mail => "mail",
+        Kind::Html => {
+            if crate::containers::detect_svg_script(b).0 { "svg" } else { "html" }
+        }
+        Kind::Graphics => {
+            if b.starts_with(b"\x89PNG") { "png" }
+            else if b.starts_with(&[0xFF, 0xD8, 0xFF]) { "jpeg" }
+            else if b.starts_with(b"GIF8") { "gif" }
+            else if b.starts_with(b"BM") { "bmp" }
+            else if b.starts_with(b"RIFF") { "webp" }
+            else { "tiff" }
+        }
+        Kind::Text => {
+            if crate::containers::detect_svg_script(b).0 { "svg" } else { "text" }
+        }
+        Kind::Any => "binary",
     }
 }
 

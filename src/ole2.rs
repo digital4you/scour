@@ -231,6 +231,14 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
             }
         }
 
+        // Unwrap PowerPoint Binary (`PowerPoint Document`) `ExOleObjStg` (0x1011) compressed embedded OLE2 storages!
+        if name.eq_ignore_ascii_case("PowerPoint Document") {
+            for emb in extract_ppt_exole(&content, max_stream_size, max_total_size.saturating_sub(total)) {
+                total += emb.len();
+                streams.push(OleStream { name: "ppt_ole.bin".into(), data: emb });
+            }
+        }
+
         streams.push(OleStream { name, data: content });
     }
 
@@ -262,6 +270,51 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
     }
     streams.extend(extra_vba);
     streams
+}
+
+pub fn extract_ole10native_pub(b: &[u8]) -> Option<(String, Vec<u8>)> {
+    extract_ole10native(b)
+}
+
+/// Extract embedded OLE2 storages from PowerPoint Binary `ExOleObjStg` records (`rec_type == 0x1011`).
+fn extract_ppt_exole(b: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= b.len() && out.len() < 32 && total < max_total {
+        let ver_inst = u16::from_le_bytes([b[i], b[i + 1]]);
+        let rec_type = u16::from_le_bytes([b[i + 2], b[i + 3]]);
+        let rec_len = u32::from_le_bytes([b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) as usize;
+        let rec_ver = ver_inst & 0x0F;
+        let rec_inst = ver_inst >> 4;
+        if rec_type == 0x1011 && rec_len > 4 && i + 8 + rec_len <= b.len() {
+            let body = &b[i + 8..i + 8 + rec_len];
+            let budget = max_one.min(max_total.saturating_sub(total));
+            if rec_inst == 1 {
+                // Compressed ExOleObjStg: 4-byte decompressed size followed by zlib stream
+                let mut dec = flate2::read::ZlibDecoder::new(&body[4..]);
+                let mut buf = Vec::new();
+                let _ = dec.by_ref().take(budget as u64 + 1).read_to_end(&mut buf);
+                if !buf.is_empty() && buf.len() <= budget {
+                    total += buf.len();
+                    out.push(buf);
+                }
+            } else if body.len() <= budget {
+                total += body.len();
+                out.push(body.to_vec());
+            }
+            i += 8 + rec_len;
+        } else if rec_ver == 0x0F {
+            // Container record: descend into children!
+            i += 8;
+        } else if i + 8 + rec_len <= b.len() {
+            i += 8 + rec_len;
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// Extract an embedded file payload from an OLE 1.0 Native (`\x01Ole10Native`) stream.

@@ -376,18 +376,28 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
                 (raw, None)
             };
 
-            let (hits, blake3_hex, cached) = server::scan_slice_detailed(sh, payload, allmatch);
-            let clean = hits.is_empty();
+            let (rep, blake3_hex, cached) = server::scan_slice_detailed(sh, payload, allmatch);
+            let clean = rep.matches.is_empty();
             let verdict = if clean { "clean" } else { "infected" };
-            let matches_json = hits.iter().map(|m| json_escape(m)).collect::<Vec<_>>().join(",");
+            let matches_json = rep.matches.iter().map(|m| json_escape(m)).collect::<Vec<_>>().join(",");
             let fname_field = match filename {
                 Some(n) => format!(",\"filename\":{}", json_escape(&n)),
                 None => String::new(),
             };
+            let sig = &rep.signals;
             let body = format!(
-                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2}{fname_field}}}",
+                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"archive_entries\":{}}}{fname_field}}}",
+                json_escape(rep.detected_type),
                 payload.len(),
-                t0.elapsed().as_secs_f64() * 1000.0
+                t0.elapsed().as_secs_f64() * 1000.0,
+                rep.entropy,
+                sig.has_macros,
+                sig.has_pdf_js,
+                sig.has_svg_script,
+                sig.is_encrypted,
+                sig.is_polyglot,
+                sig.has_external_rels,
+                sig.archive_entries,
             );
             send_json(&mut s, 200, "OK", &body)?;
         }

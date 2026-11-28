@@ -25,7 +25,59 @@ fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Unfold RFC 5322 headers into `(lowercase_name, value)` pairs.
+/// Strip RFC-822 `(comments)` (including nested comments and escaped `\)`) outside double quotes.
+fn strip_rfc822_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut in_quote = false;
+    let mut cdepth = 0u32;
+    while i < b.len() {
+        let c = b[i];
+        if cdepth > 0 {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == b'(' {
+                cdepth += 1;
+            } else if c == b')' {
+                cdepth -= 1;
+                if cdepth == 0 {
+                    out.push(' ');
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if in_quote {
+            if c == b'\\' && i + 1 < b.len() {
+                out.push('\\');
+                out.push(b[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_quote = false;
+            }
+            out.push(c as char);
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_quote = true;
+            out.push('"');
+        } else if c == b'(' {
+            cdepth = 1;
+        } else {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Unfold RFC 5322 headers into `(lowercase_name, value)` pairs, stripping comments in header names.
 fn parse_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(hdr_bytes);
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -37,38 +89,130 @@ fn parse_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
                 last.1.push_str(line.trim());
             }
         } else if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            let clean_k = strip_rfc822_comments(k).trim().to_ascii_lowercase();
+            headers.push((clean_k, v.trim().to_string()));
         }
     }
     headers
 }
 
-fn extract_param(header_val: &str, param: &str) -> Option<String> {
-    let lower = header_val.to_ascii_lowercase();
-    let mut search_from = 0;
-    while let Some(pos) = lower[search_from..].find(param) {
-        let idx = search_from + pos;
-        // Must be preceded by ';' or whitespace
-        let boundary_ok = idx == 0 || matches!(lower.as_bytes()[idx - 1], b';' | b' ' | b'\t');
-        let after = idx + param.len();
-        if boundary_ok {
-            let rest = header_val[after..].trim_start();
-            if let Some(rest) = rest.strip_prefix('=') {
-                let rest = rest.trim_start();
-                if let Some(quoted) = rest.strip_prefix('"') {
-                    let end = quoted.find('"').unwrap_or(quoted.len());
-                    return Some(quoted[..end].to_string());
+/// Extract all candidate `boundary` values from a `Content-Type` header, handling
+/// RFC-822 comments, quoted-pair unescaping (`\"`, `\\`), and RFC-2231 `boundary*0*=charset'lang'val`.
+fn extract_boundaries(header_val: &str) -> Vec<String> {
+    let clean = strip_rfc822_comments(header_val);
+    let bytes = clean.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut rfc2231: Vec<(u32, String)> = Vec::new();
+
+    // Split on `;` outside double quotes (backslash only escapes inside quotes per RFC 2045)
+    let mut segs: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut in_q = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_q {
+            if c == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if c == b'"' { in_q = false; }
+        } else if c == b'"' {
+            in_q = true;
+        } else if c == b';' {
+            segs.push(&clean[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    segs.push(&clean[start..]);
+
+    let parse_val = |raw: &str| -> (String, Option<String>) {
+        let r = raw.trim();
+        if let Some(q) = r.strip_prefix('"') {
+            let mut v = String::new();
+            let qb = q.as_bytes();
+            let mut j = 0;
+            while j < qb.len() {
+                if qb[j] == b'\\' && j + 1 < qb.len() {
+                    v.push(qb[j + 1] as char);
+                    j += 2;
+                } else if qb[j] == b'"' {
+                    break;
                 } else {
-                    let end = rest.find(|c: char| c == ';' || c.is_ascii_whitespace()).unwrap_or(rest.len());
-                    if end > 0 {
-                        return Some(rest[..end].to_string());
-                    }
+                    v.push(qb[j] as char);
+                    j += 1;
                 }
             }
+            (v, None)
+        } else {
+            // Unquoted token: emit literal token up to whitespace, plus a variant
+            // stripping trailing/escape backslashes to defeat MIME-client smuggling
+            // discrepancies (e.g. `boundary=X\;` or `boundary=X\ name=a`).
+            let raw_tok = r.split(|c: char| c.is_ascii_whitespace()).next().unwrap_or("");
+            let alt = raw_tok.trim_end_matches('\\');
+            let alt_opt = if !alt.is_empty() && alt != raw_tok {
+                Some(alt.to_string())
+            } else {
+                None
+            };
+            (raw_tok.to_string(), alt_opt)
         }
-        search_from = after;
+    };
+
+    for seg in segs {
+        let Some((k, v)) = seg.split_once('=') else { continue };
+        let kl = k.trim().to_ascii_lowercase();
+        if kl == "boundary" {
+            let (val, alt) = parse_val(v);
+            for cand in [Some(val), alt].into_iter().flatten() {
+                if !cand.is_empty() && cand.len() <= 200 && !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        } else if let Some(rest) = kl.strip_prefix("boundary*") {
+            let extended = rest.ends_with('*');
+            let num_s = rest.trim_end_matches('*');
+            let sec: u32 = if num_s.is_empty() { 0 } else if let Ok(n) = num_s.parse() { n } else { continue };
+            let (mut val, _) = parse_val(v);
+            if extended && sec == 0 {
+                if let Some((_, after1)) = val.split_once('\'') {
+                    if let Some((_, after2)) = after1.split_once('\'') {
+                        val = pct_decode(after2);
+                    }
+                }
+            } else if extended {
+                val = pct_decode(&val);
+            }
+            rfc2231.push((sec, val));
+        }
     }
-    None
+    if !rfc2231.is_empty() {
+        rfc2231.sort_by_key(|(s, _)| *s);
+        let joined: String = rfc2231.into_iter().map(|(_, s)| s).collect();
+        if !joined.is_empty() && joined.len() <= 200 && !out.contains(&joined) {
+            out.push(joined);
+        }
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<Vec<u8>>) {
@@ -91,8 +235,9 @@ fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<V
 
     let ct_lower = content_type.to_ascii_lowercase();
     if ct_lower.starts_with("multipart/") {
-        if let Some(boundary) = extract_param(&content_type, "boundary") {
-            if !boundary.is_empty() && boundary.len() <= 200 {
+        let boundaries = extract_boundaries(&content_type);
+        if !boundaries.is_empty() {
+            for boundary in boundaries {
                 let delim = format!("--{boundary}");
                 let delim_bytes = delim.as_bytes();
                 let mut pos = 0usize;
@@ -101,7 +246,6 @@ fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<V
                     let hit = pos + rel;
                     if !first {
                         let mut part = &body[pos..hit];
-                        // Strip trailing CRLF/LF before boundary
                         if part.ends_with(b"\r\n") {
                             part = &part[..part.len() - 2];
                         } else if part.ends_with(b"\n") {
@@ -117,16 +261,15 @@ fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<V
                     first = false;
                     let after_delim = hit + delim_bytes.len();
                     if body.get(after_delim..after_delim + 2) == Some(b"--") {
-                        break; // closing boundary
+                        break;
                     }
-                    // Skip rest of boundary line
                     pos = match memchr::memchr(b'\n', &body[after_delim..]) {
                         Some(nl) => after_delim + nl + 1,
                         None => break,
                     };
                 }
-                return;
             }
+            return;
         }
     }
 

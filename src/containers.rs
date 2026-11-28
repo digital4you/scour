@@ -346,7 +346,8 @@ pub fn is_onenote(data: &[u8]) -> bool {
     data.starts_with(&ONENOTE_MAGIC)
 }
 
-/// Extract embedded files (`FileDataStoreObject` GUID) from OneNote `.one` documents.
+/// Extract embedded files (`FileDataStoreObject` GUID & WebApp compact `FileData` records)
+/// from OneNote `.one` documents.
 pub fn extract_onenote_files(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
     // MS-ONESTORE FileDataStoreObject header GUID: {BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC}
     const FDS_GUID: [u8; 16] = [
@@ -360,12 +361,30 @@ pub fn extract_onenote_files(data: &[u8], max_one: usize, max_total: usize) -> V
         let Some(rel) = memchr::memmem::find(&data[pos..], &FDS_GUID) else { break };
         let start = pos + rel;
         pos = start + 16;
-        // Layout: 16-byte GUID, u64 cbLength, u32 unused, u64 reserved (total 36 bytes header), then file bytes
         let Some(len_bytes) = data.get(start + 16..start + 24) else { break };
         let cb_len = u64::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
         let payload_start = start + 36;
         let budget = max_one.min(max_total.saturating_sub(total));
         if cb_len > 0 && cb_len <= budget {
+            if let Some(slice) = data.get(payload_start..payload_start.saturating_add(cb_len)) {
+                total += slice.len();
+                out.push(slice.to_vec());
+                pos = payload_start + cb_len;
+            }
+        }
+    }
+    // Also handle OneNote WebApp export compact `FileData` (`\x15\x12\x00\x44` + 3-byte compact length)
+    const WEBAPP_TAG: [u8; 4] = [0x15, 0x12, 0x00, 0x44];
+    pos = 0;
+    while pos + 7 <= data.len() && out.len() < 64 && total < max_total {
+        let Some(rel) = memchr::memmem::find(&data[pos..], &WEBAPP_TAG) else { break };
+        let start = pos + rel;
+        pos = start + 4;
+        let len_hdr = &data[start + 4..start + 7];
+        let cb_len = (u16::from_le_bytes([len_hdr[1], len_hdr[2]]) >> 2) as usize;
+        let payload_start = start + 7;
+        let budget = max_one.min(max_total.saturating_sub(total));
+        if cb_len >= 16 && cb_len <= budget {
             if let Some(slice) = data.get(payload_start..payload_start.saturating_add(cb_len)) {
                 total += slice.len();
                 out.push(slice.to_vec());
@@ -563,4 +582,383 @@ pub fn shannon_entropy(data: &[u8]) -> f32 {
         }
     }
     h as f32
+}
+
+/// Extract generic `data:<mime>;base64,<payload>` URIs from HTML/SVG/text (catches `clam.exe.html`
+/// and HTML smuggling `data:application/octet-stream;base64,...` / `data:image/...;base64,...`).
+pub fn extract_data_uris(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut pos = 0usize;
+    while pos < data.len() && out.len() < 32 && total < max_total {
+        let Some(rel) = find_ci(&data[pos..], b"data:") else { break };
+        let start = pos + rel + 5;
+        pos = start;
+        let window = &data[start..data.len().min(start + 96)];
+        let Some(b64_rel) = find_ci(window, b";base64,") else { continue };
+        let b64_start = start + b64_rel + 8;
+        let end = data[b64_start..]
+            .iter()
+            .position(|&c| matches!(c, b'"' | b'\'' | b')' | b'>' | b'<' | b';'))
+            .map_or(data.len(), |x| b64_start + x);
+        pos = end;
+        if end > b64_start + 16 {
+            let budget = max_one.min(max_total.saturating_sub(total));
+            let dec = crate::mime::decode_base64(&data[b64_start..end], budget);
+            if dec.len() >= 16 {
+                total += dec.len();
+                out.push(dec);
+            }
+        }
+    }
+    out
+}
+
+/// Detect all 4 CPIO archive formats (`070701`/`070702` newc, `070707` odc, `0x71c7` bin-le, `0xc771` bin-be).
+pub fn is_cpio(b: &[u8]) -> bool {
+    (b.len() >= 110 && (b.starts_with(b"070701") || b.starts_with(b"070702")))
+        || (b.len() >= 76 && b.starts_with(b"070707"))
+        || (b.len() >= 26 && (b.starts_with(&[0xC7, 0x71]) || b.starts_with(&[0x71, 0xC7])))
+}
+
+/// Pure-Rust CPIO extractor supporting `newc`/`crc`, `odc`, `bin-le`, and `bin-be`.
+pub fn extract_cpio(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut off = 0usize;
+    let limit = max_files.min(MAX_ITEMS);
+
+    while off < data.len() && out.len() < limit && total < max_total {
+        if data[off..].starts_with(b"070701") || data[off..].starts_with(b"070702") {
+            if off + 110 > data.len() { break; }
+            let hex8 = |o: usize| std::str::from_utf8(&data[off + o..off + o + 8]).ok().and_then(|s| usize::from_str_radix(s, 16).ok());
+            let (Some(fsize), Some(nsize)) = (hex8(54), hex8(94)) else { break };
+            let name_start = off + 110;
+            let Some(name_end) = name_start.checked_add(nsize) else { break };
+            if name_end > data.len() || nsize == 0 { break; }
+            let name = String::from_utf8_lossy(&data[name_start..name_end]).trim_end_matches('\0').to_string();
+            if name == "TRAILER!!!" { break; }
+            let data_start = (name_end + 3) & !3;
+            let Some(data_end) = data_start.checked_add(fsize) else { break };
+            if data_end > data.len() { break; }
+            let budget = max_one.min(max_total.saturating_sub(total));
+            if fsize > 0 && fsize <= budget {
+                total += fsize;
+                out.push(ExtractedItem { name, data: data[data_start..data_end].to_vec(), compressed_size: fsize as u64, crc32: None, encrypted: false });
+            }
+            let next = (data_end + 3) & !3;
+            if next <= off { break; }
+            off = next;
+        } else if data[off..].starts_with(b"070707") {
+            if off + 76 > data.len() { break; }
+            let oct = |o: usize, n: usize| std::str::from_utf8(&data[off + o..off + o + n]).ok().and_then(|s| usize::from_str_radix(s, 8).ok());
+            let (Some(nsize), Some(fsize)) = (oct(59, 6), oct(65, 11)) else { break };
+            let name_start = off + 76;
+            let Some(name_end) = name_start.checked_add(nsize) else { break };
+            if name_end > data.len() || nsize == 0 { break; }
+            let name = String::from_utf8_lossy(&data[name_start..name_end]).trim_end_matches('\0').to_string();
+            if name == "TRAILER!!!" { break; }
+            let Some(data_end) = name_end.checked_add(fsize) else { break };
+            if data_end > data.len() { break; }
+            let budget = max_one.min(max_total.saturating_sub(total));
+            if fsize > 0 && fsize <= budget {
+                total += fsize;
+                out.push(ExtractedItem { name, data: data[name_end..data_end].to_vec(), compressed_size: fsize as u64, crc32: None, encrypted: false });
+            }
+            if data_end <= off { break; }
+            off = data_end;
+        } else if data[off..].len() >= 26 && (data[off..].starts_with(&[0xC7, 0x71]) || data[off..].starts_with(&[0x71, 0xC7])) {
+            let le = data[off] == 0xC7;
+            let r16 = |o: usize| {
+                let b = &data[off + o..off + o + 2];
+                if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) }
+            };
+            let nsize = r16(20) as usize;
+            let fsize = ((r16(22) as usize) << 16) | (r16(24) as usize);
+            let name_start = off + 26;
+            let Some(name_end) = name_start.checked_add(nsize) else { break };
+            if name_end > data.len() || nsize == 0 { break; }
+            let name = String::from_utf8_lossy(&data[name_start..name_end]).trim_end_matches('\0').to_string();
+            if name == "TRAILER!!!" { break; }
+            let data_start = (name_end + 1) & !1;
+            let Some(data_end) = data_start.checked_add(fsize) else { break };
+            if data_end > data.len() { break; }
+            let budget = max_one.min(max_total.saturating_sub(total));
+            if fsize > 0 && fsize <= budget {
+                total += fsize;
+                out.push(ExtractedItem { name, data: data[data_start..data_end].to_vec(), compressed_size: fsize as u64, crc32: None, encrypted: false });
+            }
+            let next = (data_end + 1) & !1;
+            if next <= off { break; }
+            off = next;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Pure-Rust Microsoft Cabinet (`.cab`, `MSCF`) extractor supporting Uncompressed (0) and MSZIP (1).
+pub fn extract_cab(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
+    let mut out = Vec::new();
+    if data.len() < 36 || !data.starts_with(b"MSCF\0\0\0\0") {
+        return out;
+    }
+    let rd16 = |o: usize| data.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let rd32 = |o: usize| data.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let (Some(coff_files), Some(cfolders), Some(cfiles), Some(flags)) = (rd32(16), rd16(26), rd16(28), rd16(30)) else {
+        return out;
+    };
+    let mut off = 36usize;
+    let mut cb_cfdata = 0usize;
+    let mut cb_cffolder = 0usize;
+    if (flags & 0x0004) != 0 {
+        let (Some(h), Some(f), Some(d)) = (rd16(off), data.get(off + 2).copied(), data.get(off + 3).copied()) else { return out };
+        cb_cffolder = f as usize;
+        cb_cfdata = d as usize;
+        off = off.saturating_add(4 + h as usize);
+    }
+    if (flags & 0x0001) != 0 {
+        // skip szCabinetPrev + szDiskPrev
+        for _ in 0..2 {
+            let Some(rel) = data.get(off..).and_then(|s| memchr::memchr(0, s)) else { return out };
+            off += rel + 1;
+        }
+    }
+    if (flags & 0x0002) != 0 {
+        for _ in 0..2 {
+            let Some(rel) = data.get(off..).and_then(|s| memchr::memchr(0, s)) else { return out };
+            off += rel + 1;
+        }
+    }
+
+    // Parse CFFOLDER table
+    let mut folders: Vec<(usize, u16, u16)> = Vec::new();
+    for _ in 0..(cfolders as usize).min(64) {
+        let (Some(cs), Some(nd), Some(tc)) = (rd32(off), rd16(off + 4), rd16(off + 6)) else { break };
+        folders.push((cs as usize, nd, tc & 0x0F));
+        off = off.saturating_add(8 + cb_cffolder);
+    }
+
+    // Parse CFFILE table
+    struct CabFile { name: String, uoff: usize, usize_: usize, ifolder: usize }
+    let mut files: Vec<CabFile> = Vec::new();
+    let mut foff = coff_files as usize;
+    for _ in 0..(cfiles as usize).min(max_files).min(MAX_ITEMS) {
+        let (Some(cb_file), Some(uoff), Some(ifolder)) = (rd32(foff), rd32(foff + 4), rd16(foff + 8)) else { break };
+        let name_start = foff + 16;
+        let Some(rel) = data.get(name_start..).and_then(|s| memchr::memchr(0, s)) else { break };
+        let name = String::from_utf8_lossy(&data[name_start..name_start + rel]).into_owned();
+        files.push(CabFile { name, uoff: uoff as usize, usize_: cb_file as usize, ifolder: ifolder as usize });
+        foff = name_start + rel + 1;
+    }
+
+    // Decompress each needed folder (Uncompressed=0 or MSZIP=1)
+    let mut total = 0usize;
+    for (fidx, &(start, ndata, comp)) in folders.iter().enumerate() {
+        if comp != 0 && comp != 1 { continue; }
+        let mut fbuf = Vec::new();
+        let mut doff = start;
+        let fbudget = max_total.saturating_sub(total).min(32 << 20);
+        for _ in 0..(ndata as usize).min(4096) {
+            let (Some(cb_data), Some(cb_uncomp)) = (rd16(doff + 4), rd16(doff + 6)) else { break };
+            let blk_start = doff + 8 + cb_cfdata;
+            let Some(blk) = data.get(blk_start..blk_start.saturating_add(cb_data as usize)) else { break };
+            doff = blk_start + cb_data as usize;
+            if fbuf.len() + cb_uncomp as usize > fbudget { break; }
+            if comp == 0 {
+                fbuf.extend_from_slice(blk);
+            } else if comp == 1 && blk.len() >= 2 && &blk[..2] == b"CK" {
+                let mut dec = flate2::read::DeflateDecoder::new(&blk[2..]);
+                let mut part = Vec::new();
+                let _ = dec.by_ref().take(cb_uncomp as u64 + 64).read_to_end(&mut part);
+                fbuf.extend_from_slice(&part);
+            }
+        }
+        for cf in &files {
+            if cf.ifolder != fidx || cf.usize_ == 0 || cf.usize_ > max_one { continue; }
+            if let Some(slice) = fbuf.get(cf.uoff..cf.uoff.saturating_add(cf.usize_)) {
+                if total + slice.len() <= max_total {
+                    total += slice.len();
+                    out.push(ExtractedItem {
+                        name: cf.name.clone(),
+                        data: slice.to_vec(),
+                        compressed_size: slice.len() as u64,
+                        crc32: None,
+                        encrypted: false,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Rust Microsoft Outlook TNEF (`winmail.dat`, magic `0x223E9F78`) attachment extractor.
+pub fn extract_tnef(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if data.len() < 16 || !data.starts_with(&[0x78, 0x9F, 0x3E, 0x22]) {
+        return out;
+    }
+    let mut pos = 6usize; // 4-byte signature + 2-byte legacy key
+    let mut total = 0usize;
+    while pos + 9 <= data.len() && out.len() < 64 && total < max_total {
+        let lvl = data[pos];
+        if lvl != 1 && lvl != 2 { break; }
+        let attr = u32::from_le_bytes(data[pos + 1..pos + 5].try_into().unwrap());
+        let len = u32::from_le_bytes(data[pos + 5..pos + 9].try_into().unwrap()) as usize;
+        let val_start = pos + 9;
+        let Some(val_end) = val_start.checked_add(len) else { break };
+        if val_end > data.len() { break; }
+        // `attAttachData` (0x0006800F) carries the raw attachment bytes!
+        if attr == 0x0006_800F && len > 0 {
+            let budget = max_one.min(max_total.saturating_sub(total));
+            if len <= budget {
+                total += len;
+                out.push(data[val_start..val_end].to_vec());
+            }
+        }
+        pos = val_end.saturating_add(2); // skip 2-byte checksum
+    }
+    out
+}
+
+/// Pure-Rust MS-DOS `COMPRESS.EXE` (`SZDD\x88\xF0\x27\x33`) LZSS decompressor.
+pub fn extract_szdd(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if data.len() < 14 || !data.starts_with(b"SZDD\x88\xF0\x27\x33") || data[8] != b'A' {
+        return None;
+    }
+    let exp_len = u32::from_le_bytes(data[10..14].try_into().ok()?) as usize;
+    let lim = exp_len.min(max_out);
+    let mut out = Vec::with_capacity(lim.min(1 << 20));
+    let mut win = [0x20u8; 4096];
+    let mut wpos = 4096 - 16usize;
+    let mut i = 14usize;
+    while i < data.len() && out.len() < lim {
+        let flags = data[i];
+        i += 1;
+        for bit in 0..8 {
+            if i >= data.len() || out.len() >= lim { break; }
+            if (flags & (1 << bit)) != 0 {
+                let b = data[i];
+                i += 1;
+                out.push(b);
+                win[wpos] = b;
+                wpos = (wpos + 1) & 4095;
+            } else {
+                if i + 1 >= data.len() { break; }
+                let lo = data[i] as usize;
+                let hi = data[i + 1] as usize;
+                i += 2;
+                let mut src = lo | ((hi & 0xF0) << 4);
+                let cnt = (hi & 0x0F) + 3;
+                for _ in 0..cnt {
+                    if out.len() >= lim { break; }
+                    let b = win[src & 4095];
+                    src += 1;
+                    out.push(b);
+                    win[wpos] = b;
+                    wpos = (wpos + 1) & 4095;
+                }
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Detect BinHex 4.0 (`.hqx`) archives.
+pub fn is_binhex(data: &[u8]) -> bool {
+    let head = &data[..data.len().min(512)];
+    memchr::memmem::find(head, b"(This file must be converted with BinHex").is_some()
+}
+
+/// Pure-Rust BinHex 4.0 decoder (6-bit alphabet -> `0x90` RLE -> data fork extraction).
+pub fn extract_binhex(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    const ALPH: &[u8; 64] = b"!\"#$%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr";
+    let mut lut = [0xFFu8; 256];
+    for (idx, &ch) in ALPH.iter().enumerate() {
+        lut[ch as usize] = idx as u8;
+    }
+    let hdr_pos = memchr::memmem::find(&data[..data.len().min(512)], b"BinHex")?;
+    let colon = memchr::memchr(b':', &data[hdr_pos..])? + hdr_pos + 1;
+    let mut raw = Vec::new();
+    let mut bit_buf = 0u32;
+    let mut bits = 0u32;
+    for &b in &data[colon..] {
+        if b == b':' { break; }
+        if b.is_ascii_whitespace() { continue; }
+        let v = lut[b as usize];
+        if v == 0xFF { continue; }
+        bit_buf = (bit_buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            raw.push((bit_buf >> bits) as u8);
+            if raw.len() > max_out.saturating_add(4096) { break; }
+        }
+    }
+    // Expand BinHex `0x90` RLE
+    let mut exp = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut prev = 0u8;
+    while i < raw.len() && exp.len() < max_out.saturating_add(4096) {
+        let b = raw[i];
+        i += 1;
+        if b == 0x90 {
+            if i >= raw.len() { break; }
+            let cnt = raw[i] as usize;
+            i += 1;
+            if cnt == 0 {
+                exp.push(0x90);
+                prev = 0x90;
+            } else {
+                for _ in 1..cnt {
+                    if exp.len() >= max_out.saturating_add(4096) { break; }
+                    exp.push(prev);
+                }
+            }
+        } else {
+            exp.push(b);
+            prev = b;
+        }
+    }
+    // BinHex header: 1-byte name_len, name[name_len], 1-byte 0x00, 4-byte type, 4-byte creator,
+    // 2-byte flags, 4-byte data_fork_len, 4-byte rsrc_fork_len, 2-byte header_crc, then data_fork!
+    let nlen = *exp.first()? as usize;
+    let meta_off = 1 + nlen + 1 + 4 + 4 + 2;
+    if meta_off + 10 > exp.len() { return None; }
+    let dlen = u32::from_be_bytes(exp[meta_off..meta_off + 4].try_into().ok()?) as usize;
+    let data_start = meta_off + 10;
+    let slice = exp.get(data_start..data_start.checked_add(dlen)?)?;
+    (!slice.is_empty() && slice.len() <= max_out).then(|| slice.to_vec())
+}
+
+/// Extract BZip2-compressed (method 12) entries directly from ZIP local file headers (`PK\x03\x04`)
+/// using pure-Rust `bzip2-rs` (catches `clam.bz2.zip` without requiring C `libbz2`).
+pub fn extract_zip_bzip2_entries(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut pos = 0usize;
+    while pos + 30 <= data.len() && out.len() < 64 && total < max_total {
+        let Some(rel) = memchr::memmem::find(&data[pos..], b"PK\x03\x04") else { break };
+        let h = pos + rel;
+        pos = h + 4;
+        if h + 30 > data.len() { break; }
+        let method = u16::from_le_bytes([data[h + 8], data[h + 9]]);
+        let csize = u32::from_le_bytes(data[h + 18..h + 22].try_into().unwrap()) as usize;
+        let nlen = u16::from_le_bytes([data[h + 26], data[h + 27]]) as usize;
+        let xlen = u16::from_le_bytes([data[h + 28], data[h + 29]]) as usize;
+        if method != 12 { continue; }
+        let dstart = h + 30 + nlen + xlen;
+        let Some(comp) = data.get(dstart..dstart.saturating_add(csize).min(data.len())) else { continue };
+        if !comp.starts_with(b"BZh") { continue; }
+        let budget = max_one.min(max_total.saturating_sub(total));
+        let mut buf = Vec::new();
+        let _ = bzip2_rs::DecoderReader::new(comp).take(budget as u64 + 1).read_to_end(&mut buf);
+        if !buf.is_empty() && buf.len() <= budget {
+            total += buf.len();
+            out.push(buf);
+        }
+    }
+    out
 }

@@ -450,11 +450,11 @@ impl<'a> Scanner<'a> {
                     self.signals.has_svg_script = true;
                     if self.limits.alert_svg_script && self.record_heuristic("Heuristics.Policy.SvgScript") { return; }
                 }
-                if kind == Kind::Html && self.db.has_fuzzy_imgs() {
-                    let max_img = self.room().min(4 << 20) as usize;
-                    for img_bytes in crate::img::extract_data_uri_images(data, max_img) {
+                if matches!(kind, Kind::Html | Kind::Text) {
+                    let max_uri = self.room().min(4 << 20) as usize;
+                    for uri_bytes in crate::containers::extract_data_uris(data, max_uri, self.room().min(8 << 20) as usize) {
                         if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                        self.scan_obj(&img_bytes, depth + 1, CONT_HTML);
+                        self.scan_obj(&uri_bytes, depth + 1, CONT_HTML);
                     }
                 }
                 // Deobfuscate HTML smuggling (`atob`), PHP `base64_decode`/`gzinflate`, PowerShell `-enc`
@@ -573,6 +573,54 @@ impl<'a> Scanner<'a> {
                     self.scan_obj(&out, depth + 1, CONT_OTHER);
                 }
             }
+            Archive::Szdd => {
+                let lim = self.room().min(usize::MAX as u64) as usize;
+                if let Some(out) = crate::containers::extract_szdd(data, lim) {
+                    self.scan_obj(&out, depth + 1, CONT_OTHER);
+                }
+            }
+            Archive::BinHex => {
+                let lim = self.room().min(usize::MAX as u64) as usize;
+                if let Some(out) = crate::containers::extract_binhex(data, lim) {
+                    self.scan_obj(&out, depth + 1, CONT_OTHER);
+                }
+            }
+            Archive::Tnef => {
+                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+                let max_tot = self.room().min(usize::MAX as u64) as usize;
+                for att in crate::containers::extract_tnef(data, max_one, max_tot) {
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.scan_obj(&att, depth + 1, CONT_OTHER);
+                }
+            }
+            Archive::Cpio => {
+                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+                let max_tot = self.room().min(usize::MAX as u64) as usize;
+                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+                for it in crate::containers::extract_cpio(data, max_one, max_tot, rem_files) {
+                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.scan_obj(&it.data, depth + 1, CONT_OTHER);
+                }
+            }
+            Archive::Cab => {
+                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+                let max_tot = self.room().min(usize::MAX as u64) as usize;
+                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+                let mut cdb_hits = Vec::new();
+                for (idx, it) in crate::containers::extract_cab(data, max_one, max_tot, rem_files).into_iter().enumerate() {
+                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                    if self.db.has_cdbs() {
+                        cdb_hits.clear();
+                        self.db.match_cdb(CONT_CAB, data.len() as u64, &it.name, it.compressed_size, it.data.len() as u64, false, (idx + 1) as u32, None, &mut cdb_hits);
+                        for noff in &cdb_hits {
+                            if self.record_heuristic(self.db.name(*noff)) { return; }
+                        }
+                    }
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.scan_obj(&it.data, depth + 1, CONT_CAB);
+                }
+            }
             Archive::SevenZ => {
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
@@ -616,7 +664,21 @@ impl<'a> Scanner<'a> {
                 }
             }
             Archive::Zip => {
-                let Ok(mut z) = zip::ZipArchive::new(std::io::Cursor::new(data)) else { return };
+                // Also extract BZip2-compressed (method 12) ZIP entries via pure-Rust `bzip2-rs`
+                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+                let max_tot = self.room().min(usize::MAX as u64) as usize;
+                for bz_item in crate::containers::extract_zip_bzip2_entries(data, max_one, max_tot) {
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.scan_obj(&bz_item, depth + 1, CONT_ZIP);
+                }
+                if self.done() { return; }
+                // Support both standard ZIPs and single-segment split ZIPs (`PK\x07\x08PK\x03\x04` where CD offsets are from 0)
+                let Some(mut z) = zip::ZipArchive::new(std::io::Cursor::new(data))
+                    .ok()
+                    .or_else(|| data.get(4..).and_then(|d| zip::ZipArchive::new(std::io::Cursor::new(d)).ok()))
+                else {
+                    return;
+                };
                 let mut cont = CONT_ZIP;
                 for name in z.file_names().flatten() {
                     match name.as_ref() {

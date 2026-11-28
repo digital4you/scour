@@ -97,32 +97,6 @@ pub fn fuzzy_image_hash(data: &[u8]) -> Option<u64> {
     Some(hash)
 }
 
-/// Extract base64-encoded `data:image/...;base64,...` images from HTML/CSS buffers.
-pub fn extract_data_uri_images(data: &[u8], max_img_size: usize) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() && out.len() < 32 {
-        let Some(rel) = memchr::memmem::find(&data[pos..], b"data:image/") else { break };
-        let start = pos + rel;
-        pos = start + 11;
-        let window = &data[pos..data.len().min(pos + 64)];
-        let Some(b64_rel) = memchr::memmem::find(window, b"base64,") else { continue };
-        let b64_start = pos + b64_rel + 7;
-        let end = data[b64_start..]
-            .iter()
-            .position(|&c| matches!(c, b'"' | b'\'' | b')' | b'>' | b'<' | b';'))
-            .map_or(data.len(), |x| b64_start + x);
-        if end > b64_start {
-            let dec = crate::mime::decode_base64(&data[b64_start..end], max_img_size);
-            if dec.len() >= 16 {
-                out.push(dec);
-            }
-        }
-        pos = end;
-    }
-    out
-}
-
 // ---------- PE .rsrc Resource Parsing (RT_VERSION for VI: & RT_ICON for .idb) ----------
 
 const RT_ICON: u32 = 3;

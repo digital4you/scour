@@ -25,6 +25,7 @@ memory doubling and zero scan pause.
 | 1,505 clean system files (72.8 MiB: ELF/HTML/TXT/PDF/PNG/Py/tar.gz) | – | – | **1.16 s (62.5 MiB/s, 0.77 ms/file, 0 FPs)** |
 | Apache Tika 367 real Office docs (56.9 MiB: `.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.msg`) | 122.7 s (2 timeouts) | – | **2.51–4.07 s (0 FPs, 30–49× faster)** |
 | CPython 65 real `.eml` emails + ClamAV 56 `other+htmlnorm` files | 2.35 s | – | **0.13 s (18× faster, 100% agreement)** |
+| Official `clamav_hdb_scanfiles` unpacker stress suite (89 files) | 65 / 89 (847 ms) | – | **60 / 89 (16.9 ms, 50× faster; +16 MIME bypasses `clamd` missed)** |
 | Differential parity (1,334 real-sig samples vs `clamd 1.5.4`) | 1,257 confirmed | – | **1,257 / 1,257 (100.00%)** in 0.26 s |
 | Official signatures loaded | 100% | 99.93% (2,620 skipped) | **99.9998%** (+133 `.cdb` rules; only 8 body/LDB rules skipped out of 3.63M) |
 | Compile time / peak RAM (`VmHWM`) | – | 32.6 s / 1.31 GB | **19.0 s / 573 MB** |
@@ -40,11 +41,11 @@ Supported:
 - **Perceptual image hashing & PE icons:** `fuzzy_img#` (PNG/JPEG/GIF/BMP/TIFF/WebP + HTML `data:image/...;base64,...`) and PE `.rsrc` `RT_ICON` `.idb` matching (`IconGroup1`/`IconGroup2`, 222 rules)
 - **Additional signature sources:** `--include-pua` (+14,681 PUA rules), YARA compiler frontend (`.yar`/`.yara`), and threat-intel hash feeds (`.sha256`/`.md5`/`.sha1`/`.csv`)
 - **Deep format unpacking, deobfuscation & recursion:**
-  - Archives: ZIP (Deflate + Deflate64 + OOXML detection + external `.rels`), **7-Zip (`.7z`)**, **ISO-9660 / Joliet (`.iso`)**, **Zstd (`.zst`)**, gzip, bzip2, xz/LZMA, tar, plus **polyglot / SFX trailing-ZIP** and **PE overlay** extraction
-  - Office: OLE2 / CFBF + MS-OVBA VBA macro decompression + **`\x01Ole10Native`** embedded payloads + **PowerPoint `ExOleObjStg`** + **RTF `\objdata`** + **OneNote (`.one`) `FileDataStoreObject`**
-  - Email: MIME (`multipart/*`, base64, quoted-printable, uuencode, nested `message/rfc822`)
+  - Archives: ZIP (Deflate + Deflate64 + **BZip2** + **split-ZIP** + OOXML detection + external `.rels`), **7-Zip (`.7z`)**, **ISO-9660 / Joliet (`.iso`)**, **Zstd (`.zst`)**, **MS-CAB (`.cab`, Uncompressed/MSZIP)**, **CPIO (newc/CRC/odc/bin-LE/BE)**, **SZDD (LZSS)**, **BinHex 4.0 (`.hqx`)**, gzip, bzip2, xz/LZMA, tar, plus **polyglot / SFX trailing-ZIP** and **PE overlay** extraction
+  - Office: OLE2 / CFBF + MS-OVBA VBA macro decompression + **`\x01Ole10Native`** embedded payloads + **PowerPoint `ExOleObjStg`** + **RTF `\objdata`** + **OneNote (`.one` desktop & WebApp)**
+  - Email: MIME (`multipart/*`, RFC-822 comments, RFC-2231 continuations, smuggling-hardened unquoted/escaped boundaries, base64, quoted-printable, uuencode, **MS-TNEF `winmail.dat`**, nested `message/rfc822`)
   - PDF: **empty-password RC4/AES-128 decryption**, **`/ObjStm`** unpacking, **`/JS`/`/JavaScript`/`/Launch`** extraction, `/FlateDecode`/`/ASCIIHexDecode`/`/ASCII85Decode`/`/LZWDecode`
-  - Web & Scripts: HTML entity decoding + normalization, **SVG `<script>`/event detection**, and **HTML smuggling `atob()` / PHP `base64_decode`/`gzinflate` / PowerShell `-enc` UTF-16LE base64** deobfuscation
+  - Web & Scripts: HTML entity decoding + normalization, **generic `data:<mime>;base64,...` URI extraction**, **SVG `<script>`/event detection**, and **HTML smuggling `atob()` / PHP `base64_decode`/`gzinflate` / PowerShell `-enc` UTF-16LE base64** deobfuscation
 - **Daemon, `clamd` protocol, HTTP/1.1 REST API & policy alerts:**
   - `clamd` socket/TCP: `PING`, `VERSION`, `VERSIONCOMMANDS`, `INSTREAM`, `FILDES` (`SCM_RIGHTS`), `SCAN`, `CONTSCAN`, parallel `MULTISCAN`, `ALLMATCHSCAN`, `RELOAD`, `SHUTDOWN`, `STATS`, `IDSESSION`/`END`
   - Built-in HTTP/1.1 API (`--http 127.0.0.1:8080 [--api-key KEY]`): `POST /scan[?allmatch=1]` returns verdict + `detected_type`, `entropy`, and `signals` (`macros`, `pdf_js`, `svg_script`, `encrypted`, `polyglot`, `external_rels`, `archive_entries`); plus `GET /health`, `GET /stats`, `POST /reload`
@@ -54,7 +55,7 @@ Supported:
 Not supported:
 
 - **Bytecode signatures:** `bytecode.cvd`
-- **Executable packers (UPX/NSIS/ASPack, etc.), RAR, CAB**
+- **Executable packers (UPX/NSIS/ASPack/InstallShield/AutoIt, etc.), RAR, ARJ, CHM, Symbian SIS**
 - **Phishing URL/cert databases (`.pdb`, `.wdb`, `.crb`)** and 5 PCRE2-only rules using `\K`/verbs
 
 ## Security & Safety vs `clamd`

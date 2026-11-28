@@ -28,10 +28,19 @@ pub enum Archive {
     SevenZ,
     Zstd,
     Iso,
+    Cpio,
+    Cab,
+    Tnef,
+    Szdd,
+    BinHex,
 }
 
 pub fn archive(b: &[u8]) -> Option<Archive> {
-    if b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06") {
+    if b.starts_with(b"PK\x03\x04")
+        || b.starts_with(b"PK\x05\x06")
+        || b.starts_with(b"PK\x07\x08PK\x03\x04")
+        || b.starts_with(b"PK00PK\x03\x04")
+    {
         Some(Archive::Zip)
     } else if b.starts_with(b"7z\xBC\xAF\x27\x1C") {
         Some(Archive::SevenZ)
@@ -43,6 +52,16 @@ pub fn archive(b: &[u8]) -> Option<Archive> {
         Some(Archive::Xz)
     } else if b.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
         Some(Archive::Zstd)
+    } else if b.starts_with(b"MSCF\0\0\0\0") {
+        Some(Archive::Cab)
+    } else if b.starts_with(&[0x78, 0x9F, 0x3E, 0x22]) {
+        Some(Archive::Tnef)
+    } else if b.starts_with(b"SZDD\x88\xF0\x27\x33") {
+        Some(Archive::Szdd)
+    } else if crate::containers::is_cpio(b) {
+        Some(Archive::Cpio)
+    } else if crate::containers::is_binhex(b) {
+        Some(Archive::BinHex)
     } else if b.len() >= 512 && &b[257..262] == b"ustar" {
         Some(Archive::Tar)
     } else if crate::containers::is_iso9660(b) {
@@ -64,6 +83,11 @@ pub fn detected_label(b: &[u8], kind: Kind) -> &'static str {
             Archive::Zstd => "zstd",
             Archive::Tar => "tar",
             Archive::Iso => "iso",
+            Archive::Cpio => "cpio",
+            Archive::Cab => "cab",
+            Archive::Tnef => "tnef",
+            Archive::Szdd => "szdd",
+            Archive::BinHex => "binhex",
         };
     }
     if crate::containers::is_rtf(b) { return "rtf"; }

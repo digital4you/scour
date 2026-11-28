@@ -228,7 +228,15 @@ fn parse_strings_section(s: &str) -> Result<Vec<YaraString>> {
                             b'\\' => raw.push(b'\\'),
                             b'"' => raw.push(b'"'),
                             b'x' if i + 2 < bytes.len() => {
-                                let v = u8::from_str_radix(&s[i + 1..i + 3], 16)?;
+                                let hex_nib = |c: u8| -> Result<u8> {
+                                    match c {
+                                        b'0'..=b'9' => Ok(c - b'0'),
+                                        b'a'..=b'f' => Ok(c - b'a' + 10),
+                                        b'A'..=b'F' => Ok(c - b'A' + 10),
+                                        _ => bail!("invalid \\x hex escape"),
+                                    }
+                                };
+                                let v = (hex_nib(bytes[i + 1])? << 4) | hex_nib(bytes[i + 2])?;
                                 raw.push(v);
                                 i += 2;
                             }

@@ -405,7 +405,7 @@ fn query_flag(query: &str, name: &str) -> bool {
     query.split('&').any(|kv| kv == eq1 || kv == eqt)
 }
 
-pub fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
+pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
     let Some((method, target, headers, leftover)) = read_head(&mut s)? else {
         return Ok(());
     };

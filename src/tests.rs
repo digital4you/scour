@@ -662,3 +662,15 @@ fn test_v7_deep_containers_cdb_deobf_and_policy_signals() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_fuzz_regressions() {
+    // Regression: non-ASCII UTF-8 bytes immediately after '%' in RFC-2231 MIME boundary*0*
+    let bad_mime = b"Content-Type: multipart/mixed; boundary*0*=utf-8''caf%C\xef\xbf\xbd; boundary*1*=%2\xef\xbf\xbdfoo\r\n\r\n--x\r\nhi\r\n";
+    let _ = mime::extract_parts(bad_mime, 65536);
+
+    // Regression: non-ASCII UTF-8 bytes immediately after '\x' in YARA string literal
+    let bad_yara = "rule r { strings: $a = \"\\x\u{00ef}\" condition: $a }";
+    let (rules, skipped) = crate::yara::parse_yara_file(bad_yara);
+    assert!(rules.is_empty() && skipped >= 1);
+}

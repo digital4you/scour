@@ -29,3 +29,8 @@ zip = { version = "9.8.2", default-features = false, features = ["deflate", "def
 lto = "thin"
 codegen-units = 4
 panic = "abort"
+
+[profile.fuzz]
+inherits = "release"
+panic = "unwind"
+debug = true

@@ -1,24 +1,5 @@
-mod cache;
-mod compile;
-mod config;
-mod containers;
-mod cvd;
-mod db;
-mod engine;
-mod filetype;
-mod http;
-mod img;
-mod mime;
-mod ole2;
-mod pattern;
-mod pdf;
-mod sandbox;
-mod server;
-mod yara;
-#[cfg(test)]
-mod tests;
-
 use anyhow::{bail, Context, Result};
+use scour::{compile, config, db, engine, memstats, sandbox, server};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -63,12 +44,6 @@ LIMITS & POLICY ALERTS (scan and serve):
   --alert-svg-script  --alert-polyglot
   Sizes accept K/M/G suffixes.
 ";
-
-pub fn memstats() -> String {
-    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let get = |k: &str| s.lines().find(|l| l.starts_with(k)).map(|l| l[k.len()..].trim().to_string()).unwrap_or_default();
-    format!("VmRSS {} (anon {}, file-backed {}), VmHWM {}", get("VmRSS:"), get("RssAnon:"), get("RssFile:"), get("VmHWM:"))
-}
 
 struct Args(Vec<String>);
 impl Args {

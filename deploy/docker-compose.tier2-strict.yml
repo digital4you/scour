@@ -5,16 +5,16 @@
 # - `--sandbox=strict` (fail-closed Landlock FS + zero outbound TCP + IPC/signal scope)
 # - Docker `internal: true` network (zero default route / zero internet egress)
 services:
-  clamlite:
+  scour:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: clamlite:latest
+    image: scour:latest
     command:
       - serve
-      - --db=/db/sigs.cldb
+      - --db=/db/sigs.scdb
       - --http=0.0.0.0:8080
-      - --api-key=${CLAMLITE_API_KEY:?set CLAMLITE_API_KEY}
+      - --api-key=${SCOUR_API_KEY:?set SCOUR_API_KEY}
       - --tmpdir=/tmp
       - --stream-max-length=100M
       - --threads=4
@@ -26,7 +26,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      - seccomp:./seccomp-clamlite.json
+      - seccomp:./seccomp-scour.json
     pids_limit: 32
     mem_limit: 128m
     memswap_limit: 128m
@@ -39,7 +39,7 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
-      - ${CLAMLITE_DB_DIR:-/var/lib/clamlite}:/db:ro
+      - ${SCOUR_DB_DIR:-/var/lib/scour}:/db:ro
     networks:
       - scan_internal
     restart: unless-stopped

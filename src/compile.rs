@@ -1,6 +1,6 @@
 //! Compile ClamAV databases (.cvd/.cld/.ndb/.ldb/.hdb/.hsb/.mdb/.msb/.idb/...),
 //! YARA rules (.yar/.yara), and threat-intel hash lists (.sha256/.md5/.csv)
-//! into a clamlite v6 database file, streaming sections directly to disk.
+//! into a scour `.scdb` v7 database file, streaming sections directly to disk.
 
 use crate::cvd;
 use crate::db::*;

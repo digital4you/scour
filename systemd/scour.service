@@ -1,25 +1,24 @@
 [Unit]
-Description=clamlite lightweight ClamAV-compatible virus scanning daemon
-Documentation=https://github.com/
+Description=Scour lightweight sandboxed file-upload security & malware scanning daemon
 After=network.target
 
 [Service]
 Type=simple
-User=clamav
-Group=clamav
-RuntimeDirectory=clamlite
+User=scour
+Group=scour
+RuntimeDirectory=scour
 RuntimeDirectoryMode=0755
-StateDirectory=clamlite
-ExecStart=/usr/local/bin/clamlite serve --config /etc/clamlite/clamlite.conf
+StateDirectory=scour
+ExecStart=/usr/local/bin/scour serve --config /etc/scour/scour.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
 
-# Kernel & filesystem hardening
+# Kernel & filesystem hardening (layered with Scour's in-process Landlock sandbox)
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
@@ -32,8 +31,8 @@ SystemCallFilter=@system-service
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
-ReadWritePaths=/run/clamlite /var/tmp
-ReadOnlyPaths=/var/lib/clamlite
+ReadWritePaths=/run/scour /var/tmp
+ReadOnlyPaths=/var/lib/scour
 
 [Install]
 WantedBy=multi-user.target

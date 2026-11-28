@@ -1,21 +1,21 @@
-# Tier 3: Maximum Isolation / Air-Gapped Unix Socket Container
+# Tier 3: Maximum Isolation / Air-Gapped Unix-Socket HTTP API Container
 # Adds on top of Tier 2:
 # - `network_mode: none` (zero network interfaces besides loopback)
 # - 64 MiB hard RAM ceiling (0 swap)
-# - Exposes ONLY a Unix domain socket (`INSTREAM` / `FILDES`) into a shared volume;
-#   `SCAN`/`CONTSCAN`/`MULTISCAN` path commands are disabled by `--sandbox=strict`
-# - For host-kernel escape isolation against actively hostile uploads, uncomment `runtime: runsc` (gVisor)
+# - Serves the full JSON HTTP/1.1 API over a Unix domain socket (`--http-socket`)
+#   with optional stateless `--clamd-socket` for legacy INSTREAM clients
+# - For host-kernel escape isolation against hostile uploads, uncomment `runtime: runsc` (gVisor)
 services:
-  clamlite:
+  scour:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: clamlite:latest
+    image: scour:latest
     # runtime: runsc
     command:
       - serve
-      - --db=/db/sigs.cldb
-      - --socket=/run/clamlite/clamlite.sock
+      - --db=/db/sigs.scdb
+      - --http-socket=/run/scour/scour.sock
       - --socket-mode=0666
       - --tmpdir=/tmp
       - --stream-max-length=100M
@@ -29,7 +29,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      - seccomp:./seccomp-clamlite.json
+      - seccomp:./seccomp-scour.json
     pids_limit: 32
     mem_limit: 64m
     memswap_limit: 64m
@@ -42,9 +42,9 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
-      - ${CLAMLITE_DB_DIR:-/var/lib/clamlite}:/db:ro
-      - clamlite_sock:/run/clamlite:rw
+      - ${SCOUR_DB_DIR:-/var/lib/scour}:/db:ro
+      - scour_sock:/run/scour:rw
     restart: unless-stopped
 
 volumes:
-  clamlite_sock:
+  scour_sock:

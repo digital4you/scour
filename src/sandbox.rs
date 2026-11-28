@@ -1,6 +1,6 @@
 //! In-process Linux Landlock (ABI v1–v8) self-sandboxing.
 //!
-//! Applied right after `clamlite serve` opens the database and binds its listening
+//! Applied right after `scour serve` opens the database and binds its listening
 //! sockets, and BEFORE worker threads are spawned (so every thread inherits the
 //! restriction). Requires zero external crates and zero root privileges.
 //!

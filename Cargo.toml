@@ -1,7 +1,8 @@
 [package]
-name = "clamlite"
+name = "scour"
 version = "0.1.0"
 edition = "2024"
+description = "Fast, low-memory, Landlock-sandboxed file-upload security & malware scanning API in pure Rust"
 
 [dependencies]
 aes = "0.8.4"

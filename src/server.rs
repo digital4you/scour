@@ -1,18 +1,19 @@
-//! clamd-compatible socket protocol: PING, VERSION, VERSIONCOMMANDS, RELOAD,
-//! SHUTDOWN, STATS, INSTREAM, FILDES, SCAN, CONTSCAN, MULTISCAN, ALLMATCHSCAN,
-//! IDSESSION/END.
+//! Scour scanning daemon: HTTP/1.1 API (TCP and/or Unix domain socket) plus an
+//! optional stateless `clamd` compatibility adapter (`INSTREAM`, `FILDES`, `PING`,
+//! `VERSION`, `VERSIONCOMMANDS`, `STATS`, `RELOAD`, `SHUTDOWN`, `IDSESSION`/`END`).
 //!
-//! Safety improvements over clamd:
-//! - Safe file reading (O_NOFOLLOW | O_NONBLOCK + fstat S_ISREG + private spill
-//!   copy instead of mmapping untrusted external files): immune to SIGBUS truncation
-//!   crashes and FIFO/symlink TOCTOU attacks.
-//! - Content-addressed BLAKE3 result cache (cryptographically collision-resistant).
-//! - Read AND write socket timeouts, command line length limits, graceful
-//!   SIGTERM/SIGINT/SIGHUP handling, and Linux PR_SET_NO_NEW_PRIVS hardening.
+//! Security model:
+//! - Zero host-filesystem path scanning over sockets (`SCAN`/`MULTISCAN` are intentionally
+//!   absent), allowing Linux Landlock filesystem isolation to be enforced unconditionally.
+//! - Safe file reading (`O_NOFOLLOW | O_NONBLOCK` + `fstat S_ISREG` + private spill
+//!   copy instead of mmapping untrusted external files).
+//! - Content-addressed BLAKE3 result cache, socket read + write timeouts, graceful
+//!   `SIGTERM`/`SIGINT`/`SIGHUP` handling, and `PR_SET_NO_NEW_PRIVS`.
 
 use crate::cache::{CachedResult, ResultCache};
 use crate::db::Db;
-use crate::engine::{Limits, Scanner};
+use crate::engine::{Limits, ScanReport, Scanner};
+use crate::http::HttpConn;
 use crate::sandbox::{self, SandboxMode};
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
@@ -30,7 +31,6 @@ use std::time::{Duration, Instant};
 
 const MAX_CMD_LEN: usize = 4096;
 const SPILL_AT: usize = 4 << 20;
-const MAX_DIR_DEPTH: usize = 64;
 
 static SIG_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static SIG_RELOAD: AtomicBool = AtomicBool::new(false);
@@ -49,7 +49,6 @@ fn install_signals_and_harden() {
         libc::signal(libc::SIGINT, handle_term as *const () as libc::sighandler_t);
         libc::signal(libc::SIGHUP, handle_hup as *const () as libc::sighandler_t);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        // Prevent privilege escalation via execve/setuid (no-op if unsupported)
         #[cfg(target_os = "linux")]
         {
             libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -59,11 +58,12 @@ fn install_signals_and_harden() {
 
 pub struct Config {
     pub db_path: PathBuf,
-    pub unix_socket: Option<PathBuf>,
-    pub socket_mode: Option<u32>,
-    pub tcp: Option<String>,
     pub http: Option<String>,
+    pub http_socket: Option<PathBuf>,
+    pub socket_mode: Option<u32>,
     pub http_api_key: Option<String>,
+    pub clamd_socket: Option<PathBuf>,
+    pub clamd_tcp: Option<String>,
     pub sandbox: SandboxMode,
     pub threads: usize,
     pub limits: Limits,
@@ -86,46 +86,51 @@ pub(crate) struct Shared {
 }
 
 enum ClientStream {
-    Unix(UnixStream),
-    Tcp(TcpStream),
-    Http(TcpStream),
+    Http(HttpConn),
+    ClamdUnix(UnixStream),
+    ClamdTcp(TcpStream),
 }
 
-impl Read for ClientStream {
+enum ClamdConn {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for ClamdConn {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            ClientStream::Unix(s) => s.read(buf),
-            ClientStream::Tcp(s) | ClientStream::Http(s) => s.read(buf),
+            ClamdConn::Unix(s) => s.read(buf),
+            ClamdConn::Tcp(s) => s.read(buf),
         }
     }
 }
 
-impl Write for ClientStream {
+impl Write for ClamdConn {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            ClientStream::Unix(s) => s.write(buf),
-            ClientStream::Tcp(s) | ClientStream::Http(s) => s.write(buf),
+            ClamdConn::Unix(s) => s.write(buf),
+            ClamdConn::Tcp(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            ClientStream::Unix(s) => s.flush(),
-            ClientStream::Tcp(s) | ClientStream::Http(s) => s.flush(),
+            ClamdConn::Unix(s) => s.flush(),
+            ClamdConn::Tcp(s) => s.flush(),
         }
     }
 }
 
-impl ClientStream {
+impl ClamdConn {
     fn unix_fd(&self) -> Option<RawFd> {
         match self {
-            ClientStream::Unix(s) => Some(s.as_raw_fd()),
-            ClientStream::Tcp(_) | ClientStream::Http(_) => None,
+            ClamdConn::Unix(s) => Some(s.as_raw_fd()),
+            ClamdConn::Tcp(_) => None,
         }
     }
 }
 
 fn log(msg: &str) {
-    eprintln!("clamlite: {msg}");
+    eprintln!("scour: {msg}");
 }
 
 pub(crate) fn db_version(db: &Db) -> (String, String) {
@@ -163,6 +168,15 @@ impl Shared {
         log(&format!("database reloaded (version {v}) in {:?}", t.elapsed()));
         Ok(true)
     }
+
+    fn cleanup_sockets(&self) {
+        if let Some(p) = &self.cfg.http_socket {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = &self.cfg.clamd_socket {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Scan input: either an in-memory buffer or a memory-mapped private unlinked temp file.
@@ -183,7 +197,7 @@ impl Data {
     }
 }
 
-/// Safely open and read an external file without TOCTOU or SIGBUS hazards:
+/// Safely open and read an external file without TOCTOU or SIGBUS hazards (used by `scour scan` CLI):
 /// - Opens with `O_NOFOLLOW | O_NONBLOCK` so symlinks aren't followed and FIFOs cannot block.
 /// - Verifies `fstat` is a regular file.
 /// - Copies into RAM (<= 4 MiB) or a private unlinked temp file (> 4 MiB), bounded by `max_file_size`.
@@ -315,7 +329,7 @@ fn read_instream(r: &mut impl Read, sh: &Shared) -> Result<Option<Data>> {
 pub fn tempfile(dir: &Path) -> Result<File> {
     static N: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
-        let p = dir.join(format!("clamlite-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let p = dir.join(format!("scour-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         match std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&p) {
             Ok(f) => {
                 let _ = std::fs::remove_file(&p);
@@ -328,7 +342,7 @@ pub fn tempfile(dir: &Path) -> Result<File> {
     bail!("could not create temp file")
 }
 
-pub(crate) fn scan_slice_detailed(sh: &Shared, slice: &[u8], allmatch: bool) -> (crate::engine::ScanReport, String, bool) {
+pub(crate) fn scan_slice_detailed(sh: &Shared, slice: &[u8], allmatch: bool) -> (ScanReport, String, bool) {
     let (db_gen, db) = sh.current();
     let h = ResultCache::hash_data(slice);
     let hex_hash = crate::cvd::hex(&h);
@@ -353,6 +367,20 @@ pub(crate) fn scan_slice_detailed(sh: &Shared, slice: &[u8], allmatch: bool) -> 
     (rep, hex_hash, false)
 }
 
+/// Scan with per-request policy overrides (bypasses default-limits cache so strict/custom policies never poison it).
+pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, limits: &Limits) -> (ScanReport, String, bool) {
+    let (_, db) = sh.current();
+    let h = ResultCache::hash_data(slice);
+    let hex_hash = crate::cvd::hex(&h);
+    let mut scanner = Scanner::new(&db, limits);
+    let rep = scanner.scan_report(slice, allmatch);
+    sh.scans.fetch_add(1, Ordering::Relaxed);
+    if !rep.matches.is_empty() {
+        sh.found.fetch_add(1, Ordering::Relaxed);
+    }
+    (rep, hex_hash, false)
+}
+
 fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
     if matches!(data, Data::TooLarge) {
         sh.scans.fetch_add(1, Ordering::Relaxed);
@@ -365,141 +393,9 @@ fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
     scan_slice_detailed(sh, data.as_slice(), allmatch).0.matches
 }
 
-fn collect_files(path: &Path) -> (Vec<PathBuf>, Vec<String>) {
-    let mut files = Vec::new();
-    let mut errs = Vec::new();
-    let mut stack = vec![(path.to_path_buf(), 0usize)];
-    while let Some((p, depth)) = stack.pop() {
-        let md = match std::fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(e) => {
-                errs.push(format!("{}: {} ERROR", p.display(), e));
-                continue;
-            }
-        };
-        if md.is_dir() {
-            if depth >= MAX_DIR_DEPTH {
-                continue;
-            }
-            match std::fs::read_dir(&p) {
-                Ok(rd) => {
-                    let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-                    v.sort_by(|a, b| b.cmp(a));
-                    for child in v {
-                        stack.push((child, depth + 1));
-                    }
-                }
-                Err(e) => errs.push(format!("{}: {} ERROR", p.display(), e)),
-            }
-            continue;
-        }
-        if md.is_file() {
-            files.push(p);
-        }
-    }
-    (files, errs)
-}
-
-/// Scan a path (file or directory tree). Supports SCAN, CONTSCAN, ALLMATCHSCAN, and parallel MULTISCAN.
-fn scan_path(sh: &Shared, path: &Path, verb: &str) -> Vec<String> {
-    let cont = verb != "SCAN";
-    let allmatch = verb == "ALLMATCHSCAN";
-    let parallel = verb == "MULTISCAN";
-
-    if parallel {
-        let (files, mut out) = collect_files(path);
-        if files.len() > 1 && sh.cfg.threads > 1 {
-            let workers = sh.cfg.threads.min(files.len());
-            let idx = AtomicU64::new(0);
-            let results: Mutex<Vec<(usize, Vec<String>)>> = Mutex::new(Vec::new());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| loop {
-                        let i = idx.fetch_add(1, Ordering::Relaxed) as usize;
-                        if i >= files.len() {
-                            break;
-                        }
-                        let p = &files[i];
-                        let mut lines = Vec::new();
-                        match read_file_safe(p, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir) {
-                            Ok(d) => {
-                                for name in scan_data_impl(sh, &d, false) {
-                                    lines.push(format!("{}: {} FOUND", p.display(), name));
-                                }
-                            }
-                            Err(e) => lines.push(format!("{}: {} ERROR", p.display(), e)),
-                        }
-                        if !lines.is_empty() {
-                            results.lock().unwrap().push((i, lines));
-                        }
-                    });
-                }
-            });
-            let mut res = results.into_inner().unwrap();
-            res.sort_by_key(|(i, _)| *i);
-            for (_, lines) in res {
-                out.extend(lines);
-            }
-            if out.is_empty() {
-                out.push(format!("{}: OK", path.display()));
-            }
-            return out;
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut stack = vec![(path.to_path_buf(), 0usize)];
-    while let Some((p, depth)) = stack.pop() {
-        let md = match std::fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(e) => {
-                out.push(format!("{}: {} ERROR", p.display(), e));
-                continue;
-            }
-        };
-        if md.is_dir() {
-            if depth >= MAX_DIR_DEPTH {
-                continue;
-            }
-            match std::fs::read_dir(&p) {
-                Ok(rd) => {
-                    let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-                    v.sort_by(|a, b| b.cmp(a));
-                    for child in v {
-                        stack.push((child, depth + 1));
-                    }
-                }
-                Err(e) => out.push(format!("{}: {} ERROR", p.display(), e)),
-            }
-            continue;
-        }
-        if !md.is_file() {
-            continue;
-        }
-        match read_file_safe(&p, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir) {
-            Ok(d) => {
-                let hits = scan_data_impl(sh, &d, allmatch);
-                if !hits.is_empty() {
-                    for name in hits {
-                        out.push(format!("{}: {} FOUND", p.display(), name));
-                    }
-                    if !cont {
-                        return out;
-                    }
-                }
-            }
-            Err(e) => out.push(format!("{}: {} ERROR", p.display(), e)),
-        }
-    }
-    if out.is_empty() {
-        out.push(format!("{}: OK", path.display()));
-    }
-    out
-}
-
-/// Read one command without read-ahead buffering so `FILDES` SCM_RIGHTS ancillary
-/// data is never consumed prematurely. Rejects commands longer than `MAX_CMD_LEN`.
-fn read_command(r: &mut ClientStream) -> Result<Option<(String, u8)>> {
+/// Read one clamd-compat command without read-ahead buffering so `FILDES` SCM_RIGHTS
+/// ancillary data is never consumed prematurely.
+fn read_command(r: &mut ClamdConn) -> Result<Option<(String, u8)>> {
     let mut first = [0u8; 1];
     if r.read(&mut first)? == 0 {
         return Ok(None);
@@ -527,30 +423,27 @@ fn read_command(r: &mut ClientStream) -> Result<Option<(String, u8)>> {
     Ok(Some((cmd, delim)))
 }
 
-fn handle(mut stream: ClientStream, sh: &Shared) -> Result<()> {
+fn handle_clamd(mut stream: ClamdConn, sh: &Shared) -> Result<()> {
     let mut session = false;
     let mut req_id = 0u64;
     loop {
         let Some((cmd, delim)) = read_command(&mut stream)? else { return Ok(()) };
         req_id += 1;
-        let (verb, arg) = match cmd.split_once(' ') {
-            Some((v, a)) => (v.to_string(), a.to_string()),
-            None => (cmd.clone(), String::new()),
-        };
+        let verb = cmd.split_whitespace().next().unwrap_or("");
         let mut replies: Vec<String> = Vec::new();
         let mut close = !session;
-        match verb.as_str() {
+        match verb {
             "PING" => replies.push("PONG".into()),
             "VERSION" => {
                 let (_, db) = sh.current();
                 let (v, d) = db_version(&db);
-                replies.push(format!("clamlite {}/{}/{}", env!("CARGO_PKG_VERSION"), v, d));
+                replies.push(format!("scour {}/{}/{}", env!("CARGO_PKG_VERSION"), v, d));
             }
             "VERSIONCOMMANDS" => {
                 let (_, db) = sh.current();
                 let (v, d) = db_version(&db);
                 replies.push(format!(
-                    "clamlite {}/{}/{}| COMMANDS: SCAN CONTSCAN MULTISCAN ALLMATCHSCAN INSTREAM FILDES PING VERSION RELOAD SHUTDOWN STATS IDSESSION END",
+                    "scour {}/{}/{}| COMMANDS: INSTREAM FILDES PING VERSION RELOAD SHUTDOWN STATS IDSESSION END",
                     env!("CARGO_PKG_VERSION"),
                     v,
                     d
@@ -563,9 +456,7 @@ fn handle(mut stream: ClientStream, sh: &Shared) -> Result<()> {
             "SHUTDOWN" => {
                 sh.shutdown.store(true, Ordering::SeqCst);
                 SIG_SHUTDOWN.store(true, Ordering::SeqCst);
-                if let Some(p) = &sh.cfg.unix_socket {
-                    let _ = std::fs::remove_file(p);
-                }
+                sh.cleanup_sockets();
                 log("shutdown requested");
                 std::process::exit(0);
             }
@@ -625,12 +516,8 @@ fn handle(mut stream: ClientStream, sh: &Shared) -> Result<()> {
                     }
                 },
             },
-            "SCAN" | "CONTSCAN" | "MULTISCAN" | "ALLMATCHSCAN" if !arg.is_empty() => {
-                if sh.cfg.sandbox == SandboxMode::Strict {
-                    replies.push(format!("{arg}: Path scanning disabled in strict sandbox mode. ERROR"));
-                } else {
-                    replies = scan_path(sh, Path::new(&arg), verb.as_str());
-                }
+            "SCAN" | "CONTSCAN" | "MULTISCAN" | "ALLMATCHSCAN" => {
+                replies.push("Path scanning is unsupported in scour; use INSTREAM, FILDES, or the HTTP API. ERROR".into());
             }
             _ => {
                 replies.push("UNKNOWN COMMAND".into());
@@ -651,6 +538,23 @@ fn handle(mut stream: ClientStream, sh: &Shared) -> Result<()> {
     }
 }
 
+fn bind_unix_socket(p: &Path, mode: Option<u32>, label: &str) -> Result<UnixListener> {
+    if p.exists() {
+        if UnixStream::connect(p).is_ok() {
+            bail!("{} is in use by another server", p.display());
+        }
+        std::fs::remove_file(p)?;
+    }
+    let l = UnixListener::bind(p).with_context(|| format!("binding {label} {}", p.display()))?;
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m))
+            .with_context(|| format!("chmod {:o} {}", m, p.display()))?;
+    }
+    log(&format!("listening on {label} {}", p.display()));
+    Ok(l)
+}
+
 pub fn serve(cfg: Config) -> Result<()> {
     install_signals_and_harden();
     let db = Arc::new(Db::open(&cfg.db_path)?);
@@ -658,51 +562,50 @@ pub fn serve(cfg: Config) -> Result<()> {
     log(&format!("database {} loaded (version {v}, {d}); cache={} entries", cfg.db_path.display(), cfg.cache_size));
 
     // Bind ALL listeners BEFORE applying Landlock (so Landlock can block all future bind/connect!)
-    let unix_listener = if let Some(p) = cfg.unix_socket.clone() {
-        if p.exists() {
-            if UnixStream::connect(&p).is_ok() {
-                bail!("{} is in use by another server", p.display());
-            }
-            std::fs::remove_file(&p)?;
-        }
-        let l = UnixListener::bind(&p).with_context(|| format!("binding {}", p.display()))?;
-        if let Some(mode) = cfg.socket_mode {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))
-                .with_context(|| format!("chmod {:o} {}", mode, p.display()))?;
-        }
-        log(&format!("listening on {}", p.display()));
-        Some(l)
-    } else {
-        None
-    };
-    let tcp_listener = if let Some(addr) = cfg.tcp.clone() {
-        let l = TcpListener::bind(&addr).with_context(|| format!("binding {addr}"))?;
-        log(&format!("listening on tcp {addr}"));
-        Some(l)
-    } else {
-        None
-    };
-    let http_listener = if let Some(addr) = cfg.http.clone() {
+    let http_tcp = if let Some(addr) = cfg.http.clone() {
         let l = TcpListener::bind(&addr).with_context(|| format!("binding http {addr}"))?;
         log(&format!("listening on http {addr}"));
         Some(l)
     } else {
         None
     };
-    if unix_listener.is_none() && tcp_listener.is_none() && http_listener.is_none() {
-        bail!("no listener configured (use --socket, --tcp, and/or --http)");
+    let http_unix = if let Some(p) = cfg.http_socket.clone() {
+        Some(bind_unix_socket(&p, cfg.socket_mode, "http-unix")?)
+    } else {
+        None
+    };
+    let clamd_unix = if let Some(p) = cfg.clamd_socket.clone() {
+        Some(bind_unix_socket(&p, cfg.socket_mode, "clamd-compat")?)
+    } else {
+        None
+    };
+    let clamd_tcp = if let Some(addr) = cfg.clamd_tcp.clone() {
+        let l = TcpListener::bind(&addr).with_context(|| format!("binding clamd-compat tcp {addr}"))?;
+        log(&format!("listening on clamd-compat tcp {addr}"));
+        Some(l)
+    } else {
+        None
+    };
+    if http_tcp.is_none() && http_unix.is_none() && clamd_unix.is_none() && clamd_tcp.is_none() {
+        bail!("no listener configured (use --http, --http-socket, --clamd-socket, and/or --clamd-tcp)");
     }
 
     // Apply Linux Landlock self-sandbox BEFORE spawning worker/listener threads so every thread inherits it!
-    let restrict_fs = cfg.sandbox == SandboxMode::Strict || (unix_listener.is_none() && tcp_listener.is_none());
+    // Because scour serve never reads arbitrary host paths, FS restriction is ALWAYS active under Landlock.
     let db_dir = cfg.db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let mut ro_paths: Vec<&Path> = vec![db_dir, cfg.db_path.as_path()];
     ro_paths.dedup();
     let rw_tmp: Vec<&Path> = vec![cfg.tmpdir.as_path()];
-    let sock_dir_owned = cfg.unix_socket.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let sock_dirs: Vec<&Path> = sock_dir_owned.as_deref().into_iter().collect();
-    let sb = sandbox::apply(cfg.sandbox, restrict_fs, &ro_paths, &rw_tmp, &sock_dirs)?;
+    let mut sock_dirs_owned: Vec<PathBuf> = Vec::new();
+    for p in [&cfg.http_socket, &cfg.clamd_socket].into_iter().flatten() {
+        if let Some(d) = p.parent() {
+            if !sock_dirs_owned.iter().any(|x| x == d) {
+                sock_dirs_owned.push(d.to_path_buf());
+            }
+        }
+    }
+    let sock_dirs: Vec<&Path> = sock_dirs_owned.iter().map(|p| p.as_path()).collect();
+    let sb = sandbox::apply(cfg.sandbox, true, &ro_paths, &rw_tmp, &sock_dirs)?;
     let sandbox_status = if sb.active {
         let mut caps = Vec::new();
         if sb.fs_restricted { caps.push("fs"); }
@@ -738,8 +641,9 @@ pub fn serve(cfg: Config) -> Result<()> {
                 Err(_) => return,
             };
             let res = match s {
-                ClientStream::Http(ts) => crate::http::handle_http(ts, &sh),
-                other => handle(other, &sh),
+                ClientStream::Http(conn) => crate::http::handle_http(conn, &sh),
+                ClientStream::ClamdUnix(u) => handle_clamd(ClamdConn::Unix(u), &sh),
+                ClientStream::ClamdTcp(t) => handle_clamd(ClamdConn::Tcp(t), &sh),
             };
             if let Err(e) = res {
                 log(&format!("connection error: {e:#}"));
@@ -755,9 +659,7 @@ pub fn serve(cfg: Config) -> Result<()> {
             loop {
                 std::thread::sleep(Duration::from_millis(250));
                 if SIG_SHUTDOWN.load(Ordering::SeqCst) {
-                    if let Some(p) = &sh.cfg.unix_socket {
-                        let _ = std::fs::remove_file(p);
-                    }
+                    sh.cleanup_sockets();
                     log("shutting down cleanly");
                     std::process::exit(0);
                 }
@@ -778,39 +680,51 @@ pub fn serve(cfg: Config) -> Result<()> {
 
     let mut handles = Vec::new();
     let timeout = sh.cfg.read_timeout;
-    if let Some(l) = unix_listener {
-        let tx = tx.clone();
-        handles.push(std::thread::spawn(move || {
-            for s in l.incoming().flatten() {
-                let _ = s.set_read_timeout(Some(timeout));
-                let _ = s.set_write_timeout(Some(timeout));
-                if tx.send(ClientStream::Unix(s)).is_err() {
-                    return;
-                }
-            }
-        }));
-    }
-    if let Some(l) = tcp_listener {
+    if let Some(l) = http_tcp {
         let tx = tx.clone();
         handles.push(std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let _ = s.set_read_timeout(Some(timeout));
                 let _ = s.set_write_timeout(Some(timeout));
                 let _ = s.set_nodelay(true);
-                if tx.send(ClientStream::Tcp(s)).is_err() {
+                if tx.send(ClientStream::Http(HttpConn::Tcp(s))).is_err() {
                     return;
                 }
             }
         }));
     }
-    if let Some(l) = http_listener {
+    if let Some(l) = http_unix {
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let _ = s.set_read_timeout(Some(timeout));
+                let _ = s.set_write_timeout(Some(timeout));
+                if tx.send(ClientStream::Http(HttpConn::Unix(s))).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    if let Some(l) = clamd_unix {
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let _ = s.set_read_timeout(Some(timeout));
+                let _ = s.set_write_timeout(Some(timeout));
+                if tx.send(ClientStream::ClamdUnix(s)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    if let Some(l) = clamd_tcp {
         let tx = tx.clone();
         handles.push(std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let _ = s.set_read_timeout(Some(timeout));
                 let _ = s.set_write_timeout(Some(timeout));
                 let _ = s.set_nodelay(true);
-                if tx.send(ClientStream::Http(s)).is_err() {
+                if tx.send(ClientStream::ClamdTcp(s)).is_err() {
                     return;
                 }
             }

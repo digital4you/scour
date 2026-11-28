@@ -17,7 +17,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("clamlite-test-{}-{}-{tag}", std::process::id(), n));
+    let p = std::env::temp_dir().join(format!("scour-test-{}-{}-{tag}", std::process::id(), n));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
     p
@@ -31,7 +31,7 @@ fn compile_sig_files(tag: &str, files: &[(&str, &str)]) -> (PathBuf, Db) {
         std::fs::write(&p, body).unwrap();
         inputs.push(p);
     }
-    let out = dir.join("test.cldb");
+    let out = dir.join("test.scdb");
     compile(&inputs, &out).unwrap();
     let db = Db::open(&out).unwrap();
     (dir, db)
@@ -308,9 +308,9 @@ fn test_archives_and_heuristics_and_malformed_inputs() {
     bad_tar[156] = b'0';
     assert_eq!(Scanner::new(&db, &lim).scan(&bad_tar), None);
 
-    // Corrupt .cldb must return clean Err without panicking
-    let corrupt_path = dir.join("corrupt.cldb");
-    std::fs::write(&corrupt_path, b"CLDB\x07\0\0\0\xFF\xFF\xFF\xFF\0\0\0\0").unwrap();
+    // Corrupt .scdb must return clean Err without panicking
+    let corrupt_path = dir.join("corrupt.scdb");
+    std::fs::write(&corrupt_path, b"SCDB\x07\0\0\0\xFF\xFF\xFF\xFF\0\0\0\0").unwrap();
     assert!(Db::open(&corrupt_path).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -332,19 +332,29 @@ fn test_cache_and_config() {
     assert!(cache.get(1, false, 11, h).is_none());
 
     let dir = temp_dir("cfg");
-    let cp = dir.join("clamlite.conf");
+    let cp = dir.join("scour.toml");
     std::fs::write(
         &cp,
-        "DatabaseFile /tmp/a.cldb\nLocalSocket /tmp/a.sock\nLocalSocketMode 0660\nHttpAddr 127.0.0.1:8080\nHttpApiKey secret123\nMaxThreads 6\nCacheSize 1024\nAlertEncrypted yes\n",
+        "[server]\ndb = \"/tmp/a.scdb\"\nhttp = \"127.0.0.1:8080\"\nhttp_socket = \"/tmp/scour.sock\"\nsocket_mode = \"0660\"\napi_key = \"secret123\" # inline comment\nthreads = 6\ncache_size = 1024\n\n[clamd_compat]\nsocket = \"/tmp/clamd.sock\"\n\n[alerts]\nencrypted = true\nmacros = true\n",
     )
     .unwrap();
     let cfg = load_config(&cp).unwrap();
     assert_eq!(cfg.threads, Some(6));
     assert_eq!(cfg.socket_mode, Some(0o660));
     assert_eq!(cfg.http_addr.as_deref(), Some("127.0.0.1:8080"));
+    assert_eq!(cfg.http_socket.as_deref(), Some(std::path::Path::new("/tmp/scour.sock")));
+    assert_eq!(cfg.clamd_socket.as_deref(), Some(std::path::Path::new("/tmp/clamd.sock")));
     assert_eq!(cfg.http_api_key.as_deref(), Some("secret123"));
     assert_eq!(cfg.cache_size, Some(1024));
     assert!(cfg.limits.alert_encrypted);
+    assert!(cfg.limits.alert_macros);
+
+    // MIME mismatch checks
+    assert!(crate::http::is_mime_mismatch("image/png", "pe"));
+    assert!(crate::http::is_mime_mismatch("image/jpeg", "html"));
+    assert!(!crate::http::is_mime_mismatch("image/png", "png"));
+    assert!(!crate::http::is_mime_mismatch("application/octet-stream", "pe"));
+    assert!(!crate::http::is_mime_mismatch("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "zip"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

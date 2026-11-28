@@ -5,9 +5,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked
 
-# Gather only the 4 minimal glibc runtime libraries needed by clamlite
+# Gather only the 4 minimal glibc runtime libraries needed by scour
 RUN mkdir -p /rootfs/usr/local/bin /rootfs/lib64 /rootfs/lib/x86_64-linux-gnu && \
-    cp /src/target/release/clamlite /rootfs/usr/local/bin/clamlite && \
+    cp /src/target/release/scour /rootfs/usr/local/bin/scour && \
     cp -L /lib64/ld-linux-x86-64.so.2 /rootfs/lib64/ && \
     cp -L /lib/x86_64-linux-gnu/libc.so.6 /rootfs/lib/x86_64-linux-gnu/ && \
     cp -L /lib/x86_64-linux-gnu/libm.so.6 /rootfs/lib/x86_64-linux-gnu/ && \
@@ -17,5 +17,5 @@ FROM scratch
 COPY --from=builder /rootfs/ /
 USER 65532:65532
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/clamlite"]
-CMD ["serve", "--db", "/db/sigs.cldb", "--http", "0.0.0.0:8080", "--tmpdir", "/tmp", "--sandbox", "strict"]
+ENTRYPOINT ["/usr/local/bin/scour"]
+CMD ["serve", "--db", "/db/sigs.scdb", "--http", "0.0.0.0:8080", "--tmpdir", "/tmp", "--sandbox", "strict"]

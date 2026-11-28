@@ -1,23 +1,72 @@
-//! Lightweight, zero-bloat HTTP/1.1 REST API for scanning uploaded files.
+//! Lightweight, zero-bloat HTTP/1.1 REST API for scanning uploaded files
+//! (served over TCP `--http` and/or air-gapped Unix domain socket `--http-socket`).
 //!
 //! Endpoints:
-//!   GET  /health           -> 200 JSON {"status":"ok","version":"...","db_version":"...","uptime_s":...}
-//!   GET  /stats            -> 200 JSON scan & cache metrics
-//!   POST /reload           -> 200 JSON live zero-downtime DB reload
-//!   POST /scan[?allmatch=1]-> 200 JSON scan verdict for raw binary OR multipart/form-data upload
-//!                             (`curl -F file=@sample.pdf http://127.0.0.1:8080/scan`
-//!                              or `curl --data-binary @sample.pdf http://127.0.0.1:8080/scan`)
+//!   GET  /health               -> 200 JSON {"status":"ok","version":"...","db_version":"...","sandbox":"...","uptime_s":...}
+//!   GET  /stats                -> 200 JSON scan & cache metrics
+//!   GET  /metrics              -> 200 Prometheus text exposition format
+//!   POST /reload               -> 200 JSON live zero-downtime DB reload
+//!   POST /scan[?query]         -> 200 JSON verdict + risk signals + MIME mismatch check
+//!                                 Query options: allmatch=1, policy=strict,
+//!                                 alert_macros=1, alert_pdf_js=1, alert_svg_script=1,
+//!                                 alert_polyglot=1, alert_encrypted=1, alert_mime_mismatch=1
 
+use crate::engine::Limits;
 use crate::server::{self, Data, Shared};
 use anyhow::{bail, Result};
 use memmap2::Mmap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: usize = 16 << 10;
 const SPILL_AT: usize = 4 << 20;
+
+pub enum HttpConn {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Read for HttpConn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HttpConn::Tcp(s) => s.read(buf),
+            HttpConn::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HttpConn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            HttpConn::Tcp(s) => s.write(buf),
+            HttpConn::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            HttpConn::Tcp(s) => s.flush(),
+            HttpConn::Unix(s) => s.flush(),
+        }
+    }
+}
+
+impl HttpConn {
+    fn shutdown_write(&self) {
+        match self {
+            HttpConn::Tcp(s) => { let _ = s.shutdown(Shutdown::Write); }
+            HttpConn::Unix(s) => { let _ = s.shutdown(Shutdown::Write); }
+        }
+    }
+    fn set_read_timeout(&self, dur: Option<Duration>) {
+        match self {
+            HttpConn::Tcp(s) => { let _ = s.set_read_timeout(dur); }
+            HttpConn::Unix(s) => { let _ = s.set_read_timeout(dur); }
+        }
+    }
+}
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -37,21 +86,25 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn send_json(s: &mut TcpStream, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
+fn send_response(s: &mut HttpConn, status: u16, reason: &str, content_type: &str, body: &str) -> std::io::Result<()> {
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(resp.as_bytes())?;
     s.flush()
 }
 
+fn send_json(s: &mut HttpConn, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
+    send_response(s, status, reason, "application/json", body)
+}
+
 /// Send an early error response (e.g. 401/413) cleanly without triggering a TCP RST
 /// while the client is still transmitting a large request body.
-fn send_early_json(s: &mut TcpStream, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
+fn send_early_json(s: &mut HttpConn, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
     send_json(s, status, reason, body)?;
-    let _ = s.shutdown(std::net::Shutdown::Write);
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(150)));
+    s.shutdown_write();
+    s.set_read_timeout(Some(Duration::from_millis(150)));
     let mut drain = [0u8; 8192];
     let mut drained = 0usize;
     while drained < (8 << 20) {
@@ -93,7 +146,7 @@ fn auth_ok(headers: &[(String, String)], expected_key: Option<&str>) -> bool {
 
 /// Read HTTP request head (`Method Target HTTP/1.x\r\nHeaders\r\n\r\n`) and any body bytes
 /// already received in the same socket read.
-fn read_head(s: &mut TcpStream) -> Result<Option<(String, String, Vec<(String, String)>, Vec<u8>)>> {
+fn read_head(s: &mut HttpConn) -> Result<Option<(String, String, Vec<(String, String)>, Vec<u8>)>> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -129,7 +182,7 @@ fn read_head(s: &mut TcpStream) -> Result<Option<(String, String, Vec<(String, S
 }
 
 /// Read body strictly bounded by `max_len`, spilling to a private unlinked temp file above 4 MiB.
-fn read_body_fixed(s: &mut TcpStream, leftover: &[u8], content_len: u64, max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
+fn read_body_fixed(s: &mut HttpConn, leftover: &[u8], content_len: u64, max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
     if content_len > max_len {
         return Ok(None);
     }
@@ -169,7 +222,7 @@ fn read_body_fixed(s: &mut TcpStream, leftover: &[u8], content_len: u64, max_len
     }
 }
 
-fn read_body_chunked(s: &mut TcpStream, leftover: &[u8], max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
+fn read_body_chunked(s: &mut HttpConn, leftover: &[u8], max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
     let mut reader = std::io::Cursor::new(leftover).chain(s);
     let mut mem = Vec::new();
     let mut file: Option<std::fs::File> = None;
@@ -216,7 +269,6 @@ fn read_body_chunked(s: &mut TcpStream, leftover: &[u8], max_len: u64, tmpdir: &
             }
             sz -= want as u64;
         }
-        // Consume trailing CRLF after chunk data
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
     }
@@ -226,8 +278,14 @@ fn read_body_chunked(s: &mut TcpStream, leftover: &[u8], max_len: u64, tmpdir: &
     }
 }
 
-/// Extract file payload(s) from `multipart/form-data; boundary=...` without copying unnecessarily.
-fn extract_multipart_files<'a>(body: &'a [u8], content_type: &str) -> Vec<(Option<String>, &'a [u8])> {
+struct MultipartPart<'a> {
+    filename: Option<String>,
+    content_type: Option<String>,
+    bytes: &'a [u8],
+}
+
+/// Extract file payload(s) from `multipart/form-data; boundary=...` without copying.
+fn extract_multipart_files<'a>(body: &'a [u8], content_type: &str) -> Vec<MultipartPart<'a>> {
     let lower = content_type.to_ascii_lowercase();
     let Some(bpos) = lower.find("boundary=") else { return Vec::new() };
     let rest = content_type[bpos + 9..].trim_start();
@@ -252,13 +310,22 @@ fn extract_multipart_files<'a>(body: &'a [u8], content_type: &str) -> Vec<(Optio
             else if part.ends_with(b"\n") { part = &part[..part.len() - 1]; }
             if let Some(sep) = memchr::memmem::find(part, b"\r\n\r\n") {
                 let hdr = String::from_utf8_lossy(&part[..sep]);
-                let filename = hdr
-                    .find("filename=\"")
-                    .map(|p| {
-                        let r = &hdr[p + 10..];
-                        r[..r.find('"').unwrap_or(r.len())].to_string()
-                    });
-                parts.push((filename, &part[sep + 4..]));
+                let filename = hdr.find("filename=\"").map(|p| {
+                    let r = &hdr[p + 10..];
+                    r[..r.find('"').unwrap_or(r.len())].to_string()
+                });
+                let mut part_ct = None;
+                for line in hdr.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-type") {
+                            let base = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                            if !base.is_empty() {
+                                part_ct = Some(base);
+                            }
+                        }
+                    }
+                }
+                parts.push(MultipartPart { filename, content_type: part_ct, bytes: &part[sep + 4..] });
             }
         }
         first = false;
@@ -274,7 +341,71 @@ fn extract_multipart_files<'a>(body: &'a [u8], content_type: &str) -> Vec<(Optio
     parts
 }
 
-pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
+/// Check whether a declared MIME type disagrees with Scour's magic-byte `detected_type`.
+/// Returns `true` only on clear mismatches (e.g. an executable/HTML/PDF masquerading as `image/png`).
+pub(crate) fn is_mime_mismatch(declared_mime: &str, detected: &str) -> bool {
+    let mime = declared_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if mime.is_empty()
+        || mime == "application/octet-stream"
+        || mime == "binary/octet-stream"
+        || mime == "application/x-www-form-urlencoded"
+        || mime.starts_with("multipart/")
+    {
+        return false;
+    }
+    match mime.as_str() {
+        "image/png" => detected != "png",
+        "image/jpeg" | "image/jpg" => detected != "jpeg",
+        "image/gif" => detected != "gif",
+        "image/webp" => detected != "webp",
+        "image/bmp" | "image/x-ms-bmp" => detected != "bmp",
+        "image/tiff" => detected != "tiff",
+        "image/svg+xml" => !matches!(detected, "svg" | "html" | "text"),
+        m if m.starts_with("image/") => {
+            detected != "binary" && !matches!(detected, "png" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "svg")
+        }
+        "application/pdf" => detected != "pdf",
+        "text/html" | "application/xhtml+xml" => !matches!(detected, "html" | "text" | "svg"),
+        "application/rtf" | "text/rtf" => !matches!(detected, "rtf" | "text"),
+        m if m.starts_with("text/") || m == "application/json" || m == "application/xml" || m == "application/javascript" => {
+            !matches!(detected, "text" | "html" | "svg" | "rtf" | "mail")
+        }
+        "application/zip" | "application/x-zip-compressed" => detected != "zip",
+        m if m.starts_with("application/vnd.openxmlformats-") => detected != "zip",
+        "application/msword"
+        | "application/vnd.ms-excel"
+        | "application/vnd.ms-powerpoint"
+        | "application/vnd.ms-outlook" => !matches!(detected, "ole2" | "rtf" | "zip" | "text" | "html"),
+        "application/gzip" | "application/x-gzip" => detected != "gzip",
+        "application/x-bzip2" => detected != "bzip2",
+        "application/x-xz" => detected != "xz",
+        "application/x-7z-compressed" => detected != "7z",
+        "application/zstd" => detected != "zstd",
+        "application/x-tar" => detected != "tar",
+        "message/rfc822" => !matches!(detected, "mail" | "text"),
+        _ => false,
+    }
+}
+
+fn rss_bytes_linux() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                return kb * 1024;
+            }
+        }
+    }
+    0
+}
+
+fn query_flag(query: &str, name: &str) -> bool {
+    let eq1 = format!("{name}=1");
+    let eqt = format!("{name}=true");
+    query.split('&').any(|kv| kv == eq1 || kv == eqt)
+}
+
+pub fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
     let Some((method, target, headers, leftover)) = read_head(&mut s)? else {
         return Ok(());
     };
@@ -285,7 +416,7 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
         let (_, db) = sh.current();
         let (v, d) = server::db_version(&db);
         let body = format!(
-            "{{\"status\":\"ok\",\"version\":{},\"db_version\":{},\"db_date\":{},\"sandbox\":{},\"uptime_s\":{}}}",
+            "{{\"status\":\"ok\",\"engine\":\"scour\",\"version\":{},\"db_version\":{},\"db_date\":{},\"sandbox\":{},\"uptime_s\":{}}}",
             json_escape(env!("CARGO_PKG_VERSION")),
             json_escape(&v),
             json_escape(&d),
@@ -306,7 +437,7 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
             let (_, db) = sh.current();
             let (v, _) = server::db_version(&db);
             let body = format!(
-                "{{\"db_version\":{},\"uptime_s\":{},\"scans\":{},\"found\":{},\"cache_entries\":{},\"cache_hits\":{},\"cache_misses\":{},\"memstats\":{}}}",
+                "{{\"engine\":\"scour\",\"db_version\":{},\"uptime_s\":{},\"scans\":{},\"found\":{},\"cache_entries\":{},\"cache_hits\":{},\"cache_misses\":{},\"memstats\":{}}}",
                 json_escape(&v),
                 sh.started.elapsed().as_secs(),
                 sh.scans.load(Ordering::Relaxed),
@@ -317,6 +448,39 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
                 json_escape(&crate::memstats())
             );
             send_json(&mut s, 200, "OK", &body)?;
+        }
+        ("GET", "/metrics") => {
+            let body = format!(
+                "# HELP scour_uptime_seconds Daemon uptime in seconds\n\
+                 # TYPE scour_uptime_seconds gauge\n\
+                 scour_uptime_seconds {}\n\
+                 # HELP scour_scans_total Total files scanned\n\
+                 # TYPE scour_scans_total counter\n\
+                 scour_scans_total {}\n\
+                 # HELP scour_infected_total Total files flagged as infected or policy-blocked\n\
+                 # TYPE scour_infected_total counter\n\
+                 scour_infected_total {}\n\
+                 # HELP scour_cache_entries Current entries in BLAKE3 result cache\n\
+                 # TYPE scour_cache_entries gauge\n\
+                 scour_cache_entries {}\n\
+                 # HELP scour_cache_hits_total Result cache hits\n\
+                 # TYPE scour_cache_hits_total counter\n\
+                 scour_cache_hits_total {}\n\
+                 # HELP scour_cache_misses_total Result cache misses\n\
+                 # TYPE scour_cache_misses_total counter\n\
+                 scour_cache_misses_total {}\n\
+                 # HELP scour_rss_bytes Resident set size in bytes\n\
+                 # TYPE scour_rss_bytes gauge\n\
+                 scour_rss_bytes {}\n",
+                sh.started.elapsed().as_secs(),
+                sh.scans.load(Ordering::Relaxed),
+                sh.found.load(Ordering::Relaxed),
+                sh.cache.len(),
+                sh.cache.hits.load(Ordering::Relaxed),
+                sh.cache.misses.load(Ordering::Relaxed),
+                rss_bytes_linux(),
+            );
+            send_response(&mut s, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", &body)?;
         }
         ("POST", "/reload") => match sh.reload(true) {
             Ok(_) => {
@@ -332,7 +496,27 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
         },
         ("POST", "/scan") => {
             let t0 = Instant::now();
-            let allmatch = query.split('&').any(|kv| kv == "allmatch=1" || kv == "allmatch=true");
+            let allmatch = query_flag(query, "allmatch");
+            let strict_policy = query.split('&').any(|kv| kv == "policy=strict");
+            let alert_mime_mismatch = strict_policy || query_flag(query, "alert_mime_mismatch");
+
+            let mut req_limits: Limits = sh.cfg.limits.clone();
+            let mut custom_limits = false;
+            if strict_policy {
+                req_limits.alert_encrypted = true;
+                req_limits.alert_macros = true;
+                req_limits.alert_pdf_js = true;
+                req_limits.alert_svg_script = true;
+                req_limits.alert_polyglot = true;
+                custom_limits = true;
+            } else {
+                if query_flag(query, "alert_encrypted") { req_limits.alert_encrypted = true; custom_limits = true; }
+                if query_flag(query, "alert_macros") { req_limits.alert_macros = true; custom_limits = true; }
+                if query_flag(query, "alert_pdf_js") { req_limits.alert_pdf_js = true; custom_limits = true; }
+                if query_flag(query, "alert_svg_script") { req_limits.alert_svg_script = true; custom_limits = true; }
+                if query_flag(query, "alert_polyglot") { req_limits.alert_polyglot = true; custom_limits = true; }
+            }
+
             let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
             let is_chunked = headers
                 .iter()
@@ -346,7 +530,6 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
                 send_early_json(&mut s, 413, "Payload Too Large", "{\"error\":\"stream size limit exceeded\"}")?;
                 return Ok(());
             }
-            // Honor `Expect: 100-continue` (sent by curl for uploads > 1 KiB) so clients don't stall 1s
             if headers.iter().any(|(k, v)| k == "expect" && v.eq_ignore_ascii_case("100-continue")) {
                 s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                 s.flush()?;
@@ -363,20 +546,37 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
             };
             let raw = data.as_slice();
 
-            // Support both multipart/form-data file upload AND raw binary body
-            let parts = if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
+            let is_multipart = ct.to_ascii_lowercase().starts_with("multipart/form-data");
+            let parts = if is_multipart {
                 extract_multipart_files(raw, ct)
             } else {
                 Vec::new()
             };
 
-            let (payload, filename) = if let Some((fname, bytes)) = parts.into_iter().next() {
-                (bytes, fname)
+            let (payload, filename, declared_mime) = if let Some(p) = parts.into_iter().next() {
+                (p.bytes, p.filename, p.content_type)
             } else {
-                (raw, None)
+                let base_ct = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                let dm = if base_ct.is_empty() || base_ct.starts_with("multipart/") { None } else { Some(base_ct) };
+                (raw, None, dm)
             };
 
-            let (rep, blake3_hex, cached) = server::scan_slice_detailed(sh, payload, allmatch);
+            let (mut rep, blake3_hex, cached) = if custom_limits {
+                server::scan_slice_with_limits(sh, payload, allmatch, &req_limits)
+            } else {
+                server::scan_slice_detailed(sh, payload, allmatch)
+            };
+
+            let mime_mismatch = declared_mime
+                .as_deref()
+                .is_some_and(|dm| is_mime_mismatch(dm, rep.detected_type));
+            if mime_mismatch && alert_mime_mismatch {
+                let sig_name = "Heuristics.Policy.MimeMismatch".to_string();
+                if !rep.matches.contains(&sig_name) {
+                    rep.matches.push(sig_name);
+                }
+            }
+
             let clean = rep.matches.is_empty();
             let verdict = if clean { "clean" } else { "infected" };
             let matches_json = rep.matches.iter().map(|m| json_escape(m)).collect::<Vec<_>>().join(",");
@@ -384,9 +584,13 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
                 Some(n) => format!(",\"filename\":{}", json_escape(&n)),
                 None => String::new(),
             };
+            let dm_field = match declared_mime {
+                Some(m) => format!(",\"declared_mime\":{}", json_escape(&m)),
+                None => String::new(),
+            };
             let sig = &rep.signals;
             let body = format!(
-                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"archive_entries\":{}}}{fname_field}}}",
+                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"mime_mismatch\":{mime_mismatch},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"archive_entries\":{}}}{fname_field}{dm_field}}}",
                 json_escape(rep.detected_type),
                 payload.len(),
                 t0.elapsed().as_secs_f64() * 1000.0,
@@ -401,7 +605,7 @@ pub fn handle_http(mut s: TcpStream, sh: &Shared) -> Result<()> {
             );
             send_json(&mut s, 200, "OK", &body)?;
         }
-        (_, "/health" | "/stats" | "/reload" | "/scan") => {
+        (_, "/health" | "/stats" | "/metrics" | "/reload" | "/scan") => {
             send_json(&mut s, 405, "Method Not Allowed", "{\"error\":\"method not allowed\"}")?;
         }
         _ => {

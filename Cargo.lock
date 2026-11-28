@@ -156,30 +156,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clamlite"
-version = "0.1.0"
-dependencies = [
- "aes",
- "anyhow",
- "blake3",
- "bzip2-rs",
- "fancy-regex",
- "flate2",
- "image",
- "libc",
- "lzma-rs",
- "md-5",
- "memchr",
- "memmap2",
- "regex",
- "ruzstd",
- "sevenz-rust2",
- "sha1",
- "sha2",
- "zip",
-]
-
-[[package]]
 name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -682,6 +658,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
+]
+
+[[package]]
+name = "scour"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "blake3",
+ "bzip2-rs",
+ "fancy-regex",
+ "flate2",
+ "image",
+ "libc",
+ "lzma-rs",
+ "md-5",
+ "memchr",
+ "memmap2",
+ "regex",
+ "ruzstd",
+ "sevenz-rust2",
+ "sha1",
+ "sha2",
+ "zip",
 ]
 
 [[package]]

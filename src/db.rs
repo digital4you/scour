@@ -1,4 +1,4 @@
-//! Compiled signature database (v6): a single file, memory-mapped read-only.
+//! Compiled signature database (`.scdb` v7): a single file, memory-mapped read-only.
 //!
 //! Layout: 8-byte magic, section count, then a directory of (id, offset, length).
 //! All integers are little-endian; sections are 8-byte aligned so u32/u64 arrays
@@ -14,9 +14,9 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 #[cfg(not(target_endian = "little"))]
-compile_error!("clamlite reads its database in place and requires a little-endian CPU");
+compile_error!("scour reads its database in place and requires a little-endian CPU");
 
-pub const MAGIC: &[u8; 8] = b"CLDB\x07\0\0\0";
+pub const MAGIC: &[u8; 8] = b"SCDB\x07\0\0\0";
 
 pub const SEC_META: u32 = 1;
 pub const SEC_NAMES: u32 = 2;
@@ -437,7 +437,7 @@ impl Db {
         let map = unsafe { Mmap::map(&f)? };
         let _ = map.advise(memmap2::Advice::Random);
         if map.len() < 16 || &map[..8] != MAGIC {
-            bail!("{}: not a clamlite v7 database (recompile with `clamlite compile`)", path.display());
+            bail!("{}: not a scour v7 database (recompile with `scour compile`)", path.display());
         }
         let n = rd32(&map, 8) as usize;
         let dir_end = 16usize.checked_add(n.checked_mul(24).context("corrupt section count")?).context("corrupt directory")?;

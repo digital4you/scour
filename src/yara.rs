@@ -1,5 +1,5 @@
 //! YARA `.yar` / `.yara` rule parser that compiles common YARA rules directly into
-//! clamlite's trigger-indexed logical signature engine.
+//! scour's trigger-indexed logical signature engine.
 //!
 //! Supported YARA subset:
 //! - Strings: `"escaped text"` (`ascii`, `wide`, `nocase`, `fullword`),

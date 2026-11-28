@@ -25,35 +25,39 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-clamlite: fast, low-memory, memory-safe virus scanner using ClamAV signatures
+scour: fast, low-memory, Landlock-sandboxed file-upload security & malware scanner
 
 USAGE:
-  clamlite compile -o OUT.cldb [--include-pua] DBDIR|FILE...
-      Compile ClamAV databases (.cvd/.cld/.ndb/.ldb/.hdb/.idb/...), YARA rules
-      (.yar/.yara), and hash feeds (.sha256/.md5/.sha1/.csv) into one file.
+  scour compile -o OUT.scdb [--include-pua] DBDIR|FILE...
+      Compile ClamAV databases (.cvd/.cld/.ndb/.ldb/.hdb/.cdb/.idb/...), YARA rules
+      (.yar/.yara), and hash feeds (.sha256/.md5/.sha1/.csv) into one .scdb file.
       --include-pua          include Potentially Unwanted Application (.pua) rules
 
-  clamlite scan --db FILE.cldb [OPTIONS] [LIMITS] PATH...
-      Scan files or directories and print results.
+  scour scan --db FILE.scdb [OPTIONS] [LIMITS] PATH...
+      Scan local files or directories in parallel.
       --threads N            worker threads for multi-file scans (default: CPU count)
       --allmatch             report all matching signatures per file
       --quiet                only print infected files and errors
 
-  clamlite serve [--config FILE] [--db FILE.cldb] [--socket PATH] [--tcp ADDR] [--http ADDR] [OPTIONS]
-      Run a clamd-compatible daemon and/or HTTP/1.1 REST API.
-      --config FILE          clamd.conf-compatible configuration file
-      --socket-mode OCTAL    Unix socket permissions (e.g. 0666)
-      --http ADDR            listen for HTTP/1.1 API requests (e.g. 127.0.0.1:8080)
-      --api-key KEY          require Authorization: Bearer KEY or X-API-Key on HTTP API
+  scour serve [--config scour.toml] [--db FILE.scdb] [LISTENERS] [OPTIONS]
+      Run the HTTP/1.1 scanning API (TCP and/or Unix socket) with optional
+      stateless clamd INSTREAM compatibility.
+      --config FILE          scour.toml configuration file
+      --http ADDR            HTTP/1.1 API on TCP (e.g. 127.0.0.1:8080)
+      --http-socket PATH     HTTP/1.1 API on Unix domain socket (air-gapped mode)
+      --api-key KEY          require Authorization: Bearer KEY or X-API-Key
+      --clamd-socket PATH    optional stateless clamd INSTREAM/FILDES Unix socket
+      --clamd-tcp ADDR       optional stateless clamd INSTREAM TCP address
+      --socket-mode OCTAL    Unix socket permissions (e.g. 0660)
       --sandbox MODE         Linux Landlock self-sandbox: auto (default), strict, or off
       --threads N            worker threads (default: CPU count)
       --cache-size N         BLAKE3 result cache entries (default 65536, 0 to disable)
-      --stream-max-length N  INSTREAM / HTTP upload size limit in bytes (default 100M)
-      --tmpdir DIR           where large files/streams are spilled (default $TMPDIR or /var/tmp)
-      --check-interval S     seconds between database file checks (default 60, 0 to disable)
+      --stream-max-length N  max upload/stream size in bytes (default 100M)
+      --tmpdir DIR           spill directory for uploads > 4 MiB (default $TMPDIR or /var/tmp)
+      --check-interval S     seconds between database reload checks (default 60, 0 to disable)
       --read-timeout S       socket read/write timeout (default 120)
 
-LIMITS & ALERTS (scan and serve):
+LIMITS & POLICY ALERTS (scan and serve):
   --max-file-size N   --max-scan-size N   --max-recursion N   --max-files N
   --alert-encrypted   --alert-exceeds-max --alert-macros      --alert-pdf-js
   --alert-svg-script  --alert-polyglot
@@ -107,7 +111,7 @@ impl Args {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("clamlite: {e:#}");
+        eprintln!("scour: {e:#}");
         std::process::exit(2);
     }
 }
@@ -138,7 +142,7 @@ fn run() -> Result<()> {
                 None => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
             };
             let allmatch = args.has("--allmatch");
-            let quiet = args.has("--quiet") || std::env::var_os("CLAMLITE_QUIET").is_some();
+            let quiet = args.has("--quiet") || std::env::var_os("SCOUR_QUIET").is_some();
             let tmpdir = args
                 .take("--tmpdir")
                 .map(PathBuf::from)
@@ -271,20 +275,16 @@ fn run() -> Result<()> {
                 Some(p) => config::load_config(&PathBuf::from(p))?,
                 None => config::FileConfig::default(),
             };
-            let db_path = args.take("--db").map(PathBuf::from).or(fcfg.db_path).context("missing --db FILE (or DatabaseFile in config)")?;
-            let unix_socket = args.take("--socket").map(PathBuf::from).or(fcfg.unix_socket);
+            let db_path = args.take("--db").map(PathBuf::from).or(fcfg.db_path).context("missing --db FILE (or db in scour.toml)")?;
+            let http = args.take("--http").or(fcfg.http_addr);
+            let http_socket = args.take("--http-socket").map(PathBuf::from).or(fcfg.http_socket);
             let socket_mode = match args.take("--socket-mode") {
                 Some(v) => Some(u32::from_str_radix(v.trim_start_matches("0o"), 8).context("bad --socket-mode")?),
                 None => fcfg.socket_mode,
             };
-            let tcp = args.take("--tcp").or_else(|| {
-                fcfg.tcp_port.map(|port| {
-                    let host = fcfg.tcp_addr.as_deref().unwrap_or("127.0.0.1");
-                    format!("{host}:{port}")
-                })
-            });
-            let http = args.take("--http").or(fcfg.http_addr);
             let http_api_key = args.take("--api-key").or(fcfg.http_api_key);
+            let clamd_socket = args.take("--clamd-socket").map(PathBuf::from).or(fcfg.clamd_socket);
+            let clamd_tcp = args.take("--clamd-tcp").or(fcfg.clamd_tcp);
             let sandbox_str = args.take("--sandbox").or(fcfg.sandbox).unwrap_or_else(|| "auto".into());
             let sandbox = sandbox::SandboxMode::parse(&sandbox_str)?;
             let threads = match args.take("--threads") {
@@ -323,11 +323,12 @@ fn run() -> Result<()> {
             }
             server::serve(server::Config {
                 db_path,
-                unix_socket,
-                socket_mode,
-                tcp,
                 http,
+                http_socket,
+                socket_mode,
                 http_api_key,
+                clamd_socket,
+                clamd_tcp,
                 sandbox,
                 threads,
                 limits,

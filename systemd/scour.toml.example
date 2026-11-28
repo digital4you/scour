@@ -1,0 +1,36 @@
+# Scour configuration (TOML)
+[server]
+db = "/var/lib/scour/sigs.scdb"
+http = "127.0.0.1:8080"
+# Optional Unix-socket HTTP API (for air-gapped / local IPC):
+# http_socket = "/run/scour/scour.sock"
+socket_mode = "0660"
+# api_key = "change-me-strong-token"
+# Linux Landlock self-sandbox: auto (default), strict, or off
+sandbox = "auto"
+threads = 4
+cache_size = 65536
+stream_max = "100M"
+tmpdir = "/var/tmp"
+check_interval = 60
+read_timeout = 120
+
+# Optional stateless clamd compatibility adapter (INSTREAM/FILDES/PING/VERSION)
+# for Nextcloud, Postfix, Rspamd, Amavis, etc.
+# [clamd_compat]
+# socket = "/run/scour/clamd.sock"
+# tcp = "127.0.0.1:3310"
+
+[limits]
+max_file_size = "100M"
+max_scan_size = "400M"
+max_recursion = 17
+max_files = 10000
+
+[alerts]
+encrypted = false
+exceeds_max = false
+macros = false
+pdf_js = false
+svg_script = false
+polyglot = false

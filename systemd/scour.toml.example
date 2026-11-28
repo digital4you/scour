@@ -34,3 +34,4 @@ macros = false
 pdf_js = false
 svg_script = false
 polyglot = false
+lnk = false

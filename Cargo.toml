@@ -2,8 +2,12 @@
 name = "scour"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "Apache-2.0"
+readme = "README.md"
 description = "Fast, low-memory, Landlock-sandboxed file-upload security & malware scanning API in pure Rust"
+keywords = ["antivirus", "malware", "security", "clamav", "landlock"]
+categories = ["command-line-utilities", "web-programming::http-server"]
 
 [dependencies]
 aes = "0.8.4"

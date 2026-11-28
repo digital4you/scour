@@ -1,0 +1,28 @@
+# Optional turnkey signature updater sidecar paired with Tier 2 (or Tier 3).
+# Keeps the internet-facing `freshclam` + `scour compile` job completely separated
+# from the locked-down, read-only, zero-egress `scour` scanning container.
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.tier2-strict.yml \
+#                  -f deploy/docker-compose.updater.yml up -d
+services:
+  scour-updater:
+    image: debian:bookworm-slim
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        apt-get update && apt-get install -y --no-install-recommends clamav-freshclam ca-certificates &&
+        rm -rf /var/lib/apt/lists/* &&
+        exec /bin/sh /scripts/update-sigs.sh
+    environment:
+      UPDATE_INTERVAL_SECS: "3600"
+      OUT_DB: "/db/sigs.scdb"
+    volumes:
+      - ${SCOUR_DB_DIR:-/var/lib/scour}:/db:rw
+      - ./update-sigs.sh:/scripts/update-sigs.sh:ro
+      - ${SCOUR_BIN_PATH:-/usr/local/bin/scour}:/usr/local/bin/scour:ro
+      - clamav_cvds:/var/lib/clamav:rw
+    restart: unless-stopped
+
+volumes:
+  clamav_cvds:

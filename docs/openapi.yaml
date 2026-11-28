@@ -1,0 +1,320 @@
+openapi: 3.1.0
+info:
+  title: scour File-Upload Security & Malware Scanning API
+  version: 0.1.0
+  description: |
+    Fast, low-memory, Linux Landlock-sandboxed HTTP/1.1 API for scanning uploaded files
+    against ClamAV® signatures, YARA rules, threat-intel hash feeds, and deep content-policy signals.
+    Served over TCP (`--http`) or an air-gapped Unix domain socket (`--http-socket`).
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local HTTP API
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+
+  schemas:
+    ScanSignals:
+      type: object
+      required:
+        - macros
+        - pdf_js
+        - svg_script
+        - encrypted
+        - polyglot
+        - external_rels
+        - suspicious_lnk
+        - signed
+        - archive_entries
+      properties:
+        macros:
+          type: boolean
+          description: Office VBA macros detected (OLE2 or OOXML)
+        pdf_js:
+          type: boolean
+          description: Active JavaScript or /Launch action detected in PDF
+        svg_script:
+          type: boolean
+          description: Inline script or event-handler XSS payload detected in SVG
+        encrypted:
+          type: boolean
+          description: Encrypted archive or document detected (ZIP, RAR, 7z, PDF)
+        polyglot:
+          type: boolean
+          description: Trailing archive or polyglot container appended to file
+        external_rels:
+          type: boolean
+          description: OOXML external relationship (remote template injection vector)
+        suspicious_lnk:
+          type: boolean
+          description: Windows .lnk shortcut invoking LOLBins (PowerShell, cmd, mshta, etc.)
+        signed:
+          type: boolean
+          description: PE binary carries a structurally valid Authenticode PKCS#7 signature
+        archive_entries:
+          type: integer
+          minimum: 0
+          description: Total archive entries inspected recursively
+
+    ScanResponse:
+      type: object
+      required:
+        - clean
+        - verdict
+        - matches
+        - detected_type
+        - mime_mismatch
+        - size
+        - blake3
+        - cached
+        - scan_ms
+        - entropy
+        - signals
+      properties:
+        clean:
+          type: boolean
+        verdict:
+          type: string
+          enum: [clean, infected]
+        matches:
+          type: array
+          items:
+            type: string
+          description: Matched ClamAV, YARA, threat-intel, or policy rule names
+        detected_type:
+          type: string
+          example: pdf
+        declared_mime:
+          type: string
+          example: application/pdf
+        mime_mismatch:
+          type: boolean
+          description: True when declared Content-Type disagrees with magic-byte detected_type
+        filename:
+          type: string
+          example: invoice.pdf
+        size:
+          type: integer
+          minimum: 0
+        blake3:
+          type: string
+          description: 64-char hex BLAKE3 digest of scanned payload
+        cached:
+          type: boolean
+        scan_ms:
+          type: number
+          format: float
+        entropy:
+          type: number
+          format: float
+          description: Shannon entropy in bits/byte (0.0 to 8.0)
+        signals:
+          $ref: '#/components/schemas/ScanSignals'
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: ok
+        engine:
+          type: string
+          example: scour
+        version:
+          type: string
+          example: 0.1.0
+        db_version:
+          type: string
+          example: "28194"
+        db_date:
+          type: string
+        sandbox:
+          type: string
+          example: landlock-v8(fs,no-net,scope)
+        uptime_s:
+          type: integer
+
+    StatsResponse:
+      type: object
+      properties:
+        engine:
+          type: string
+          example: scour
+        db_version:
+          type: string
+        uptime_s:
+          type: integer
+        scans:
+          type: integer
+        found:
+          type: integer
+        cache_entries:
+          type: integer
+        cache_hits:
+          type: integer
+        cache_misses:
+          type: integer
+        memstats:
+          type: string
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+
+paths:
+  /scan:
+    post:
+      summary: Scan an uploaded file (multipart/form-data or raw binary body)
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      parameters:
+        - name: allmatch
+          in: query
+          schema:
+            type: boolean
+          description: Report all matching signatures instead of stopping at the first hit
+        - name: policy
+          in: query
+          schema:
+            type: string
+            enum: [strict]
+          description: Enable all content-policy alerts (macros, pdf_js, svg_script, polyglot, encrypted, lnk, mime_mismatch) for this request
+        - name: alert_macros
+          in: query
+          schema:
+            type: boolean
+        - name: alert_pdf_js
+          in: query
+          schema:
+            type: boolean
+        - name: alert_svg_script
+          in: query
+          schema:
+            type: boolean
+        - name: alert_polyglot
+          in: query
+          schema:
+            type: boolean
+        - name: alert_encrypted
+          in: query
+          schema:
+            type: boolean
+        - name: alert_lnk
+          in: query
+          schema:
+            type: boolean
+        - name: alert_mime_mismatch
+          in: query
+          schema:
+            type: boolean
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Scan verdict and metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanResponse'
+        '401':
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Upload exceeds --stream-max-length
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /health:
+    get:
+      summary: Unauthenticated health and sandbox status probe
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /stats:
+    get:
+      summary: JSON scan, cache, and memory statistics
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatsResponse'
+        '401':
+          description: Unauthorized
+
+  /metrics:
+    get:
+      summary: Prometheus text exposition metrics
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Prometheus metrics
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          description: Unauthorized
+
+  /reload:
+    post:
+      summary: Trigger atomic zero-downtime .scdb reload
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Reloaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reloaded:
+                    type: boolean
+                  db_version:
+                    type: string
+        '401':
+          description: Unauthorized

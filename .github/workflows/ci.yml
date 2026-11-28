@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Check clippy
+        run: cargo clippy --all-targets --locked -- -W clippy::all
+      - name: Build release binary
+        run: cargo build --release --locked --bin scour
+      - name: Smoke fuzz parsers (15s)
+        run: cargo run --profile fuzz --locked --bin fuzz_runner -- --secs 15 --threads 2
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build FROM scratch container image
+        run: docker build -f deploy/Dockerfile -t scour:ci .
+      - name: Verify image size and binary entrypoint
+        run: |
+          docker images scour:ci
+          docker run --rm scour:ci --help | head -n 5

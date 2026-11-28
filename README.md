@@ -32,10 +32,11 @@ Idle memory stays around **6–9 MiB RSS (<1 MiB anonymous RAM)** compared to ~1
 ## Features
 
 ### HTTP/1.1 API (TCP & Air-Gapped Unix Socket)
+Full OpenAPI 3.1 specification: [`docs/openapi.yaml`](docs/openapi.yaml).
 - `POST /scan` — accepts `multipart/form-data` uploads or raw binary bodies (including chunked transfer & `100-continue`). Returns structured JSON:
   - `clean`, `verdict`, `matches[]`, `detected_type`, `declared_mime`, `mime_mismatch`, `size`, `blake3`, `cached`, `scan_ms`, `entropy`
-  - `signals`: `macros`, `pdf_js`, `svg_script`, `encrypted`, `polyglot`, `external_rels`, `archive_entries`
-  - Per-request policy query overrides: `?allmatch=1`, `?policy=strict`, `?alert_macros=1`, `?alert_pdf_js=1`, `?alert_svg_script=1`, `?alert_polyglot=1`, `?alert_encrypted=1`, `?alert_mime_mismatch=1`
+  - `signals`: `macros`, `pdf_js`, `svg_script`, `encrypted`, `polyglot`, `external_rels`, `suspicious_lnk`, `signed` (PE Authenticode), `archive_entries`
+  - Per-request policy query overrides: `?allmatch=1`, `?policy=strict`, `?alert_macros=1`, `?alert_pdf_js=1`, `?alert_svg_script=1`, `?alert_polyglot=1`, `?alert_encrypted=1`, `?alert_lnk=1`, `?alert_mime_mismatch=1`
 - `GET /health` — unauthenticated health/readiness probe with DB version and active Landlock sandbox status
 - `GET /stats` — JSON scan, cache, and memory statistics
 - `GET /metrics` — Prometheus text exposition metrics (`scour_scans_total`, `scour_infected_total`, `scour_cache_*`, `scour_rss_bytes`)
@@ -48,11 +49,11 @@ Idle memory stays around **6–9 MiB RSS (<1 MiB anonymous RAM)** compared to ~1
 - **Threat-intel hash feeds:** import flat `.sha256`, `.md5`, `.sha1`, and MalwareBazaar `.csv` feeds
 
 ### Deep Pure-Rust Unpacking & Content Analysis (Zero C Dependencies)
-- **Archives:** ZIP (Deflate, Deflate64, BZip2, split-ZIP, OOXML + external `.rels`), **RAR4 (v2/v3) & RAR5** (Store + LZSS/Huffman + `.cdb` + encryption detection), **7-Zip (`.7z`)**, **ISO-9660 / Joliet (`.iso`)**, **macOS XAR / `.pkg`**, **Zstd (`.zst`)**, **MS-CAB (`.cab`)**, **CPIO** (newc/CRC/odc/bin-LE/BE), **SZDD** (LZSS), **BinHex 4.0 (`.hqx`)**, gzip, bzip2, xz/LZMA, tar, plus **polyglot / SFX trailing-ZIP**
-- **Executables & Installers:** **UPX** (PE & ELF: NRV2B/2D/2E/LZMA + x86 unfilter + PE rebuild), **NSIS** (solid & non-solid: LZMA/Deflate/BZip2), **embedded PE dropper** extraction, and **PE overlay** scanning
-- **Office:** OLE2 / CFBF + MS-OVBA VBA macro decompression + `\x01Ole10Native` embedded payloads + PowerPoint `ExOleObjStg` + RTF `\objdata` + OneNote (`.one` desktop & WebApp)
+- **Archives:** ZIP (Deflate, Deflate64, BZip2, split-ZIP, OOXML + external `.rels`), **RAR4 (v2/v3) & RAR5** (solid & non-solid Store + LZSS/Huffman + RAR5 Delta/E8/E8E9/ARM filters + `.cdb` + encryption detection), **7-Zip (`.7z`)**, **ISO-9660 / Joliet (`.iso`)**, **macOS XAR / `.pkg`**, **Zstd (`.zst`)**, **MS-CAB (`.cab`)**, **CPIO** (newc/CRC/odc/bin-LE/BE), **SZDD** (LZSS), **BinHex 4.0 (`.hqx`)**, gzip, bzip2, xz/LZMA, tar, plus **polyglot / SFX trailing-ZIP**
+- **Executables, Shortcuts & Installers:** **UPX** (PE & ELF: NRV2B/2D/2E/LZMA + x86 unfilter + PE rebuild), **NSIS** (solid & non-solid: LZMA/Deflate/BZip2), **Windows `.lnk` Shell Links** (command/arg extraction + LOLBin detection), **embedded PE dropper** extraction, **PE Authenticode** presence signal, and **PE overlay** scanning
+- **Office & MSI:** OLE2 / CFBF + MS-OVBA VBA macro decompression + `\x01Ole10Native` embedded payloads + **`.msi` embedded CAB** extraction + PowerPoint `ExOleObjStg` + RTF `\objdata` + OneNote (`.one` desktop & WebApp)
 - **Email:** smuggling-hardened MIME (`multipart/*`, RFC-822 comments, RFC-2231 continuations, unquoted/escaped boundary variants, base64, quoted-printable, uuencode, **MS-TNEF `winmail.dat`**, nested `message/rfc822`)
-- **PDF:** empty-password RC4/AES-128/**AES-256 (`R=5`)** decryption, `/ObjStm` unpacking, `/JS`/`/JavaScript`/`/Launch` extraction, `/FlateDecode`/`/ASCIIHexDecode`/`/ASCII85Decode`/`/LZWDecode`
+- **PDF:** empty-password RC4/AES-128/**AES-256 (`R=5` & PDF 2.0 `R=6`)** decryption, `/ObjStm` unpacking, `/JS`/`/JavaScript`/`/Launch` extraction, `/FlateDecode`/`/ASCIIHexDecode`/`/ASCII85Decode`/`/LZWDecode`
 - **Web & Scripts:** HTML normalization, generic `data:<mime>;base64,...` URI extraction, SVG `<script>`/event detection, and HTML smuggling `atob()` / PHP `base64_decode`/`gzinflate` / PowerShell `-enc` deobfuscation
 
 ### Optional Stateless `clamd` Adapter
@@ -71,6 +72,7 @@ Enable `--clamd-socket` and/or `--clamd-tcp` for zero-code drop-in integration w
   - **Tier 1 Standard:** `deploy/docker-compose.tier1-standard.yml`
   - **Tier 2 Strict Seccomp + `--internal` network:** `deploy/seccomp-scour.json` + `deploy/docker-compose.tier2-strict.yml`
   - **Tier 3 Air-Gapped (`--network=none`, 64 MiB RAM, full JSON HTTP over Unix socket):** `deploy/docker-compose.tier3-airgap.yml`
+  - **Turnkey signature updater sidecar:** `deploy/docker-compose.updater.yml` + `deploy/update-sigs.sh` (keeps `freshclam` + `scour compile` separate from the zero-egress scanner)
 
 ## Usage
 
@@ -109,6 +111,20 @@ scour scan --db sigs.scdb [--threads N] [--allmatch] [--alert-macros] FILE_OR_DI
 - **64-bit word-blocked 3-bit Bloom filters:** 4-byte anchor tables test 3 bits inside a single `u64` (~0.07% FPR) with 4× unrolled scanning and nocase anchors folded directly in.
 - **Fixed-offset fast path (`SEC_FIXED`):** ~52,500 narrow fixed-offset triggers scan ~1 KB instead of the whole file.
 - **Streaming `.scdb` compiler:** writes large sections directly to disk and drops them immediately (~573 MB peak RAM).
+- **Deterministic anchor cost model (`src/model.bin`):** `src/model.bin` is a plain 64 KiB 2-byte/trigram frequency lookup table used at compile time to pick the rarest 4-byte trigger anchors. It contains no executable code or opaque ML weights and can be regenerated deterministically with `cargo run --bin gen_model`.
+
+## Fuzzing
+
+`scour` ships both a stable-Rust multi-threaded mutation fuzzer and `cargo-fuzz` targets (`fuzz/`):
+
+```sh
+# Stable Rust (zero extra tools):
+cargo run --profile fuzz --bin fuzz_runner -- --secs 30 --threads 4 /path/to/seed_corpus
+
+# Nightly libFuzzer / OSS-Fuzz:
+cargo +nightly fuzz run fuzz_parsers
+cargo +nightly fuzz run fuzz_scanner
+```
 
 ## Development Transparency, Upstream Compatibility & Security
 

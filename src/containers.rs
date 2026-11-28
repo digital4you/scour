@@ -22,7 +22,8 @@ pub struct ExtractedItem {
     pub encrypted: bool,
 }
 
-/// Result of extracting a 7z archive under strict size/count caps.
+/// Result of extracting an archive under strict size/count caps.
+#[derive(Default)]
 pub struct ArchiveExtract {
     pub items: Vec<ExtractedItem>,
     pub encrypted_seen: bool,
@@ -958,6 +959,90 @@ pub fn extract_zip_bzip2_entries(data: &[u8], max_one: usize, max_total: usize) 
         if !buf.is_empty() && buf.len() <= budget {
             total += buf.len();
             out.push(buf);
+        }
+    }
+    out
+}
+
+/// Extract files from a macOS XAR / `.pkg` archive (`xar!` magic, big-endian header + zlib XML TOC).
+pub fn extract_xar(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
+    let mut out = Vec::new();
+    if data.len() < 28 || &data[..4] != b"xar!" {
+        return out;
+    }
+    let hdr_sz = u16::from_be_bytes([data[4], data[5]]) as usize;
+    let toc_comp = u64::from_be_bytes([data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15]]) as usize;
+    let toc_uncomp = u64::from_be_bytes([data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23]]) as usize;
+    if hdr_sz < 28 || toc_comp == 0 || toc_uncomp == 0 || toc_uncomp > (4 << 20) {
+        return out;
+    }
+    let Some(heap_start) = hdr_sz.checked_add(toc_comp) else { return out };
+    if heap_start > data.len() {
+        return out;
+    }
+    let mut toc_buf = Vec::new();
+    let dec = flate2::read::ZlibDecoder::new(&data[hdr_sz..heap_start]);
+    if dec.take((4 << 20) as u64).read_to_end(&mut toc_buf).is_err() {
+        return out;
+    }
+    let toc = String::from_utf8_lossy(&toc_buf);
+
+    fn tag_val<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let s = xml.find(&open)? + open.len();
+        let e = xml[s..].find(&close)?;
+        Some(xml[s..s + e].trim())
+    }
+
+    let mut total = 0usize;
+    let mut pos = 0usize;
+    let cap_files = max_files.min(MAX_ITEMS);
+    while out.len() < cap_files && total < max_total {
+        let Some(rel) = toc[pos..].find("<file") else { break };
+        let fstart = pos + rel;
+        let Some(fend_rel) = toc[fstart..].find("</file>") else { break };
+        let fblock = &toc[fstart..fstart + fend_rel];
+        pos = fstart + fend_rel + 7;
+
+        let Some(dstart) = fblock.find("<data>") else { continue };
+        let Some(dend) = fblock[dstart..].find("</data>") else { continue };
+        let dblock = &fblock[dstart..dstart + dend];
+
+        let name = tag_val(fblock, "name").unwrap_or("").to_string();
+        let Some(off) = tag_val(dblock, "offset").and_then(|s| s.parse::<usize>().ok()) else { continue };
+        let Some(len) = tag_val(dblock, "length").and_then(|s| s.parse::<usize>().ok()) else { continue };
+        if len == 0 { continue; }
+        let Some(s_off) = heap_start.checked_add(off) else { continue };
+        let Some(e_off) = s_off.checked_add(len) else { continue };
+        if e_off > data.len() { continue; }
+
+        let budget = max_one.min(max_total.saturating_sub(total));
+        if budget == 0 { break; }
+        let raw = &data[s_off..e_off];
+        let payload = if dblock.contains("application/x-gzip") {
+            let mut v = Vec::new();
+            let zd = flate2::read::ZlibDecoder::new(raw);
+            let _ = zd.take(budget as u64).read_to_end(&mut v);
+            v
+        } else if dblock.contains("application/x-bzip2") {
+            let mut v = Vec::new();
+            let _ = bzip2_rs::DecoderReader::new(raw).take(budget as u64).read_to_end(&mut v);
+            v
+        } else if raw.len() <= budget {
+            raw.to_vec()
+        } else {
+            continue;
+        };
+        if !payload.is_empty() {
+            total += payload.len();
+            out.push(ExtractedItem {
+                name,
+                data: payload,
+                compressed_size: len as u64,
+                crc32: None,
+                encrypted: false,
+            });
         }
     }
     out

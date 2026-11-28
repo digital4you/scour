@@ -32,11 +32,11 @@ Use **GitHub Private Vulnerability Reporting** (*Security -> Advisories -> Repor
 - **Parser & engine safety:** panics, aborts, integer overflows, infinite loops, ReDoS, zip/decompression bombs, or unbounded memory/CPU usage on crafted inputs (files, archives, Office docs, PDFs, emails, images, `.scdb` files, or signature files).
 - **Server & API security:** HTTP/1.1 request smuggling, API-key authentication bypass, timing side channels, or DoS against `scour serve`.
 - **Containment failures:** bypasses of the in-process Linux Landlock self-sandbox, seccomp profile, or `O_NOFOLLOW`/FIFO/TOCTOU protections.
-- **Detection bypasses in supported parsers:** crafted inputs that evade extraction in formats `scour` explicitly supports (ZIP, 7z, ISO, Zstd, CAB, CPIO, TNEF, SZDD, BinHex, OLE2/VBA, RTF, OneNote, PDF, MIME, HTML/SVG/script deobfuscation).
+- **Detection bypasses in supported parsers:** crafted inputs that evade extraction in formats `scour` explicitly supports (ZIP, RAR4/RAR5, 7z, ISO, XAR, Zstd, CAB, CPIO, TNEF, SZDD, BinHex, UPX, NSIS, OLE2/VBA, RTF, OneNote, PDF, MIME, HTML/SVG/script deobfuscation).
 
 ### Out of Scope
 - **Upstream signature gaps:** missed malware due to missing or outdated ClamAV®, YARA, or threat-intel signatures.
-- **Intentionally unsupported formats:** `bytecode.cvd`, legacy executable packers (UPX, NSIS, ASPack, InstallShield, AutoIt, etc.), RAR, ARJ, CHM, Symbian SIS, phishing URL/cert DBs (`.pdb`/`.wdb`/`.crb`), and the 5 PCRE2-only `\K`/verb rules.
+- **Intentionally unsupported formats:** `bytecode.cvd`, legacy executable packers beyond UPX/NSIS (ASPack, FSG, MEW, InstallShield, AutoIt, etc.), ARJ, CHM, Symbian SIS, phishing URL/cert DBs (`.pdb`/`.wdb`/`.crb`), and the 5 PCRE2-only `\K`/verb rules.
 - **Insecure operator configurations:** running with `--sandbox=off`, exposing `--http` to untrusted networks without `--api-key` or TLS termination, or compiling untrusted signature databases on the public internet.
 
 ## Hardened Deployment Recommendations

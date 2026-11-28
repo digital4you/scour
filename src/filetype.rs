@@ -33,6 +33,8 @@ pub enum Archive {
     Tnef,
     Szdd,
     BinHex,
+    Rar,
+    Xar,
 }
 
 pub fn archive(b: &[u8]) -> Option<Archive> {
@@ -44,6 +46,10 @@ pub fn archive(b: &[u8]) -> Option<Archive> {
         Some(Archive::Zip)
     } else if b.starts_with(b"7z\xBC\xAF\x27\x1C") {
         Some(Archive::SevenZ)
+    } else if crate::rar::is_rar(b) {
+        Some(Archive::Rar)
+    } else if b.starts_with(b"xar!") && b.len() >= 28 {
+        Some(Archive::Xar)
     } else if b.starts_with(&[0x1f, 0x8b]) {
         Some(Archive::Gzip)
     } else if b.starts_with(b"BZh") && b.len() >= 10 && (b'1'..=b'9').contains(&b[3]) {
@@ -77,6 +83,8 @@ pub fn detected_label(b: &[u8], kind: Kind) -> &'static str {
         return match a {
             Archive::Zip => "zip",
             Archive::SevenZ => "7z",
+            Archive::Rar => "rar",
+            Archive::Xar => "xar",
             Archive::Gzip => "gzip",
             Archive::Bzip2 => "bzip2",
             Archive::Xz => "xz",

@@ -12,8 +12,10 @@ pub mod mime;
 pub mod ole2;
 pub mod pattern;
 pub mod pdf;
+pub mod rar;
 pub mod sandbox;
 pub mod server;
+pub mod unpack;
 pub mod yara;
 #[cfg(test)]
 mod tests;
@@ -76,7 +78,11 @@ pub mod fuzzing {
         let _ = containers::extract_zip_bzip2_entries(data, FUZZ_ONE, FUZZ_TOT);
         let _ = containers::extract_7z(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_iso9660(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
+        let _ = containers::extract_xar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_zstd(data, FUZZ_ONE);
+        let _ = crate::rar::extract_rar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
+        let _ = crate::unpack::extract_upx(data, FUZZ_ONE);
+        let _ = crate::unpack::extract_nsis(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_rtf_objects(data, FUZZ_ONE, FUZZ_TOT);
         let _ = containers::extract_onenote_files(data, FUZZ_ONE, FUZZ_TOT);
         let _ = containers::find_trailing_zip(data);

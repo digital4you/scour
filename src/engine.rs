@@ -477,7 +477,29 @@ impl<'a> Scanner<'a> {
                 }
             }
 
-            // PE trailing overlay scanning (NSIS / AutoIt / PyInstaller / appended payloads)
+            // PE & ELF UPX unpacking + NSIS installer unpacking + PE trailing overlay scanning
+            if !self.done() && matches!(kind, Kind::Pe | Kind::Elf) {
+                let max_upx = self.room().min(32 << 20) as usize;
+                for unpacked in crate::unpack::extract_upx(data, max_upx) {
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.scan_obj(&unpacked, depth + 1, if kind == Kind::Pe { CONT_MSEXE } else { CONT_OTHER });
+                }
+            }
+            if !self.done() && kind == Kind::Pe && crate::unpack::is_nsis(data) {
+                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+                let max_tot = self.room().min(usize::MAX as u64) as usize;
+                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+                for item in crate::unpack::extract_nsis(data, max_one, max_tot, rem_files) {
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.scan_obj(&item, depth + 1, CONT_MSEXE);
+                }
+            }
+            if !self.done() && kind == Kind::Pe {
+                for emb_pe in crate::unpack::extract_embedded_pe(data) {
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.scan_obj(emb_pe, depth + 1, CONT_MSEXE);
+                }
+            }
             if !self.done() && kind == Kind::Pe {
                 if let Some(ref exe) = obj.exe {
                     if let Some(overlay) = crate::containers::pe_overlay(data, exe) {
@@ -619,6 +641,41 @@ impl<'a> Scanner<'a> {
                     }
                     if self.done() || self.scanned_files >= self.limits.max_files { break; }
                     self.scan_obj(&it.data, depth + 1, CONT_CAB);
+                }
+            }
+            Archive::Rar => {
+                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+                let max_tot = self.room().min(usize::MAX as u64) as usize;
+                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+                let ext = crate::rar::extract_rar(data, max_one, max_tot, rem_files);
+                if ext.encrypted_seen {
+                    self.signals.is_encrypted = true;
+                    if self.limits.alert_encrypted && self.record_heuristic("Heuristics.Encrypted.RAR") { return; }
+                }
+                let mut cdb_hits = Vec::new();
+                for (idx, it) in ext.items.into_iter().enumerate() {
+                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                    if self.db.has_cdbs() {
+                        cdb_hits.clear();
+                        self.db.match_cdb(CONT_RAR, data.len() as u64, &it.name, it.compressed_size, it.data.len() as u64, it.encrypted, (idx + 1) as u32, it.crc32, &mut cdb_hits);
+                        for noff in &cdb_hits {
+                            if self.record_heuristic(self.db.name(*noff)) { return; }
+                        }
+                    }
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    if !it.data.is_empty() {
+                        self.scan_obj(&it.data, depth + 1, CONT_RAR);
+                    }
+                }
+            }
+            Archive::Xar => {
+                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+                let max_tot = self.room().min(usize::MAX as u64) as usize;
+                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+                for it in crate::containers::extract_xar(data, max_one, max_tot, rem_files) {
+                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.scan_obj(&it.data, depth + 1, CONT_OTHER);
                 }
             }
             Archive::SevenZ => {

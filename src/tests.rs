@@ -674,3 +674,75 @@ fn test_fuzz_regressions() {
     let (rules, skipped) = crate::yara::parse_yara_file(bad_yara);
     assert!(rules.is_empty() && skipped >= 1);
 }
+
+#[test]
+fn test_rar_xar_and_pdf_aes256() {
+    let (dir, db) = compile_sig_files(
+        "rar_xar",
+        &[("t.ndb", "Test.Payload:0:*:5041594c4f41445f484954\n")], // "PAYLOAD_HIT"
+    );
+    let lim = Limits::default();
+
+    // 1. RAR4 Store archive containing "PAYLOAD_HIT"
+    let payload = b"hello PAYLOAD_HIT world";
+    let fname = b"evil.txt";
+    let mut rar = Vec::new();
+    rar.extend_from_slice(b"Rar!\x1A\x07\x00");
+    // Main header (type 0x73, size 13)
+    rar.extend_from_slice(&[0x00, 0x00, 0x73, 0x00, 0x00, 13, 0x00, 0, 0, 0, 0, 0, 0]);
+    // File header (type 0x74, size = 32 + fname.len(), method = 0x30 Store)
+    let hsize = (32 + fname.len()) as u16;
+    rar.extend_from_slice(&[0x00, 0x00, 0x74, 0x00, 0x80]);
+    rar.extend_from_slice(&hsize.to_le_bytes());
+    rar.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // pack_sz
+    rar.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // unp_sz
+    rar.push(2); // host_os
+    rar.extend_from_slice(&0u32.to_le_bytes()); // crc
+    rar.extend_from_slice(&0u32.to_le_bytes()); // ftime
+    rar.push(29); // unp_ver
+    rar.push(0x30); // Store
+    rar.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+    rar.extend_from_slice(&0u32.to_le_bytes()); // attr
+    rar.extend_from_slice(fname);
+    rar.extend_from_slice(payload);
+    assert_eq!(Scanner::new(&db, &lim).scan(&rar), Some("Test.Payload".into()));
+
+    // 2. Encrypted RAR5 archive flags `signals.is_encrypted`
+    let mut enc_rar5 = Vec::new();
+    enc_rar5.extend_from_slice(b"Rar!\x1A\x07\x01\x00");
+    enc_rar5.extend_from_slice(&[0, 0, 0, 0, 4, 4, 0, 0, 0]); // CRC + hdr_sz=4 + htype=4 (Encryption)
+    let mut enc_lim = lim.clone();
+    enc_lim.alert_encrypted = true;
+    let rep = Scanner::new(&db, &enc_lim).scan_report(&enc_rar5, false);
+    assert!(rep.signals.is_encrypted);
+    assert_eq!(rep.matches, vec!["Heuristics.Encrypted.RAR"]);
+
+    // 3. macOS XAR archive containing compressed PAYLOAD_HIT
+    let mut z_pay = Vec::new();
+    {
+        let mut enc = ZlibEncoder::new(&mut z_pay, Compression::default());
+        enc.write_all(payload).unwrap();
+    }
+    let toc_xml = format!(
+        "<xar><toc><file><name>Payload</name><data><offset>0</offset><length>{}</length><size>{}</size><encoding style=\"application/x-gzip\"/></data></file></toc></xar>",
+        z_pay.len(),
+        payload.len()
+    );
+    let mut z_toc = Vec::new();
+    {
+        let mut enc = ZlibEncoder::new(&mut z_toc, Compression::default());
+        enc.write_all(toc_xml.as_bytes()).unwrap();
+    }
+    let mut xar = Vec::new();
+    xar.extend_from_slice(b"xar!");
+    xar.extend_from_slice(&28u16.to_be_bytes());
+    xar.extend_from_slice(&1u16.to_be_bytes());
+    xar.extend_from_slice(&(z_toc.len() as u64).to_be_bytes());
+    xar.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes());
+    xar.extend_from_slice(&1u32.to_be_bytes());
+    xar.extend_from_slice(&z_toc);
+    xar.extend_from_slice(&z_pay);
+    assert_eq!(Scanner::new(&db, &lim).scan(&xar), Some("Test.Payload".into()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -23,7 +23,7 @@ Idle memory stays around **6–9 MiB RSS (<1 MiB anonymous RAM)** compared to ~1
 | 1,505 clean system files (72.8 MiB: ELF/HTML/TXT/PDF/PNG/Py/tar.gz) | – | **1.48 s (48.8 MiB/s, 0 FPs)** |
 | Apache Tika 367 real Office docs (56.9 MiB) | 122.7 s (2 timeouts) | **2.77 s (44× faster, 0 FPs)** |
 | CPython 65 real `.eml` emails | 2.35 s | **0.05 s (0 FPs)** |
-| Official `clamav_hdb_scanfiles` unpacker suite (89 files) | 65 / 89 (847 ms) | **60 / 89 (16.9 ms, 50× faster; +16 MIME bypasses `clamd` missed)** |
+| Official `clamav_hdb_scanfiles` unpacker suite (89 files) | 65 / 89 (555 ms) | **66 / 89 (9.8 ms, 56× faster; +18 RAR/MIME `clamd` missed)** |
 | Differential parity (1,334 real-sig samples vs `clamd 1.5.4`) | 1,257 confirmed | **1,257 / 1,257 (100.00%)** in 0.26 s |
 | Official signatures loaded | 100% | **99.9998%** (+133 `.cdb` rules; only 8 body/LDB rules skipped out of 3.63M) |
 | Compile time / peak RAM (`VmHWM`) | – | **19.0 s / 573 MB** |
@@ -48,10 +48,11 @@ Idle memory stays around **6–9 MiB RSS (<1 MiB anonymous RAM)** compared to ~1
 - **Threat-intel hash feeds:** import flat `.sha256`, `.md5`, `.sha1`, and MalwareBazaar `.csv` feeds
 
 ### Deep Pure-Rust Unpacking & Content Analysis (Zero C Dependencies)
-- **Archives:** ZIP (Deflate, Deflate64, BZip2, split-ZIP, OOXML + external `.rels`), **7-Zip (`.7z`)**, **ISO-9660 / Joliet (`.iso`)**, **Zstd (`.zst`)**, **MS-CAB (`.cab`)**, **CPIO** (newc/CRC/odc/bin-LE/BE), **SZDD** (LZSS), **BinHex 4.0 (`.hqx`)**, gzip, bzip2, xz/LZMA, tar, plus **polyglot / SFX trailing-ZIP** and **PE overlay** extraction
+- **Archives:** ZIP (Deflate, Deflate64, BZip2, split-ZIP, OOXML + external `.rels`), **RAR4 (v2/v3) & RAR5** (Store + LZSS/Huffman + `.cdb` + encryption detection), **7-Zip (`.7z`)**, **ISO-9660 / Joliet (`.iso`)**, **macOS XAR / `.pkg`**, **Zstd (`.zst`)**, **MS-CAB (`.cab`)**, **CPIO** (newc/CRC/odc/bin-LE/BE), **SZDD** (LZSS), **BinHex 4.0 (`.hqx`)**, gzip, bzip2, xz/LZMA, tar, plus **polyglot / SFX trailing-ZIP**
+- **Executables & Installers:** **UPX** (PE & ELF: NRV2B/2D/2E/LZMA + x86 unfilter + PE rebuild), **NSIS** (solid & non-solid: LZMA/Deflate/BZip2), **embedded PE dropper** extraction, and **PE overlay** scanning
 - **Office:** OLE2 / CFBF + MS-OVBA VBA macro decompression + `\x01Ole10Native` embedded payloads + PowerPoint `ExOleObjStg` + RTF `\objdata` + OneNote (`.one` desktop & WebApp)
 - **Email:** smuggling-hardened MIME (`multipart/*`, RFC-822 comments, RFC-2231 continuations, unquoted/escaped boundary variants, base64, quoted-printable, uuencode, **MS-TNEF `winmail.dat`**, nested `message/rfc822`)
-- **PDF:** empty-password RC4/AES-128 decryption, `/ObjStm` unpacking, `/JS`/`/JavaScript`/`/Launch` extraction, `/FlateDecode`/`/ASCIIHexDecode`/`/ASCII85Decode`/`/LZWDecode`
+- **PDF:** empty-password RC4/AES-128/**AES-256 (`R=5`)** decryption, `/ObjStm` unpacking, `/JS`/`/JavaScript`/`/Launch` extraction, `/FlateDecode`/`/ASCIIHexDecode`/`/ASCII85Decode`/`/LZWDecode`
 - **Web & Scripts:** HTML normalization, generic `data:<mime>;base64,...` URI extraction, SVG `<script>`/event detection, and HTML smuggling `atob()` / PHP `base64_decode`/`gzinflate` / PowerShell `-enc` deobfuscation
 
 ### Optional Stateless `clamd` Adapter
@@ -59,7 +60,7 @@ Enable `--clamd-socket` and/or `--clamd-tcp` for zero-code drop-in integration w
 
 ### Intentionally Out of Scope
 - ClamAV `bytecode.cvd`
-- Legacy PE executable packers (UPX/NSIS/ASPack/InstallShield/AutoIt), RAR, ARJ, CHM, Symbian SIS
+- Legacy PE executable packers beyond UPX/NSIS (ASPack/FSG/MEW/InstallShield/AutoIt/etc.), ARJ, CHM, Symbian SIS
 - Phishing URL/cert DBs (`.pdb`, `.wdb`, `.crb`) and 5 PCRE2-only `\K`/verb rules
 
 ## Security & Sandboxing

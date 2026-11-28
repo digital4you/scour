@@ -3,8 +3,9 @@
 //! /ASCII85Decode, /LZWDecode, chained filter arrays), and `/JS` extraction.
 
 use aes::cipher::{BlockDecrypt, KeyInit};
-use aes::Aes128;
+use aes::{Aes128, Aes256};
 use md5::{Digest, Md5};
+use sha2::Sha256;
 use std::io::Read;
 
 const MAX_PDF_STREAMS: usize = 512;
@@ -241,51 +242,94 @@ fn parse_obj_header(dict: &[u8]) -> Option<(u32, u16)> {
     Some((obj_num, gen_num))
 }
 
+enum PdfCipher {
+    Rc4,
+    Aes128,
+    Aes256,
+}
+
 struct PdfCrypt {
     file_key: Vec<u8>,
-    aes128: bool,
+    cipher: PdfCipher,
+}
+
+fn aes256_cbc_decrypt(key: &[u8], iv: &[u8; 16], ct: &[u8], strip_pad: bool) -> Option<Vec<u8>> {
+    if ct.is_empty() || ct.len() % 16 != 0 {
+        return None;
+    }
+    let cipher = Aes256::new_from_slice(key).ok()?;
+    let mut out = Vec::with_capacity(ct.len());
+    let mut prev = *iv;
+    for blk in ct.chunks_exact(16) {
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(blk);
+        let mut block = aes::Block::from(arr);
+        cipher.decrypt_block(&mut block);
+        for j in 0..16 {
+            out.push(block[j] ^ prev[j]);
+        }
+        prev.copy_from_slice(blk);
+    }
+    if strip_pad {
+        if let Some(&pad) = out.last() {
+            if (1..=16).contains(&pad) && out.len() >= pad as usize {
+                let n = out.len() - pad as usize;
+                out.truncate(n);
+            }
+        }
+    }
+    Some(out)
 }
 
 impl PdfCrypt {
     fn decrypt_stream(&self, raw: &[u8], obj_num: u32, gen_num: u16) -> Option<Vec<u8>> {
+        if matches!(self.cipher, PdfCipher::Aes256) {
+            if raw.len() < 32 || raw.len() % 16 != 0 {
+                return None;
+            }
+            let iv: [u8; 16] = raw[..16].try_into().ok()?;
+            return aes256_cbc_decrypt(&self.file_key, &iv, &raw[16..], true);
+        }
         let mut h = Md5::new();
         h.update(&self.file_key);
         h.update(&obj_num.to_le_bytes()[..3]);
         h.update(&gen_num.to_le_bytes()[..2]);
-        if self.aes128 {
+        if matches!(self.cipher, PdfCipher::Aes128) {
             h.update(b"sAlT");
         }
         let digest = h.finalize();
         let klen = (self.file_key.len() + 5).min(16);
         let obj_key = &digest[..klen];
-        if self.aes128 {
-            if raw.len() < 32 || raw.len() % 16 != 0 {
-                return None;
-            }
-            let iv = &raw[..16];
-            let cipher = Aes128::new_from_slice(obj_key).ok()?;
-            let mut out = Vec::with_capacity(raw.len() - 16);
-            let mut prev = [0u8; 16];
-            prev.copy_from_slice(iv);
-            for blk in raw[16..].chunks_exact(16) {
-                let mut arr = [0u8; 16];
-                arr.copy_from_slice(blk);
-                let mut block = aes::Block::from(arr);
-                cipher.decrypt_block(&mut block);
-                for j in 0..16 {
-                    out.push(block[j] ^ prev[j]);
+        match self.cipher {
+            PdfCipher::Aes128 => {
+                if raw.len() < 32 || raw.len() % 16 != 0 {
+                    return None;
                 }
-                prev.copy_from_slice(blk);
-            }
-            if let Some(&pad) = out.last() {
-                if (1..=16).contains(&pad) && out.len() >= pad as usize {
-                    let n = out.len() - pad as usize;
-                    out.truncate(n);
+                let iv = &raw[..16];
+                let cipher = Aes128::new_from_slice(obj_key).ok()?;
+                let mut out = Vec::with_capacity(raw.len() - 16);
+                let mut prev = [0u8; 16];
+                prev.copy_from_slice(iv);
+                for blk in raw[16..].chunks_exact(16) {
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(blk);
+                    let mut block = aes::Block::from(arr);
+                    cipher.decrypt_block(&mut block);
+                    for j in 0..16 {
+                        out.push(block[j] ^ prev[j]);
+                    }
+                    prev.copy_from_slice(blk);
                 }
+                if let Some(&pad) = out.last() {
+                    if (1..=16).contains(&pad) && out.len() >= pad as usize {
+                        let n = out.len() - pad as usize;
+                        out.truncate(n);
+                    }
+                }
+                Some(out)
             }
-            Some(out)
-        } else {
-            Some(rc4(obj_key, raw))
+            PdfCipher::Rc4 => Some(rc4(obj_key, raw)),
+            PdfCipher::Aes256 => unreachable!(),
         }
     }
 }
@@ -350,6 +394,21 @@ fn parse_pdf_encrypt_empty_pw(data: &[u8]) -> Option<PdfCrypt> {
     };
 
     let rev = parse_int(b"/R")?;
+    if rev == 5 {
+        // PDF 1.7 ExtensionLevel 3 (V=5, R=5) AES-256 with empty user password `""`
+        let u_val = parse_bytes(edict, b"/U")?;
+        let ue_val = parse_bytes(edict, b"/UE")?;
+        if u_val.len() >= 48 && ue_val.len() >= 32 {
+            let check = Sha256::digest(&u_val[32..40]);
+            if check.as_slice() == &u_val[..32] {
+                let kek = Sha256::digest(&u_val[40..48]);
+                if let Some(fk) = aes256_cbc_decrypt(kek.as_slice(), &[0u8; 16], &ue_val[..32], false) {
+                    return Some(PdfCrypt { file_key: fk, cipher: PdfCipher::Aes256 });
+                }
+            }
+        }
+        return None;
+    }
     if !(2..=4).contains(&rev) {
         return None;
     }
@@ -401,7 +460,10 @@ fn parse_pdf_encrypt_empty_pw(data: &[u8]) -> Option<PdfCrypt> {
         }
         cur.len() >= 16 && cur[..16] == u_val[..16]
     };
-    ok.then_some(PdfCrypt { file_key, aes128 })
+    ok.then_some(PdfCrypt {
+        file_key,
+        cipher: if aes128 { PdfCipher::Aes128 } else { PdfCipher::Rc4 },
+    })
 }
 
 fn parse_filters(dict: &[u8]) -> Vec<Filter> {

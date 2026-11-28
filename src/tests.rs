@@ -825,4 +825,12 @@ fn test_fuzz_regressions_elf_overflow_and_corrupt_7z() {
     // 3. OneNote WebApp tag (`\x15\x12\x00\x44`) at EOF must not panic slicing 3-byte length header
     let eof_one = b"AAA\x15\x12\x00\x44";
     assert!(crate::containers::extract_onenote_files(eof_one, 512 << 10, 2 << 20).is_empty());
+
+    // 4. Self-referencing Fat Mach-O (`slice_off = 0`) must not infinitely recurse / stack-overflow
+    let mut fat_loop = vec![0u8; 32];
+    fat_loop[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    fat_loop[4..8].copy_from_slice(&1u32.to_be_bytes());   // nfat = 1
+    fat_loop[16..20].copy_from_slice(&0u32.to_be_bytes());  // slice_off = 0 (self!)
+    fat_loop[20..24].copy_from_slice(&32u32.to_be_bytes()); // slice_sz = 32
+    assert!(crate::filetype::macho_info(&fat_loop).is_none());
 }

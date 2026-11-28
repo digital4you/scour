@@ -476,8 +476,7 @@ pub fn macho_info(b: &[u8]) -> Option<ExeInfo> {
     if b.len() < 28 {
         return None;
     }
-    let m_le = rd32(b, 0)?;
-    // Fat binary (`0xCAFEBABE` big-endian): parse first architecture slice
+    // Fat binary (`0xCAFEBABE` big-endian): parse first architecture slice (non-recursive!)
     if b.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) {
         let nfat = rd32_be(b, 4)?;
         if nfat == 0 || nfat >= 45 {
@@ -485,8 +484,11 @@ pub fn macho_info(b: &[u8]) -> Option<ExeInfo> {
         }
         let slice_off = rd32_be(b, 16)? as usize;
         let slice_sz = rd32_be(b, 20)? as usize;
+        if slice_off < 28 {
+            return None;
+        }
         let sub = b.get(slice_off..slice_off.checked_add(slice_sz)?)?;
-        let mut info = macho_info(sub)?;
+        let mut info = macho_single_info(sub)?;
         if let Some(ep) = &mut info.ep {
             *ep = ep.saturating_add(slice_off as u64);
         }
@@ -495,6 +497,14 @@ pub fn macho_info(b: &[u8]) -> Option<ExeInfo> {
         }
         return Some(info);
     }
+    macho_single_info(b)
+}
+
+fn macho_single_info(b: &[u8]) -> Option<ExeInfo> {
+    if b.len() < 28 {
+        return None;
+    }
+    let m_le = rd32(b, 0)?;
 
     let (is64, le) = match m_le {
         0xFEEDFACE => (false, true),

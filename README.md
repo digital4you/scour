@@ -121,7 +121,7 @@ scour scan --db sigs.scdb [--threads N] [--allmatch] [--alert-macros] FILE_OR_DI
 
 ## Fuzzing
 
-`scour` ships both a stable-Rust multi-threaded mutation fuzzer (`fuzz_runner`) and **12 focused `cargo-fuzz` / LLVM `libFuzzer` targets** (`fuzz/fuzz_targets/`: `fuzz_scanner`, `fuzz_http`, `fuzz_sigs`, `fuzz_archives`, `fuzz_rar`, `fuzz_upx`, `fuzz_nsis`, `fuzz_pdf`, `fuzz_ole2`, `fuzz_mime`, `fuzz_docs`, `fuzz_img`, plus the combined `fuzz_parsers`) compiled with `[profile.fuzz]` (`overflow-checks = true`). Prior to `v0.1.0`, all 12 targets completed a **48-CPU-hour (~746M executions)** distributed ASan fuzzing campaign.
+`scour` ships both a stable-Rust multi-threaded mutation fuzzer (`fuzz_runner`), **12 focused `cargo-fuzz` / LLVM `libFuzzer` targets** (`fuzz/fuzz_targets/`: `fuzz_scanner`, `fuzz_http`, `fuzz_sigs`, `fuzz_archives`, `fuzz_rar`, `fuzz_upx`, `fuzz_nsis`, `fuzz_pdf`, `fuzz_ole2`, `fuzz_mime`, `fuzz_docs`, `fuzz_img`, plus the combined `fuzz_parsers`) compiled with `overflow-checks = true`, and **ClusterFuzzLite** continuous PR + nightly fuzzing (`.clusterfuzzlite/` + `.github/workflows/cflite_*.yml`). Prior to `v0.1.0`, all 12 targets completed a **48-CPU-hour (~746M executions)** distributed ASan fuzzing campaign.
 
 ```sh
 # Stable Rust (zero extra tools):

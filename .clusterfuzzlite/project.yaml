@@ -1,0 +1,8 @@
+homepage: "https://github.com/digital4you/scour"
+main_repo: "https://github.com/digital4you/scour.git"
+language: rust
+primary_contact: "lukas.zbinden@digital4you.ch"
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address

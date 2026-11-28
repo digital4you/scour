@@ -13,6 +13,9 @@ libfuzzer-sys = "0.4"
 [dependencies.scour]
 path = ".."
 
+[profile.release]
+overflow-checks = true
+
 [[bin]]
 name = "fuzz_parsers"
 path = "fuzz_targets/fuzz_parsers.rs"

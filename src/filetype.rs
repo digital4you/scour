@@ -312,33 +312,33 @@ pub struct ExeInfo {
 }
 
 fn rd16(b: &[u8], o: usize) -> Option<u16> {
-    b.get(o..o + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap()))
+    b.get(o..o.checked_add(2)?).map(|s| u16::from_le_bytes(s.try_into().unwrap()))
 }
 fn rd32(b: &[u8], o: usize) -> Option<u32> {
-    b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    b.get(o..o.checked_add(4)?).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
 }
 fn rd64(b: &[u8], o: usize) -> Option<u64> {
-    b.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+    b.get(o..o.checked_add(8)?).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 fn rd16_be(b: &[u8], o: usize) -> Option<u16> {
-    b.get(o..o + 2).map(|s| u16::from_be_bytes(s.try_into().unwrap()))
+    b.get(o..o.checked_add(2)?).map(|s| u16::from_be_bytes(s.try_into().unwrap()))
 }
 fn rd32_be(b: &[u8], o: usize) -> Option<u32> {
-    b.get(o..o + 4).map(|s| u32::from_be_bytes(s.try_into().unwrap()))
+    b.get(o..o.checked_add(4)?).map(|s| u32::from_be_bytes(s.try_into().unwrap()))
 }
 fn rd64_be(b: &[u8], o: usize) -> Option<u64> {
-    b.get(o..o + 8).map(|s| u64::from_be_bytes(s.try_into().unwrap()))
+    b.get(o..o.checked_add(8)?).map(|s| u64::from_be_bytes(s.try_into().unwrap()))
 }
 
 fn pe_offset(b: &[u8]) -> Option<usize> {
     let off = rd32(b, 0x3c)? as usize;
-    (b.get(off..off + 4)? == b"PE\0\0").then_some(off)
+    (b.get(off..off.checked_add(4)?)? == b"PE\0\0").then_some(off)
 }
 
 pub fn pe_info(b: &[u8]) -> Option<ExeInfo> {
     let pe = pe_offset(b)?;
-    let nsect = rd16(b, pe + 6)? as usize;
-    let opt_size = rd16(b, pe + 20)? as usize;
+    let nsect = rd16(b, pe.checked_add(6)?)? as usize;
+    let opt_size = rd16(b, pe.checked_add(20)?)? as usize;
     let opt = pe.checked_add(24)?;
     let ep_rva = rd32(b, opt.checked_add(16)?)?;
     let file_align = rd32(b, opt.checked_add(36)?).unwrap_or(0x200).max(1);
@@ -347,7 +347,12 @@ pub fn pe_info(b: &[u8]) -> Option<ExeInfo> {
     let mut ep = None;
     for i in 0..nsect.min(96) {
         let s = st.checked_add(i * 40)?;
-        let (vsize, va, rsize, mut roff) = (rd32(b, s + 8)?, rd32(b, s + 12)?, rd32(b, s + 16)?, rd32(b, s + 20)?);
+        let (vsize, va, rsize, mut roff) = (
+            rd32(b, s.checked_add(8)?)?,
+            rd32(b, s.checked_add(12)?)?,
+            rd32(b, s.checked_add(16)?)?,
+            rd32(b, s.checked_add(20)?)?,
+        );
         if file_align >= 0x200 {
             roff &= !0x1ff;
         }
@@ -409,10 +414,22 @@ pub fn elf_info(b: &[u8]) -> Option<ExeInfo> {
                 continue; // PT_LOAD
             }
             let (off, vaddr, filesz) = if class64 {
-                let (Some(o), Some(v), Some(f)) = (r64(p + 8), r64(p + 16), r64(p + 32)) else { break };
+                let (Some(o), Some(v), Some(f)) = (
+                    p.checked_add(8).and_then(&r64),
+                    p.checked_add(16).and_then(&r64),
+                    p.checked_add(32).and_then(&r64),
+                ) else {
+                    break;
+                };
                 (o, v, f)
             } else {
-                let (Some(o), Some(v), Some(f)) = (r32(p + 4), r32(p + 8), r32(p + 16)) else { break };
+                let (Some(o), Some(v), Some(f)) = (
+                    p.checked_add(4).and_then(&r32),
+                    p.checked_add(8).and_then(&r32),
+                    p.checked_add(16).and_then(&r32),
+                ) else {
+                    break;
+                };
                 (o as u64, v as u64, f as u64)
             };
             if entry >= vaddr && entry < vaddr.saturating_add(filesz) {
@@ -429,10 +446,20 @@ pub fn elf_info(b: &[u8]) -> Option<ExeInfo> {
         for i in 0..shnum.min(256) {
             let Some(s) = shoff.checked_add(i.checked_mul(shentsize)?) else { break };
             let (off, size) = if class64 {
-                let (Some(o), Some(sz)) = (r64(s + 24), r64(s + 32)) else { break };
+                let (Some(o), Some(sz)) = (
+                    s.checked_add(24).and_then(&r64),
+                    s.checked_add(32).and_then(&r64),
+                ) else {
+                    break;
+                };
                 (o, sz)
             } else {
-                let (Some(o), Some(sz)) = (r32(s + 16), r32(s + 20)) else { break };
+                let (Some(o), Some(sz)) = (
+                    s.checked_add(16).and_then(&r32),
+                    s.checked_add(20).and_then(&r32),
+                ) else {
+                    break;
+                };
                 (o as u64, sz as u64)
             };
             if let (Ok(ro), Ok(rs)) = (u32::try_from(off), u32::try_from(size)) {

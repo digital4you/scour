@@ -29,16 +29,57 @@ pub struct ArchiveExtract {
     pub encrypted_seen: bool,
 }
 
+/// Tiny IEEE 802.3 CRC-32 helper (avoids extra direct Cargo dependencies).
+fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Strictly validate a 7z 32-byte `SignatureHeader` + `NextHeaderCRC` before handing off to
+/// `sevenz-rust2`. Prevents `sevenz-rust2`'s unvalidated `try_to_locale_end_header` fallback on
+/// zeroed/corrupt headers from triggering multi-GB allocations or quadratic scans.
+fn valid_7z_start_header(data: &[u8]) -> bool {
+    if data.len() < 32 || !data.starts_with(b"7z\xBC\xAF\x27\x1C") || data[6] != 0 {
+        return false;
+    }
+    let start_crc = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    if ieee_crc32(&data[12..32]) != start_crc {
+        return false;
+    }
+    let next_off = u64::from_le_bytes(data[12..20].try_into().unwrap());
+    let next_sz = u64::from_le_bytes(data[20..28].try_into().unwrap());
+    let next_crc = u32::from_le_bytes([data[28], data[29], data[30], data[31]]);
+    if next_sz == 0 || next_sz > (4 << 20) {
+        return false;
+    }
+    let Ok(off) = usize::try_from(next_off) else { return false };
+    let Some(hdr_start) = 32usize.checked_add(off) else { return false };
+    let Some(hdr_end) = hdr_start.checked_add(next_sz as usize) else { return false };
+    let Some(hdr) = data.get(hdr_start..hdr_end) else { return false };
+    if ieee_crc32(hdr) != next_crc {
+        return false;
+    }
+    matches!(hdr[0], 0x01 | 0x17)
+}
+
 /// Extract files from a 7-Zip (`.7z`) archive (pure Rust, capped per-file and total bytes).
 pub fn extract_7z(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> ArchiveExtract {
     let mut res = ArchiveExtract { items: Vec::new(), encrypted_seen: false };
+    if !valid_7z_start_header(data) {
+        return res;
+    }
     let mut reader = match sevenz_rust2::ArchiveReader::new(Cursor::new(data), sevenz_rust2::Password::empty()) {
         Ok(r) => r,
         Err(_) => {
-            // Encrypted headers in 7z fail to open with empty password
-            if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
-                res.encrypted_seen = true;
-            }
+            // Valid 7z header + CRC that fails to open with empty password => encrypted header
+            res.encrypted_seen = true;
             return res;
         }
     };
@@ -705,8 +746,8 @@ pub fn extract_cab(data: &[u8], max_one: usize, max_total: usize, max_files: usi
     if data.len() < 36 || !data.starts_with(b"MSCF\0\0\0\0") {
         return out;
     }
-    let rd16 = |o: usize| data.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
-    let rd32 = |o: usize| data.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let rd16 = |o: usize| data.get(o..o.checked_add(2)?).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let rd32 = |o: usize| data.get(o..o.checked_add(4)?).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     let (Some(coff_files), Some(cfolders), Some(cfiles), Some(flags)) = (rd32(16), rd16(26), rd16(28), rd16(30)) else {
         return out;
     };

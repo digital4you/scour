@@ -796,3 +796,29 @@ fn test_rar_xar_and_pdf_aes256() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_fuzz_regressions_elf_overflow_and_corrupt_7z() {
+    // 1. Crafted 64-bit ELF with phoff/shoff near usize::MAX must not overflow in elf_info
+    let mut elf = vec![0u8; 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELF64
+    elf[5] = 1; // little-endian
+    elf[32..40].copy_from_slice(&(u64::MAX - 2).to_le_bytes()); // e_phoff
+    elf[40..48].copy_from_slice(&(u64::MAX - 2).to_le_bytes()); // e_shoff
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());          // e_phentsize
+    elf[56..58].copy_from_slice(&4u16.to_le_bytes());           // e_phnum
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes());          // e_shentsize
+    elf[60..62].copy_from_slice(&4u16.to_le_bytes());           // e_shnum
+    let info = crate::filetype::elf_info(&elf).expect("elf_info should parse header cleanly");
+    assert!(info.ep.is_none());
+    assert!(info.sections.is_empty());
+
+    // 2. Crafted 193-byte corrupt 7z with zeroed SignatureHeader (previously triggered 3.23 GB OOM / hang)
+    let mut bad7z = vec![0u8; 193];
+    bad7z[0..6].copy_from_slice(b"7z\xBC\xAF\x27\x1C");
+    bad7z[32..].fill(0x17);
+    let ext = crate::containers::extract_7z(&bad7z, 512 << 10, 2 << 20, 64);
+    assert!(ext.items.is_empty());
+    assert!(!ext.encrypted_seen);
+}

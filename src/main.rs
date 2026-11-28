@@ -41,7 +41,7 @@ USAGE:
 LIMITS & POLICY ALERTS (scan and serve):
   --max-file-size N   --max-scan-size N   --max-recursion N   --max-files N
   --alert-encrypted   --alert-exceeds-max --alert-macros      --alert-pdf-js
-  --alert-svg-script  --alert-polyglot
+  --alert-svg-script  --alert-polyglot    --alert-lnk
   Sizes accept K/M/G suffixes.
 ";
 
@@ -80,6 +80,7 @@ impl Args {
         if self.has("--alert-pdf-js") { l.alert_pdf_js = true; }
         if self.has("--alert-svg-script") { l.alert_svg_script = true; }
         if self.has("--alert-polyglot") { l.alert_polyglot = true; }
+        if self.has("--alert-lnk") { l.alert_lnk = true; }
         Ok(())
     }
 }

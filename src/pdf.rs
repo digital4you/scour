@@ -2,10 +2,10 @@
 //! object-stream unpacking, filter decoding (/FlateDecode, /ASCIIHexDecode,
 //! /ASCII85Decode, /LZWDecode, chained filter arrays), and `/JS` extraction.
 
-use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
 use md5::{Digest, Md5};
-use sha2::Sha256;
+use sha2::{Sha256, Sha384, Sha512};
 use std::io::Read;
 
 const MAX_PDF_STREAMS: usize = 512;
@@ -394,15 +394,23 @@ fn parse_pdf_encrypt_empty_pw(data: &[u8]) -> Option<PdfCrypt> {
     };
 
     let rev = parse_int(b"/R")?;
-    if rev == 5 {
-        // PDF 1.7 ExtensionLevel 3 (V=5, R=5) AES-256 with empty user password `""`
+    if rev == 5 || rev == 6 {
+        // PDF 1.7 ExtLevel 3 (R=5) and PDF 2.0 / ISO 32000-2 (R=6) AES-256 with empty password `""`
         let u_val = parse_bytes(edict, b"/U")?;
         let ue_val = parse_bytes(edict, b"/UE")?;
         if u_val.len() >= 48 && ue_val.len() >= 32 {
-            let check = Sha256::digest(&u_val[32..40]);
+            let check = if rev == 5 {
+                Sha256::digest(&u_val[32..40]).to_vec()
+            } else {
+                compute_hash_2b(b"", &u_val[32..40], &[])
+            };
             if check.as_slice() == &u_val[..32] {
-                let kek = Sha256::digest(&u_val[40..48]);
-                if let Some(fk) = aes256_cbc_decrypt(kek.as_slice(), &[0u8; 16], &ue_val[..32], false) {
+                let kek = if rev == 5 {
+                    Sha256::digest(&u_val[40..48]).to_vec()
+                } else {
+                    compute_hash_2b(b"", &u_val[40..48], &[])
+                };
+                if let Some(fk) = aes256_cbc_decrypt(&kek, &[0u8; 16], &ue_val[..32], false) {
                     return Some(PdfCrypt { file_key: fk, cipher: PdfCipher::Aes256 });
                 }
             }
@@ -710,4 +718,52 @@ pub fn decode_lzw(input: &[u8], early_change: bool, max_out: usize) -> Option<Ve
         prev = Some(entry);
     }
     Some(out)
+}
+
+/// ISO 32000-2 (PDF 2.0, R=6) Algorithm 2.B key-hardening hash function.
+fn compute_hash_2b(password: &[u8], salt: &[u8], u_key: &[u8]) -> Vec<u8> {
+    let mut k = {
+        let mut h = Sha256::new();
+        h.update(password);
+        h.update(salt);
+        h.update(u_key);
+        h.finalize().to_vec()
+    };
+    let mut round = 0usize;
+    let mut e_last = 0u8;
+    // Standard requires >= 64 rounds and terminates once round >= 64 + e_last (capped at 512 for safety)
+    while round < 512 && (round < 64 || (round - 64) < e_last as usize) {
+        let mut k1 = Vec::with_capacity((password.len() + k.len() + u_key.len()) * 64);
+        for _ in 0..64 {
+            k1.extend_from_slice(password);
+            k1.extend_from_slice(&k);
+            k1.extend_from_slice(u_key);
+        }
+        // AES-128-CBC encrypt k1 (no padding — k1.len() is a multiple of 64, hence of 16)
+        let Ok(cipher) = Aes128::new_from_slice(&k[..16]) else { break };
+        let mut prev = [0u8; 16];
+        prev.copy_from_slice(&k[16..32]);
+        let mut e = Vec::with_capacity(k1.len());
+        for blk in k1.chunks_exact(16) {
+            let mut arr = [0u8; 16];
+            for j in 0..16 {
+                arr[j] = blk[j] ^ prev[j];
+            }
+            let mut block = aes::Block::from(arr);
+            cipher.encrypt_block(&mut block);
+            prev.copy_from_slice(&block);
+            e.extend_from_slice(&block);
+        }
+        e_last = *e.last().unwrap_or(&0);
+        // First 16 bytes of E interpreted as big-endian uint128 mod 3
+        let rem = u128::from_be_bytes(e[..16].try_into().unwrap_or([0u8; 16])) % 3;
+        k = match rem {
+            0 => Sha256::digest(&e).to_vec(),
+            1 => Sha384::digest(&e).to_vec(),
+            _ => Sha512::digest(&e).to_vec(),
+        };
+        round += 1;
+    }
+    k.truncate(32);
+    k
 }

@@ -239,6 +239,17 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
             }
         }
 
+        // Extract embedded MS-CAB archives inside `.msi` OLE2 streams when prefixed
+        if !content.starts_with(b"MSCF\0\0\0\0") && content.len() > 48 {
+            if let Some(cab_off) = memchr::memmem::find(&content, b"MSCF\0\0\0\0") {
+                let cab = &content[cab_off..];
+                if cab.len() <= max_stream_size && total + cab.len() <= max_total_size {
+                    total += cab.len();
+                    streams.push(OleStream { name: format!("{name}.cab"), data: cab.to_vec() });
+                }
+            }
+        }
+
         streams.push(OleStream { name, data: content });
     }
 

@@ -28,6 +28,7 @@ pub struct Limits {
     pub alert_pdf_js: bool,
     pub alert_svg_script: bool,
     pub alert_polyglot: bool,
+    pub alert_lnk: bool,
 }
 
 impl Default for Limits {
@@ -43,6 +44,7 @@ impl Default for Limits {
             alert_pdf_js: false,
             alert_svg_script: false,
             alert_polyglot: false,
+            alert_lnk: false,
         }
     }
 }
@@ -56,6 +58,8 @@ pub struct ScanSignals {
     pub is_encrypted: bool,
     pub is_polyglot: bool,
     pub has_external_rels: bool,
+    pub suspicious_lnk: bool,
+    pub signed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -411,6 +415,17 @@ impl<'a> Scanner<'a> {
                     if self.done() || self.scanned_files >= self.limits.max_files { break; }
                     self.scan_obj(&emb, depth + 1, CONT_OTHER);
                 }
+            } else if crate::containers::is_lnk(data) {
+                let (cmd_text, suspicious) = crate::containers::extract_lnk_info(data, 64 << 10);
+                if suspicious {
+                    self.signals.suspicious_lnk = true;
+                    if self.limits.alert_lnk && self.record_heuristic("Heuristics.Policy.SuspiciousLnk") {
+                        return;
+                    }
+                }
+                if !cmd_text.is_empty() && self.scanned_files < self.limits.max_files {
+                    self.scan_obj(cmd_text.as_bytes(), depth + 1, CONT_OTHER);
+                }
             } else if kind == Kind::Ole2 {
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
@@ -495,6 +510,9 @@ impl<'a> Scanner<'a> {
                 }
             }
             if !self.done() && kind == Kind::Pe {
+                if depth == 0 && crate::unpack::has_authenticode(data) {
+                    self.signals.signed = true;
+                }
                 for emb_pe in crate::unpack::extract_embedded_pe(data) {
                     if self.done() || self.scanned_files >= self.limits.max_files { break; }
                     self.scan_obj(emb_pe, depth + 1, CONT_MSEXE);

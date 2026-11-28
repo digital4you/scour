@@ -189,21 +189,67 @@ impl HuffTable {
     }
 }
 
-fn lz_copy(out: &mut Vec<u8>, dist: usize, len: usize, max_out: usize) -> bool {
-    if dist == 0 || dist > out.len() {
+const MAX_SOLID_WIN: usize = 4 << 20;
+
+/// Persistent LZSS sliding window across solid RAR4/RAR5 entries (capped at 4 MiB).
+struct SolidState {
+    win: Vec<u8>,
+    old_dist: [usize; 4],
+    old_dist_ptr: usize,
+    last_dist: usize,
+    last_len: usize,
+    old_table29: [u8; 404],
+    old_table20: [u8; 374],
+    rar5_tables: Option<(HuffTable, HuffTable, HuffTable, HuffTable)>,
+}
+
+impl SolidState {
+    fn new() -> Self {
+        Self {
+            win: Vec::new(),
+            old_dist: [0; 4],
+            old_dist_ptr: 0,
+            last_dist: 0,
+            last_len: 0,
+            old_table29: [0; 404],
+            old_table20: [0; 374],
+            rar5_tables: None,
+        }
+    }
+    fn reset(&mut self) {
+        self.win.clear();
+        self.old_dist = [0; 4];
+        self.old_dist_ptr = 0;
+        self.last_dist = 0;
+        self.last_len = 0;
+        self.old_table29.fill(0);
+        self.old_table20.fill(0);
+        self.rar5_tables = None;
+    }
+    fn trim(&mut self) {
+        if self.win.len() > MAX_SOLID_WIN {
+            let drop_n = self.win.len() - MAX_SOLID_WIN;
+            self.win.drain(..drop_n);
+        }
+    }
+}
+
+fn lz_copy_win(win: &mut Vec<u8>, out: &mut Vec<u8>, dist: usize, len: usize, max_out: usize) -> bool {
+    if dist == 0 || dist > win.len() {
         return false;
     }
     let avail = max_out.saturating_sub(out.len());
     let take = len.min(avail);
     for _ in 0..take {
-        let b = out[out.len() - dist];
+        let b = win[win.len() - dist];
+        win.push(b);
         out.push(b);
     }
     true
 }
 
 // ============================================================================
-// RAR4 (RAR 2.0 & RAR 3.0)
+// RAR4 (RAR 2.0 & RAR 3.0 — solid & non-solid)
 // ============================================================================
 
 fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> ArchiveExtract {
@@ -211,7 +257,7 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
     let mut pos = 7usize;
     let mut total = 0usize;
     let mut seen = 0usize;
-    let mut is_solid = false;
+    let mut solid = SolidState::new();
 
     while pos + 7 <= data.len() && seen < max_files {
         let btype = data[pos + 2];
@@ -228,12 +274,8 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
         };
 
         if btype == 0x73 {
-            // Main archive header
             if (flags & 0x0080) != 0 {
                 res.encrypted_seen = true;
-            }
-            if (flags & 0x0008) != 0 {
-                is_solid = true;
             }
         } else if btype == 0x74 && hsize >= 32 {
             seen += 1;
@@ -245,6 +287,7 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
             let name_sz = u16::from_le_bytes([data[pos + 26], data[pos + 27]]) as usize;
             let is_dir = (flags & 0x00E0) == 0x00E0;
             let is_enc = (flags & 0x0004) != 0;
+            let file_solid = (flags & 0x0010) != 0;
             let name_off = if (flags & 0x0100) != 0 && hsize >= 40 {
                 let hp = u32::from_le_bytes([data[pos + 32], data[pos + 33], data[pos + 34], data[pos + 35]]) as u64;
                 let hu = u32::from_le_bytes([data[pos + 36], data[pos + 37], data[pos + 38], data[pos + 39]]) as u64;
@@ -269,14 +312,25 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
             let packed = &data[data_start..data_end];
             let budget = max_one.min(max_total.saturating_sub(total));
 
+            if !file_solid {
+                solid.reset();
+            }
+
             let bytes = if is_dir || is_enc || budget == 0 || unp_sz == 0 || unp_sz > budget as u64 {
                 Vec::new()
             } else if method == 0x30 {
-                packed[..packed.len().min(unp_sz as usize)].to_vec()
-            } else if unp_ver == 29 && matches!(method, 0x31..=0x35) && !is_solid {
-                decompress_rar29(packed, unp_sz as usize).unwrap_or_default()
-            } else if unp_ver == 20 && matches!(method, 0x31..=0x35) && !is_solid {
-                decompress_rar20(packed, unp_sz as usize).unwrap_or_default()
+                let v = packed[..packed.len().min(unp_sz as usize)].to_vec();
+                solid.win.extend_from_slice(&v);
+                solid.trim();
+                v
+            } else if unp_ver == 29 && matches!(method, 0x31..=0x35) {
+                let v = decompress_rar29(packed, unp_sz as usize, &mut solid).unwrap_or_default();
+                solid.trim();
+                v
+            } else if unp_ver == 20 && matches!(method, 0x31..=0x35) {
+                let v = decompress_rar20(packed, unp_sz as usize, &mut solid).unwrap_or_default();
+                solid.trim();
+                v
             } else {
                 Vec::new()
             };
@@ -294,7 +348,7 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
             pos = data_end;
             continue;
         } else if btype == 0x7b {
-            break; // End of archive
+            break;
         }
 
         let step = (hsize as u64).saturating_add(add_sz);
@@ -306,8 +360,8 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
     res
 }
 
-/// RAR 3.0 (UnpVer=29) LZSS + Canonical Huffman decompressor.
-fn decompress_rar29(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
+/// RAR 3.0 (UnpVer=29) LZSS + Canonical Huffman decompressor (supports solid streams).
+fn decompress_rar29(src: &[u8], unp_size: usize, st: &mut SolidState) -> Option<Vec<u8>> {
     const NC: usize = 299;
     const DC: usize = 60;
     const LDC: usize = 17;
@@ -335,11 +389,6 @@ fn decompress_rar29(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
 
     let mut br = BitReader::new(src);
     let mut out = Vec::with_capacity(unp_size.min(64 << 10));
-    let mut old_table = [0u8; HUFF_SIZE];
-    let mut old_dist = [0usize; 4];
-    let mut old_dist_ptr = 0usize;
-    let mut last_dist = 0usize;
-    let mut last_len = 0usize;
     let mut prev_low_dist = 0usize;
     let mut low_dist_rep_count = 0usize;
 
@@ -347,7 +396,7 @@ fn decompress_rar29(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
         br.align_byte();
         let is_ppm = br.read_bit()? != 0;
         if is_ppm {
-            return None; // PPMd block (rare text-only mode)
+            return None;
         }
         let keep_old = br.read_bit()? != 0;
         if !keep_old {
@@ -409,13 +458,15 @@ fn decompress_rar29(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
         Some((ld, dd, ldd, rd))
     };
 
-    let (mut ld, mut dd, mut ldd, mut rd) = read_tables(&mut br, &mut old_table)?;
+    let (mut ld, mut dd, mut ldd, mut rd) = read_tables(&mut br, &mut st.old_table29)?;
     let mut guard = 0usize;
     while out.len() < unp_size && guard < unp_size.saturating_mul(4).saturating_add(4096) {
         guard += 1;
         let num = ld.decode(&mut br)?;
         if num < 256 {
-            out.push(num as u8);
+            let b = num as u8;
+            st.win.push(b);
+            out.push(b);
             continue;
         }
         if num >= 271 {
@@ -454,11 +505,11 @@ fn decompress_rar29(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
                     length += 1;
                 }
             }
-            old_dist[old_dist_ptr] = distance;
-            old_dist_ptr = (old_dist_ptr + 1) & 3;
-            last_dist = distance;
-            last_len = length;
-            if !lz_copy(&mut out, distance, length, unp_size) {
+            st.old_dist[st.old_dist_ptr] = distance;
+            st.old_dist_ptr = (st.old_dist_ptr + 1) & 3;
+            st.last_dist = distance;
+            st.last_len = length;
+            if !lz_copy_win(&mut st.win, &mut out, distance, length, unp_size) {
                 return None;
             }
             continue;
@@ -471,45 +522,42 @@ fn decompress_rar29(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
                 }
                 let new_tbl = br.read_bit()? != 0;
                 if new_tbl {
-                    let t = read_tables(&mut br, &mut old_table)?;
+                    let t = read_tables(&mut br, &mut st.old_table29)?;
                     ld = t.0; dd = t.1; ldd = t.2; rd = t.3;
                 }
             }
-            257 => {
-                // VM filter block — cannot safely run arbitrary RAR VM bytecode; stop cleanly
-                break;
-            }
+            257 => break,
             258 => {
-                if last_len > 0 && !lz_copy(&mut out, last_dist, last_len, unp_size) {
+                if st.last_len > 0 && !lz_copy_win(&mut st.win, &mut out, st.last_dist, st.last_len, unp_size) {
                     return None;
                 }
             }
             259..=262 => {
                 let dist_idx = num - 259;
-                let distance = old_dist[old_dist_ptr.wrapping_sub(dist_idx + 1) & 3];
+                let distance = st.old_dist[st.old_dist_ptr.wrapping_sub(dist_idx + 1) & 3];
                 for j in (1..=dist_idx).rev() {
-                    let a = old_dist_ptr.wrapping_sub(j + 1) & 3;
-                    let b = old_dist_ptr.wrapping_sub(j) & 3;
-                    old_dist[a] = old_dist[b];
+                    let a = st.old_dist_ptr.wrapping_sub(j + 1) & 3;
+                    let b = st.old_dist_ptr.wrapping_sub(j) & 3;
+                    st.old_dist[a] = st.old_dist[b];
                 }
-                old_dist[old_dist_ptr.wrapping_sub(1) & 3] = distance;
+                st.old_dist[st.old_dist_ptr.wrapping_sub(1) & 3] = distance;
                 let lnum = rd.decode(&mut br)?;
                 if lnum >= LDECODE.len() { return None; }
                 let length = LDECODE[lnum] + 2 + br.read_bits(LBITS[lnum])? as usize;
-                last_dist = distance;
-                last_len = length;
-                if !lz_copy(&mut out, distance, length, unp_size) {
+                st.last_dist = distance;
+                st.last_len = length;
+                if !lz_copy_win(&mut st.win, &mut out, distance, length, unp_size) {
                     return None;
                 }
             }
             263..=270 => {
                 let idx = num - 263;
                 let distance = SD_DECODE[idx] + 1 + br.read_bits(SD_BITS[idx])? as usize;
-                old_dist[old_dist_ptr] = distance;
-                old_dist_ptr = (old_dist_ptr + 1) & 3;
-                last_dist = distance;
-                last_len = 2;
-                if !lz_copy(&mut out, distance, 2, unp_size) {
+                st.old_dist[st.old_dist_ptr] = distance;
+                st.old_dist_ptr = (st.old_dist_ptr + 1) & 3;
+                st.last_dist = distance;
+                st.last_len = 2;
+                if !lz_copy_win(&mut st.win, &mut out, distance, 2, unp_size) {
                     return None;
                 }
             }
@@ -519,8 +567,8 @@ fn decompress_rar29(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// RAR 2.0 (UnpVer=20) LZSS + Canonical Huffman decompressor.
-fn decompress_rar20(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
+/// RAR 2.0 (UnpVer=20) LZSS + Canonical Huffman decompressor (supports solid streams).
+fn decompress_rar20(src: &[u8], unp_size: usize, st: &mut SolidState) -> Option<Vec<u8>> {
     const NC20: usize = 298;
     const DC20: usize = 48;
     const RC20: usize = 28;
@@ -545,11 +593,6 @@ fn decompress_rar20(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
 
     let mut br = BitReader::new(src);
     let mut out = Vec::with_capacity(unp_size.min(64 << 10));
-    let mut old_table = [0u8; TOTAL20];
-    let mut old_dist = [0usize; 4];
-    let mut old_dist_ptr = 0usize;
-    let mut last_dist = 0usize;
-    let mut last_len = 0usize;
 
     let read_tables20 = |br: &mut BitReader, old_table: &mut [u8; TOTAL20]| -> Option<(HuffTable, HuffTable, HuffTable)> {
         let audio = br.read_bit()? != 0;
@@ -597,13 +640,15 @@ fn decompress_rar20(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
         Some((ld, dd, rd))
     };
 
-    let (mut ld, mut dd, mut rd) = read_tables20(&mut br, &mut old_table)?;
+    let (mut ld, mut dd, mut rd) = read_tables20(&mut br, &mut st.old_table20)?;
     let mut guard = 0usize;
     while out.len() < unp_size && guard < unp_size.saturating_mul(4).saturating_add(4096) {
         guard += 1;
         let num = ld.decode(&mut br)?;
         if num < 256 {
-            out.push(num as u8);
+            let b = num as u8;
+            st.win.push(b);
+            out.push(b);
             continue;
         }
         if num > 269 {
@@ -619,34 +664,34 @@ fn decompress_rar20(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
                     length += 1;
                 }
             }
-            old_dist[old_dist_ptr] = distance;
-            old_dist_ptr = (old_dist_ptr + 1) & 3;
-            last_dist = distance;
-            last_len = length;
-            if !lz_copy(&mut out, distance, length, unp_size) {
+            st.old_dist[st.old_dist_ptr] = distance;
+            st.old_dist_ptr = (st.old_dist_ptr + 1) & 3;
+            st.last_dist = distance;
+            st.last_len = length;
+            if !lz_copy_win(&mut st.win, &mut out, distance, length, unp_size) {
                 return None;
             }
             continue;
         }
         match num {
             269 => {
-                let t = read_tables20(&mut br, &mut old_table)?;
+                let t = read_tables20(&mut br, &mut st.old_table20)?;
                 ld = t.0; dd = t.1; rd = t.2;
             }
             256 => {
-                if last_len > 0 && !lz_copy(&mut out, last_dist, last_len, unp_size) {
+                if st.last_len > 0 && !lz_copy_win(&mut st.win, &mut out, st.last_dist, st.last_len, unp_size) {
                     return None;
                 }
             }
             257..=260 => {
                 let dist_idx = num - 257;
-                let distance = old_dist[old_dist_ptr.wrapping_sub(dist_idx + 1) & 3];
+                let distance = st.old_dist[st.old_dist_ptr.wrapping_sub(dist_idx + 1) & 3];
                 for j in (1..=dist_idx).rev() {
-                    let a = old_dist_ptr.wrapping_sub(j + 1) & 3;
-                    let b = old_dist_ptr.wrapping_sub(j) & 3;
-                    old_dist[a] = old_dist[b];
+                    let a = st.old_dist_ptr.wrapping_sub(j + 1) & 3;
+                    let b = st.old_dist_ptr.wrapping_sub(j) & 3;
+                    st.old_dist[a] = st.old_dist[b];
                 }
-                old_dist[old_dist_ptr.wrapping_sub(1) & 3] = distance;
+                st.old_dist[st.old_dist_ptr.wrapping_sub(1) & 3] = distance;
                 let lnum = rd.decode(&mut br)?;
                 if lnum >= LDECODE.len() { return None; }
                 let mut length = LDECODE[lnum] + 2 + br.read_bits(LBITS[lnum])? as usize;
@@ -659,20 +704,20 @@ fn decompress_rar20(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
                         }
                     }
                 }
-                last_dist = distance;
-                last_len = length;
-                if !lz_copy(&mut out, distance, length, unp_size) {
+                st.last_dist = distance;
+                st.last_len = length;
+                if !lz_copy_win(&mut st.win, &mut out, distance, length, unp_size) {
                     return None;
                 }
             }
             261..=268 => {
                 let idx = num - 261;
                 let distance = SD_DECODE[idx] + 1 + br.read_bits(SD_BITS[idx])? as usize;
-                old_dist[old_dist_ptr] = distance;
-                old_dist_ptr = (old_dist_ptr + 1) & 3;
-                last_dist = distance;
-                last_len = 2;
-                if !lz_copy(&mut out, distance, 2, unp_size) {
+                st.old_dist[st.old_dist_ptr] = distance;
+                st.old_dist_ptr = (st.old_dist_ptr + 1) & 3;
+                st.last_dist = distance;
+                st.last_len = 2;
+                if !lz_copy_win(&mut st.win, &mut out, distance, 2, unp_size) {
                     return None;
                 }
             }
@@ -683,7 +728,7 @@ fn decompress_rar20(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
 }
 
 // ============================================================================
-// RAR5 (`Rar!\x1A\x07\x01\x00`)
+// RAR5 (`Rar!\x1A\x07\x01\x00` — solid & non-solid + Delta/E8/E8E9/ARM filters)
 // ============================================================================
 
 fn read_vint(data: &[u8], pos: &mut usize) -> Option<u64> {
@@ -706,9 +751,9 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
     let mut pos = 8usize;
     let mut total = 0usize;
     let mut seen = 0usize;
+    let mut solid = SolidState::new();
 
     while pos + 7 <= data.len() && seen < max_files {
-        // Header: CRC32 (4B), header_size (vint), header_type (vint), header_flags (vint)
         pos += 4; // skip CRC32
         let Some(hdr_sz) = read_vint(data, &mut pos) else { break };
         let hdr_start = pos;
@@ -730,19 +775,17 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
         };
 
         if htype == 4 {
-            // Archive encryption header
             res.encrypted_seen = true;
             break;
         } else if htype == 5 {
-            break; // End of archive
+            break;
         } else if htype == 2 {
-            // File header
             seen += 1;
             let Some(fflags) = read_vint(data, &mut pos) else { break };
             let Some(unp_sz) = read_vint(data, &mut pos) else { break };
             let Some(_attr) = read_vint(data, &mut pos) else { break };
             if (fflags & 0x0002) != 0 {
-                pos = pos.saturating_add(4); // mtime
+                pos = pos.saturating_add(4);
             }
             let fcrc = if (fflags & 0x0004) != 0 && pos + 4 <= hdr_end {
                 let c = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
@@ -758,7 +801,6 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
             let name = String::from_utf8_lossy(&data[pos..pos + name_len]).into_owned();
             pos += name_len;
 
-            // Inspect extra area for file encryption record (type 1)
             let mut is_enc = false;
             let extra_end = pos.saturating_add(extra_sz).min(hdr_end);
             let mut ep = pos;
@@ -783,12 +825,21 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
             let packed = &data[hdr_end..data_end];
             let budget = max_one.min(max_total.saturating_sub(total));
 
+            if !is_solid {
+                solid.reset();
+            }
+
             let bytes = if is_dir || is_enc || budget == 0 || unp_sz == 0 || unp_sz > budget as u64 {
                 Vec::new()
             } else if method == 0 {
-                packed[..packed.len().min(unp_sz as usize)].to_vec()
-            } else if matches!(method, 1..=5) && !is_solid {
-                decompress_rar5(packed, unp_sz as usize).unwrap_or_default()
+                let v = packed[..packed.len().min(unp_sz as usize)].to_vec();
+                solid.win.extend_from_slice(&v);
+                solid.trim();
+                v
+            } else if matches!(method, 1..=5) {
+                let v = decompress_rar5(packed, unp_sz as usize, &mut solid).unwrap_or_default();
+                solid.trim();
+                v
             } else {
                 Vec::new()
             };
@@ -816,8 +867,93 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
     res
 }
 
-/// RAR5 LZSS + Canonical Huffman decompressor (non-solid blocks, methods 1..=5).
-fn decompress_rar5(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
+struct Rar5Filter {
+    start: usize,
+    length: usize,
+    ftype: u8,
+    channels: usize,
+}
+
+fn read_rar5_filter_int(br: &mut BitReader) -> Option<usize> {
+    let nbytes = br.read_bits(2)? as usize + 1;
+    let mut val = 0usize;
+    for i in 0..nbytes {
+        let b = br.read_bits(8)? as usize;
+        val |= b << (i * 8);
+    }
+    Some(val)
+}
+
+fn apply_rar5_filter(buf: &mut [u8], f: &Rar5Filter) {
+    let end = f.start.saturating_add(f.length).min(buf.len());
+    if f.start >= end {
+        return;
+    }
+    let slice = &mut buf[f.start..end];
+    match f.ftype {
+        0 => {
+            // Delta filter
+            let ch = f.channels.clamp(1, 32);
+            let n = slice.len();
+            let mut dest = vec![0u8; n];
+            let mut src_pos = 0usize;
+            for cur_ch in 0..ch {
+                let mut prev = 0u8;
+                let mut dst_pos = cur_ch;
+                while dst_pos < n && src_pos < n {
+                    prev = prev.wrapping_sub(slice[src_pos]);
+                    src_pos += 1;
+                    dest[dst_pos] = prev;
+                    dst_pos += ch;
+                }
+            }
+            slice.copy_from_slice(&dest);
+        }
+        1 | 2 => {
+            // E8 (1) and E8E9 (2) x86 call/jump filter
+            let check_e9 = f.ftype == 2;
+            const FILE_SIZE: u32 = 0x0100_0000;
+            let mut i = 0usize;
+            while i + 5 <= slice.len() {
+                let op = slice[i];
+                if op == 0xE8 || (check_e9 && op == 0xE9) {
+                    let cur_pos = (f.start + i + 5) as u32;
+                    let addr = u32::from_le_bytes([slice[i + 1], slice[i + 2], slice[i + 3], slice[i + 4]]);
+                    if (addr as i32) < 0 {
+                        if addr.wrapping_add(cur_pos) < 0x8000_0000 {
+                            let v = addr.wrapping_add(FILE_SIZE);
+                            slice[i + 1..i + 5].copy_from_slice(&v.to_le_bytes());
+                        }
+                    } else if addr < FILE_SIZE {
+                        let v = addr.wrapping_sub(cur_pos);
+                        slice[i + 1..i + 5].copy_from_slice(&v.to_le_bytes());
+                    }
+                    i += 5;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        3 => {
+            // ARM BL (0xEB) branch filter
+            let mut i = 0usize;
+            while i + 4 <= slice.len() {
+                if slice[i + 3] == 0xEB {
+                    let off = (slice[i] as u32) | ((slice[i + 1] as u32) << 8) | ((slice[i + 2] as u32) << 16);
+                    let adj = off.wrapping_sub(((f.start + i) as u32) / 4);
+                    slice[i] = (adj & 0xFF) as u8;
+                    slice[i + 1] = ((adj >> 8) & 0xFF) as u8;
+                    slice[i + 2] = ((adj >> 16) & 0xFF) as u8;
+                }
+                i += 4;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// RAR5 LZSS + Canonical Huffman decompressor (supports solid streams + Delta/E8/E8E9/ARM filters).
+fn decompress_rar5(src: &[u8], unp_size: usize, st: &mut SolidState) -> Option<Vec<u8>> {
     const NC: usize = 306;
     const DC: usize = 64;
     const LDC: usize = 16;
@@ -843,9 +979,7 @@ fn decompress_rar5(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
 
     let mut br = BitReader::new(src);
     let mut out = Vec::with_capacity(unp_size.min(64 << 10));
-    let mut old_dist = [0usize; 4];
-    let mut last_len = 0usize;
-    let mut tables: Option<(HuffTable, HuffTable, HuffTable, HuffTable)> = None;
+    let mut filters: Vec<Rar5Filter> = Vec::new();
 
     for _blk in 0..256 {
         if out.len() >= unp_size || br.bits_left() < 24 {
@@ -927,16 +1061,18 @@ fn decompress_rar5(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
             let dd = HuffTable::build(&tbl[NC..NC + DC], 8)?;
             let ldd = HuffTable::build(&tbl[NC + DC..NC + DC + LDC], 6)?;
             let rd = HuffTable::build(&tbl[NC + DC + LDC..], 7)?;
-            tables = Some((ld, dd, ldd, rd));
+            st.rar5_tables = Some((ld, dd, ldd, rd));
         }
 
-        let Some((ref ld, ref dd, ref ldd, ref rd)) = tables else { return None };
+        let Some((ref ld, ref dd, ref ldd, ref rd)) = st.rar5_tables else { return None };
         let mut guard = 0usize;
         while br.bit_pos < block_end_bit && out.len() < unp_size && guard < unp_size.saturating_mul(4).saturating_add(4096) {
             guard += 1;
             let sym = ld.decode(&mut br)?;
             if sym < 256 {
-                out.push(sym as u8);
+                let b = sym as u8;
+                st.win.push(b);
+                out.push(b);
             } else if sym >= 262 {
                 let mut length = slot_to_length(&mut br, sym - 262)?;
                 let dist_slot = dd.decode(&mut br)?;
@@ -963,33 +1099,47 @@ fn decompress_rar5(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
                         }
                     }
                 }
-                old_dist[3] = old_dist[2];
-                old_dist[2] = old_dist[1];
-                old_dist[1] = old_dist[0];
-                old_dist[0] = distance;
-                last_len = length;
-                if !lz_copy(&mut out, distance, length, unp_size) {
+                st.old_dist[3] = st.old_dist[2];
+                st.old_dist[2] = st.old_dist[1];
+                st.old_dist[1] = st.old_dist[0];
+                st.old_dist[0] = distance;
+                st.last_len = length;
+                if !lz_copy_win(&mut st.win, &mut out, distance, length, unp_size) {
                     return None;
                 }
             } else if sym == 256 {
-                // RAR5 filter definition — stop cleanly without panicking
-                break;
+                // RAR5 filter block descriptor: start_rel, length, type (3 bits), optional channels (5 bits for Delta)
+                let Some(start_rel) = read_rar5_filter_int(&mut br) else { break };
+                let Some(length) = read_rar5_filter_int(&mut br) else { break };
+                let Some(ftype) = br.read_bits(3).map(|v| v as u8) else { break };
+                let channels = if ftype == 0 {
+                    br.read_bits(5).map(|v| v as usize + 1).unwrap_or(1)
+                } else {
+                    1
+                };
+                if filters.len() < 64 {
+                    filters.push(Rar5Filter {
+                        start: out.len().saturating_add(start_rel),
+                        length,
+                        ftype,
+                        channels,
+                    });
+                }
             } else if sym == 257 {
-                if last_len > 0 && !lz_copy(&mut out, old_dist[0], last_len, unp_size) {
+                if st.last_len > 0 && !lz_copy_win(&mut st.win, &mut out, st.old_dist[0], st.last_len, unp_size) {
                     return None;
                 }
             } else {
-                // 258..=261: recent distance
                 let idx = sym - 258;
-                let distance = old_dist[idx];
+                let distance = st.old_dist[idx];
                 for j in (1..=idx).rev() {
-                    old_dist[j] = old_dist[j - 1];
+                    st.old_dist[j] = st.old_dist[j - 1];
                 }
-                old_dist[0] = distance;
+                st.old_dist[0] = distance;
                 let lslot = rd.decode(&mut br)?;
                 let length = slot_to_length(&mut br, lslot)?;
-                last_len = length;
-                if !lz_copy(&mut out, distance, length, unp_size) {
+                st.last_len = length;
+                if !lz_copy_win(&mut st.win, &mut out, distance, length, unp_size) {
                     return None;
                 }
             }
@@ -998,6 +1148,9 @@ fn decompress_rar5(src: &[u8], unp_size: usize) -> Option<Vec<u8>> {
         if last_block {
             break;
         }
+    }
+    for f in &filters {
+        apply_rar5_filter(&mut out, f);
     }
     if out.is_empty() { None } else { Some(out) }
 }

@@ -83,6 +83,9 @@ pub mod fuzzing {
         let _ = crate::rar::extract_rar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = crate::unpack::extract_upx(data, FUZZ_ONE);
         let _ = crate::unpack::extract_nsis(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
+        let _ = crate::unpack::extract_embedded_pe(data);
+        let _ = crate::unpack::has_authenticode(data);
+        let _ = containers::extract_lnk_info(data, FUZZ_ONE);
         let _ = containers::extract_rtf_objects(data, FUZZ_ONE, FUZZ_TOT);
         let _ = containers::extract_onenote_files(data, FUZZ_ONE, FUZZ_TOT);
         let _ = containers::find_trailing_zip(data);
@@ -105,6 +108,7 @@ pub mod fuzzing {
             alert_pdf_js: true,
             alert_svg_script: true,
             alert_polyglot: true,
+            alert_lnk: true,
         };
         let mut sc = engine::Scanner::new(db, &lim);
         let _ = sc.scan_report(data, true);

@@ -508,6 +508,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 req_limits.alert_pdf_js = true;
                 req_limits.alert_svg_script = true;
                 req_limits.alert_polyglot = true;
+                req_limits.alert_lnk = true;
                 custom_limits = true;
             } else {
                 if query_flag(query, "alert_encrypted") { req_limits.alert_encrypted = true; custom_limits = true; }
@@ -515,6 +516,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 if query_flag(query, "alert_pdf_js") { req_limits.alert_pdf_js = true; custom_limits = true; }
                 if query_flag(query, "alert_svg_script") { req_limits.alert_svg_script = true; custom_limits = true; }
                 if query_flag(query, "alert_polyglot") { req_limits.alert_polyglot = true; custom_limits = true; }
+                if query_flag(query, "alert_lnk") { req_limits.alert_lnk = true; custom_limits = true; }
             }
 
             let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
@@ -590,7 +592,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             };
             let sig = &rep.signals;
             let body = format!(
-                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"mime_mismatch\":{mime_mismatch},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"archive_entries\":{}}}{fname_field}{dm_field}}}",
+                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"mime_mismatch\":{mime_mismatch},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"suspicious_lnk\":{},\"signed\":{},\"archive_entries\":{}}}{fname_field}{dm_field}}}",
                 json_escape(rep.detected_type),
                 payload.len(),
                 t0.elapsed().as_secs_f64() * 1000.0,
@@ -601,6 +603,8 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 sig.is_encrypted,
                 sig.is_polyglot,
                 sig.has_external_rels,
+                sig.suspicious_lnk,
+                sig.signed,
                 sig.archive_entries,
             );
             send_json(&mut s, 200, "OK", &body)?;

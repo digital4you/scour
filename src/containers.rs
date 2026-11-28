@@ -1047,3 +1047,124 @@ pub fn extract_xar(data: &[u8], max_one: usize, max_total: usize, max_files: usi
     }
     out
 }
+
+// ============================================================================
+// Windows Shell Link (`.lnk`) Parser (MS-SHLLINK)
+// ============================================================================
+
+const LNK_MAGIC: &[u8; 20] = &[
+    0x4C, 0x00, 0x00, 0x00, // HeaderSize = 76
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46, // CLSID_ShellLink
+];
+
+pub fn is_lnk(data: &[u8]) -> bool {
+    data.len() >= 76 && data.starts_with(LNK_MAGIC)
+}
+
+/// Extract target paths, arguments, and environment-variable command blocks from a Windows `.lnk`
+/// file, returning `(extracted_text, suspicious_lolbin)`.
+pub fn extract_lnk_info(data: &[u8], max_out: usize) -> (String, bool) {
+    if !is_lnk(data) {
+        return (String::new(), false);
+    }
+    let flags = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+    let has_idlist = (flags & 0x01) != 0;
+    let has_linkinfo = (flags & 0x02) != 0;
+    let has_name = (flags & 0x04) != 0;
+    let has_relpath = (flags & 0x08) != 0;
+    let has_workdir = (flags & 0x10) != 0;
+    let has_args = (flags & 0x20) != 0;
+    let has_icon = (flags & 0x40) != 0;
+    let is_unicode = (flags & 0x80) != 0;
+
+    let mut pos = 76usize;
+    let mut parts: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+
+    let mut push_part = |s: String| {
+        let t = s.trim();
+        if !t.is_empty() && total_chars < max_out {
+            total_chars += t.len() + 1;
+            parts.push(t.to_string());
+        }
+    };
+
+    if has_idlist && pos + 2 <= data.len() {
+        let sz = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos = pos.saturating_add(2).saturating_add(sz).min(data.len());
+    }
+
+    if has_linkinfo && pos + 4 <= data.len() {
+        let li_sz = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        if li_sz >= 28 && pos + li_sz <= data.len() {
+            let li = &data[pos..pos + li_sz];
+            let li_flags = u32::from_le_bytes([li[8], li[9], li[10], li[11]]);
+            if (li_flags & 1) != 0 {
+                let base_off = u32::from_le_bytes([li[16], li[17], li[18], li[19]]) as usize;
+                if base_off < li.len() {
+                    let end = memchr::memchr(0, &li[base_off..]).map_or(li.len(), |x| base_off + x);
+                    push_part(String::from_utf8_lossy(&li[base_off..end]).into_owned());
+                }
+            }
+            pos += li_sz;
+        } else {
+            pos = data.len();
+        }
+    }
+
+    // StringData section: counted strings (u16 char count; UTF-16LE if IsUnicode else ANSI)
+    for present in [has_name, has_relpath, has_workdir, has_args, has_icon] {
+        if !present {
+            continue;
+        }
+        if pos + 2 > data.len() {
+            break;
+        }
+        let count = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if is_unicode {
+            let blen = count.saturating_mul(2);
+            if pos + blen > data.len() {
+                break;
+            }
+            let u16s: Vec<u16> = data[pos..pos + blen]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            push_part(String::from_utf16_lossy(&u16s));
+            pos += blen;
+        } else {
+            if pos + count > data.len() {
+                break;
+            }
+            push_part(String::from_utf8_lossy(&data[pos..pos + count]).into_owned());
+            pos += count;
+        }
+    }
+
+    // ExtraData blocks: look for EnvironmentVariableDataBlock (0xA0000001)
+    while pos + 8 <= data.len() {
+        let bsz = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        if bsz < 8 || pos + bsz > data.len() {
+            break;
+        }
+        let sig = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
+        if sig == 0xA000_0001 && bsz >= 268 {
+            let ansi = &data[pos + 8..pos + 268];
+            let end = memchr::memchr(0, ansi).unwrap_or(ansi.len());
+            push_part(String::from_utf8_lossy(&ansi[..end]).into_owned());
+        }
+        pos += bsz;
+    }
+
+    let joined = parts.join(" ");
+    let lower = joined.to_ascii_lowercase();
+    const LOLBINS: &[&str] = &[
+        "powershell", "pwsh", "cmd.exe", "cmd /c", "cmd /k", "mshta",
+        "wscript", "cscript", "rundll32", "regsvr32", "certutil",
+        "bitsadmin", "msiexec", "forfiles", "conhost", "wmic", "curl ", "wget ",
+    ];
+    let suspicious = LOLBINS.iter().any(|k| lower.contains(k));
+    (joined, suspicious)
+}

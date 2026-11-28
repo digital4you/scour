@@ -744,5 +744,55 @@ fn test_rar_xar_and_pdf_aes256() {
     xar.extend_from_slice(&z_pay);
     assert_eq!(Scanner::new(&db, &lim).scan(&xar), Some("Test.Payload".into()));
 
+    // 4. Windows `.lnk` Shell Link with suspicious PowerShell -enc command -> extracts + flags suspicious_lnk
+    let mut lnk = vec![0u8; 76];
+    lnk[..20].copy_from_slice(&[
+        0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+    ]);
+    // LinkFlags: HasArguments (0x20) | IsUnicode (0x80)
+    lnk[20..24].copy_from_slice(&(0xA0u32).to_le_bytes());
+    let arg_str = "powershell.exe -NoP PAYLOAD_HIT";
+    let u16s: Vec<u16> = arg_str.encode_utf16().collect();
+    lnk.extend_from_slice(&(u16s.len() as u16).to_le_bytes());
+    for u in u16s {
+        lnk.extend_from_slice(&u.to_le_bytes());
+    }
+    let lrep = Scanner::new(&db, &lim).scan_report(&lnk, false);
+    assert_eq!(lrep.detected_type, "lnk");
+    assert!(lrep.signals.suspicious_lnk);
+    assert_eq!(lrep.matches, vec!["Test.Payload"]);
+    // Also verify `--alert-lnk` fires even without signature match
+    let mut lnk_clean = vec![0u8; 76];
+    lnk_clean[..20].copy_from_slice(&lnk[..20]);
+    lnk_clean[20..24].copy_from_slice(&(0x20u32).to_le_bytes()); // ANSI args
+    let cmd_s = b"cmd.exe /c whoami";
+    lnk_clean.extend_from_slice(&(cmd_s.len() as u16).to_le_bytes());
+    lnk_clean.extend_from_slice(cmd_s);
+    let mut lnk_lim = lim.clone();
+    lnk_lim.alert_lnk = true;
+    let lrep2 = Scanner::new(&db, &lnk_lim).scan_report(&lnk_clean, false);
+    assert!(lrep2.signals.suspicious_lnk);
+    assert_eq!(lrep2.matches, vec!["Heuristics.Policy.SuspiciousLnk"]);
+
+    // 5. PE Authenticode detection (`signals.signed`)
+    let mut pe = vec![0u8; 0x300];
+    pe[0] = b'M'; pe[1] = b'Z';
+    pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x80 + 20..0x80 + 22].copy_from_slice(&0xe0u16.to_le_bytes()); // opt_sz
+    pe[0x98..0x9a].copy_from_slice(&0x010bu16.to_le_bytes()); // PE32
+    // DataDirectory[4] at opt_off + 128 = 0x98 + 0x80 = 0x118
+    pe[0x118..0x11c].copy_from_slice(&0x200u32.to_le_bytes()); // cert file offset
+    pe[0x11c..0x120].copy_from_slice(&32u32.to_le_bytes());    // cert size
+    // WIN_CERTIFICATE at 0x200: dwLength=32, wRevision=0x0200, wType=0x0002, DER SEQUENCE 0x30
+    pe[0x200..0x204].copy_from_slice(&32u32.to_le_bytes());
+    pe[0x204..0x206].copy_from_slice(&0x0200u16.to_le_bytes());
+    pe[0x206..0x208].copy_from_slice(&0x0002u16.to_le_bytes());
+    pe[0x208] = 0x30;
+    assert!(crate::unpack::has_authenticode(&pe));
+    let prep = Scanner::new(&db, &lim).scan_report(&pe, false);
+    assert!(prep.signals.signed);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

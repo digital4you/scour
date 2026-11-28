@@ -100,6 +100,7 @@ pub fn detected_label(b: &[u8], kind: Kind) -> &'static str {
     }
     if crate::containers::is_rtf(b) { return "rtf"; }
     if crate::containers::is_onenote(b) { return "onenote"; }
+    if crate::containers::is_lnk(b) { return "lnk"; }
     match kind {
         Kind::Pe => "pe",
         Kind::Elf => "elf",

@@ -148,6 +148,7 @@ pub fn load_config(path: &Path) -> Result<FileConfig> {
             ("alerts", "pdf_js") | ("", "alert_pdf_js") => cfg.limits.alert_pdf_js = parse_bool(val)?,
             ("alerts", "svg_script") | ("", "alert_svg_script") => cfg.limits.alert_svg_script = parse_bool(val)?,
             ("alerts", "polyglot") | ("", "alert_polyglot") => cfg.limits.alert_polyglot = parse_bool(val)?,
+            ("alerts", "lnk") | ("", "alert_lnk") => cfg.limits.alert_lnk = parse_bool(val)?,
 
             (sec, other) => bail!("{}:{}: unknown config key [{sec}].{other}", path.display(), lineno + 1),
         }

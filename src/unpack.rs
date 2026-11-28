@@ -748,3 +748,47 @@ pub fn extract_embedded_pe<'a>(data: &'a [u8]) -> Vec<&'a [u8]> {
     }
     out
 }
+
+/// Check whether a PE binary carries a structurally valid Authenticode PKCS#7 Security Directory
+/// (`IMAGE_DIRECTORY_ENTRY_SECURITY`, `WIN_CERTIFICATE` with `wCertificateType == 0x0002`).
+pub fn has_authenticode(data: &[u8]) -> bool {
+    if data.len() < 0x80 || &data[..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([data[0x3c], data[0x3d], data[0x3e], data[0x3f]]) as usize;
+    if pe_off + 26 > data.len() || &data[pe_off..pe_off + 4] != b"PE\0\0" {
+        return false;
+    }
+    let opt_off = pe_off + 24;
+    let opt_sz = u16::from_le_bytes([data[pe_off + 20], data[pe_off + 21]]) as usize;
+    let magic = u16::from_le_bytes([data[opt_off], data[opt_off + 1]]);
+    // DataDirectory[4] (Security Table): file offset + size (NOTE: Security dir uses file offset, not RVA!)
+    let sec_dir_rel = match magic {
+        0x010b => 96 + 4 * 8,  // PE32: 128
+        0x020b => 112 + 4 * 8, // PE32+: 144
+        _ => return false,
+    };
+    if opt_sz < sec_dir_rel + 8 || opt_off + sec_dir_rel + 8 > data.len() {
+        return false;
+    }
+    let cert_off = u32::from_le_bytes([
+        data[opt_off + sec_dir_rel],
+        data[opt_off + sec_dir_rel + 1],
+        data[opt_off + sec_dir_rel + 2],
+        data[opt_off + sec_dir_rel + 3],
+    ]) as usize;
+    let cert_sz = u32::from_le_bytes([
+        data[opt_off + sec_dir_rel + 4],
+        data[opt_off + sec_dir_rel + 5],
+        data[opt_off + sec_dir_rel + 6],
+        data[opt_off + sec_dir_rel + 7],
+    ]) as usize;
+    if cert_off == 0 || cert_sz < 16 || cert_off.checked_add(cert_sz).is_none_or(|e| e > data.len()) {
+        return false;
+    }
+    let wc = &data[cert_off..cert_off + cert_sz];
+    let dw_len = u32::from_le_bytes([wc[0], wc[1], wc[2], wc[3]]) as usize;
+    let w_type = u16::from_le_bytes([wc[6], wc[7]]);
+    // WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002, followed by ASN.1 DER SEQUENCE (0x30)
+    dw_len >= 16 && dw_len <= cert_sz && w_type == 0x0002 && wc.get(8) == Some(&0x30)
+}

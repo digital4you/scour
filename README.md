@@ -1,5 +1,9 @@
 # scour
 
+[![CI](https://github.com/digital4you/scour/actions/workflows/ci.yml/badge.svg)](https://github.com/digital4you/scour/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](Cargo.toml)
+
 A fast, low-memory, Landlock-sandboxed **file-upload security & malware scanning API** written in pure Rust.
 
 `scour` compiles ClamAV® signature databases, YARA rules, and threat-intel hash feeds into a single read-only memory-mapped database (`.scdb`), then serves a rich JSON **HTTP/1.1 REST API** (over TCP or an air-gapped Unix socket) — plus an optional stateless `clamd` `INSTREAM` adapter for existing mail gateways and self-hosted apps.
@@ -28,6 +32,8 @@ Idle memory stays around **6–9 MiB RSS (<1 MiB anonymous RAM)** compared to ~1
 | Official signatures loaded | 100% | **99.9998%** (+133 `.cdb` rules; only 8 body/LDB rules skipped out of 3.63M) |
 | Compile time / peak RAM (`VmHWM`) | – | **19.0 s / 573 MB** |
 | Concurrent soak (HTTP + compat + 5 live reloads) | – | **27,066 scans in 12.0 s (2,249 req/s, 0 errors)** |
+| Live MalwareBazaar eval (93 real malware samples, 56.5 MiB) | 14 / 93 (107.6 s, 963 MiB) | **14 / 14 sig parity + 21 policy alerts = 35 / 93 (9.5 s, 8.4 MiB)** |
+| Distributed `libFuzzer` + ASan (`overflow-checks=true`, 12 targets) | – | **~746M execs / 48 CPU-hours, 39,856 edges, 0 unresolved crashes** |
 
 ## Features
 
@@ -115,15 +121,16 @@ scour scan --db sigs.scdb [--threads N] [--allmatch] [--alert-macros] FILE_OR_DI
 
 ## Fuzzing
 
-`scour` ships both a stable-Rust multi-threaded mutation fuzzer and `cargo-fuzz` targets (`fuzz/`):
+`scour` ships both a stable-Rust multi-threaded mutation fuzzer (`fuzz_runner`) and **12 focused `cargo-fuzz` / LLVM `libFuzzer` targets** (`fuzz/fuzz_targets/`: `fuzz_scanner`, `fuzz_http`, `fuzz_sigs`, `fuzz_archives`, `fuzz_rar`, `fuzz_upx`, `fuzz_nsis`, `fuzz_pdf`, `fuzz_ole2`, `fuzz_mime`, `fuzz_docs`, `fuzz_img`, plus the combined `fuzz_parsers`) compiled with `[profile.fuzz]` (`overflow-checks = true`). Prior to `v0.1.0`, all 12 targets completed a **48-CPU-hour (~746M executions)** distributed ASan fuzzing campaign.
 
 ```sh
 # Stable Rust (zero extra tools):
 cargo run --profile fuzz --bin fuzz_runner -- --secs 30 --threads 4 /path/to/seed_corpus
 
 # Nightly libFuzzer / OSS-Fuzz:
-cargo +nightly fuzz run fuzz_parsers
 cargo +nightly fuzz run fuzz_scanner
+cargo +nightly fuzz run fuzz_archives
+cargo +nightly fuzz run fuzz_http
 ```
 
 ## Development Transparency, Upstream Compatibility & Security

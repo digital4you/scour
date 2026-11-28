@@ -2,6 +2,7 @@
 name = "scour"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Fast, low-memory, Landlock-sandboxed file-upload security & malware scanning API in pure Rust"
 
 [dependencies]

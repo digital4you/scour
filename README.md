@@ -108,3 +108,13 @@ scour scan --db sigs.scdb [--threads N] [--allmatch] [--alert-macros] FILE_OR_DI
 - **64-bit word-blocked 3-bit Bloom filters:** 4-byte anchor tables test 3 bits inside a single `u64` (~0.07% FPR) with 4× unrolled scanning and nocase anchors folded directly in.
 - **Fixed-offset fast path (`SEC_FIXED`):** ~52,500 narrow fixed-offset triggers scan ~1 KB instead of the whole file.
 - **Streaming `.scdb` compiler:** writes large sections directly to disk and drops them immediately (~573 MB peak RAM).
+
+## Development Transparency, Upstream Compatibility & Security
+
+- **AI-assisted development:** `scour` was built using AI-assisted development under human direction, architecture, and review. Because this is security-critical parsing code, safety does not rest on trust alone: every parser is written in memory-safe Rust with strict bounds/cycle/allocation caps, runs behind unconditional Linux Landlock + `FROM scratch` seccomp isolation, and is validated against `clamd 1.5.4` (1,257/1,257 differential parity), 1,937 clean real-world files (0 FPs), and concurrent reload soak tests (27,066 scans, 0 errors).
+- **Upstream signature format drift:** Cisco Talos occasionally introduces new ClamAV signature modifiers or extensions. `scour compile` handles unknown/future syntax gracefully by skipping only the unrecognized rules and printing an explicit `Skipped (...)` breakdown — operators should monitor for sudden jumps in the skipped count after `freshclam` updates.
+- **Audit status & vulnerability reporting:** `scour` is early-stage (`v0.1`) and has not yet undergone an independent third-party security audit. Always deploy it inside the provided sandboxed container tiers, and see [`SECURITY.md`](SECURITY.md) to report parser crashes, DoS bugs, or evasion bypasses privately.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

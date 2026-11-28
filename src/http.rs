@@ -146,7 +146,7 @@ fn auth_ok(headers: &[(String, String)], expected_key: Option<&str>) -> bool {
 
 /// Read HTTP request head (`Method Target HTTP/1.x\r\nHeaders\r\n\r\n`) and any body bytes
 /// already received in the same socket read.
-fn read_head(s: &mut HttpConn) -> Result<Option<(String, String, Vec<(String, String)>, Vec<u8>)>> {
+fn read_head<R: Read>(s: &mut R) -> Result<Option<(String, String, Vec<(String, String)>, Vec<u8>)>> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -182,7 +182,7 @@ fn read_head(s: &mut HttpConn) -> Result<Option<(String, String, Vec<(String, St
 }
 
 /// Read body strictly bounded by `max_len`, spilling to a private unlinked temp file above 4 MiB.
-fn read_body_fixed(s: &mut HttpConn, leftover: &[u8], content_len: u64, max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
+fn read_body_fixed<R: Read>(s: &mut R, leftover: &[u8], content_len: u64, max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
     if content_len > max_len {
         return Ok(None);
     }
@@ -222,7 +222,7 @@ fn read_body_fixed(s: &mut HttpConn, leftover: &[u8], content_len: u64, max_len:
     }
 }
 
-fn read_body_chunked(s: &mut HttpConn, leftover: &[u8], max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
+fn read_body_chunked<R: Read>(s: &mut R, leftover: &[u8], max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
     let mut reader = std::io::Cursor::new(leftover).chain(s);
     let mut mem = Vec::new();
     let mut file: Option<std::fs::File> = None;
@@ -617,4 +617,39 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Fuzz entrypoint for all HTTP/1.1 request, chunked-transfer, multipart, auth, and MIME-mismatch parsers.
+pub(crate) fn fuzz_http_parsers(data: &[u8]) {
+    let mut cur = std::io::Cursor::new(data);
+    let tmp = std::env::temp_dir();
+    if let Ok(Some((_method, target, headers, leftover))) = read_head(&mut cur) {
+        let _ = auth_ok(&headers, Some("fuzz-secret-key"));
+        let (_path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+        let _ = query_flag(query, "allmatch");
+        let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
+        let _ = is_mime_mismatch(ct, "pe");
+        let is_chunked = headers
+            .iter()
+            .find(|(k, _)| k == "transfer-encoding")
+            .is_some_and(|(_, v)| v.to_ascii_lowercase().contains("chunked"));
+        let body = if is_chunked {
+            read_body_chunked(&mut cur, &leftover, 256 << 10, &tmp).ok().flatten()
+        } else {
+            let clen = headers
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .and_then(|(_, v)| v.parse::<u64>().ok())
+                .unwrap_or(leftover.len() as u64)
+                .min(256 << 10);
+            read_body_fixed(&mut cur, &leftover, clen, 256 << 10, &tmp).ok().flatten()
+        };
+        if let Some(d) = body {
+            let _ = extract_multipart_files(d.as_slice(), ct);
+        }
+    }
+    // Also fuzz chunked & multipart parsers directly on raw bytes
+    let mut empty = std::io::Cursor::new(&[][..]);
+    let _ = read_body_chunked(&mut empty, data, 256 << 10, &tmp);
+    let _ = extract_multipart_files(data, "multipart/form-data; boundary=BOUND");
 }

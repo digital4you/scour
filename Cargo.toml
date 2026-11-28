@@ -38,3 +38,4 @@ panic = "abort"
 inherits = "release"
 panic = "unwind"
 debug = true
+overflow-checks = true

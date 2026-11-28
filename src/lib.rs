@@ -122,4 +122,9 @@ pub mod fuzzing {
             let _ = crate::http::is_mime_mismatch(s, "pe");
         }
     }
+
+    /// Hammer HTTP/1.1 request, chunked-body, multipart, and auth parsers on arbitrary bytes.
+    pub fn fuzz_http(data: &[u8]) {
+        crate::http::fuzz_http_parsers(data);
+    }
 }

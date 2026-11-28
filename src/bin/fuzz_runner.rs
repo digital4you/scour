@@ -75,6 +75,8 @@ fn builtin_seeds() -> Vec<Vec<u8>> {
     seeds.push(b"<a href=\"data:application/octet-stream;base64,TVqQAA==\">x</a>".to_vec());
     seeds.push(b"<?php eval(gzinflate(base64_decode('eJzLSM3JyQcABJgB8g=='))); ?>".to_vec());
     seeds.push(b"powershell -enc SQBFAFgA".to_vec());
+    seeds.push(b"POST /scan?policy=strict&allmatch=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fuzz-secret-key\r\nContent-Type: multipart/form-data; boundary=BOUND\r\nContent-Length: 96\r\n\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nhi\r\n--BOUND--\r\n".to_vec());
+    seeds.push(b"POST /scan HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec());
     seeds
 }
 
@@ -256,7 +258,7 @@ fn main() {
             let slowest = slowest.clone();
             let crash_dir = crash_dir.clone();
             scope.spawn(move || {
-                let mut rng = Rng(0x9E37_79B9_7F4A_7C15u64 ^ ((tid as u64 + 1) * 0xBF58_476D_1CE4_E5B9));
+                let mut rng = Rng(0x9E37_79B9_7F4A_7C15u64 ^ (tid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
                 let mut buf = Vec::with_capacity(8192);
                 let scdb_tmp = crash_dir.join(format!("fuzz-db-{tid}.scdb"));
                 while Instant::now() < deadline {
@@ -266,6 +268,7 @@ fn main() {
                         fuzzing::fuzz_all_parsers(&buf);
                         fuzzing::fuzz_scanner(&db, &buf);
                         fuzzing::fuzz_sig_parsers(&buf);
+                        fuzzing::fuzz_http(&buf);
                         if buf.starts_with(b"SCDB") {
                             let _ = std::fs::write(&scdb_tmp, &buf);
                             let _ = Db::open(&scdb_tmp);

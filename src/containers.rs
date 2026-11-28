@@ -347,7 +347,7 @@ fn hex_nib(b: u8) -> Option<u8> {
 /// `u32 class_len + class_name`, `u32 topic_len + topic`, `u32 item_len + item`,
 /// `u32 native_size + native_bytes`. If `native_bytes` is a `Package` (Ole10Native), unwrap that too!
 fn unwrap_ole10_object(b: &[u8]) -> Option<Vec<u8>> {
-    let rd32 = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let rd32 = |o: usize| b.get(o..o.checked_add(4)?).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     if rd32(0)? != 0x0000_0501 {
         return None;
     }
@@ -422,7 +422,7 @@ pub fn extract_onenote_files(data: &[u8], max_one: usize, max_total: usize) -> V
         let Some(rel) = memchr::memmem::find(&data[pos..], &WEBAPP_TAG) else { break };
         let start = pos + rel;
         pos = start + 4;
-        let len_hdr = &data[start + 4..start + 7];
+        let Some(len_hdr) = data.get(start + 4..start + 7) else { break };
         let cb_len = (u16::from_le_bytes([len_hdr[1], len_hdr[2]]) >> 2) as usize;
         let payload_start = start + 7;
         let budget = max_one.min(max_total.saturating_sub(total));

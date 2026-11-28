@@ -821,4 +821,8 @@ fn test_fuzz_regressions_elf_overflow_and_corrupt_7z() {
     let ext = crate::containers::extract_7z(&bad7z, 512 << 10, 2 << 20, 64);
     assert!(ext.items.is_empty());
     assert!(!ext.encrypted_seen);
+
+    // 3. OneNote WebApp tag (`\x15\x12\x00\x44`) at EOF must not panic slicing 3-byte length header
+    let eof_one = b"AAA\x15\x12\x00\x44";
+    assert!(crate::containers::extract_onenote_files(eof_one, 512 << 10, 2 << 20).is_empty());
 }

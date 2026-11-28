@@ -40,3 +40,66 @@ path = "fuzz_targets/fuzz_http.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_rar"
+path = "fuzz_targets/fuzz_rar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_upx"
+path = "fuzz_targets/fuzz_upx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_nsis"
+path = "fuzz_targets/fuzz_nsis.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pdf"
+path = "fuzz_targets/fuzz_pdf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ole2"
+path = "fuzz_targets/fuzz_ole2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mime"
+path = "fuzz_targets/fuzz_mime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_archives"
+path = "fuzz_targets/fuzz_archives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_docs"
+path = "fuzz_targets/fuzz_docs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_img"
+path = "fuzz_targets/fuzz_img.rs"
+test = false
+doc = false
+bench = false

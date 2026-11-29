@@ -884,6 +884,18 @@ fn handle_control_client(mut stream: TcpStream, st: Arc<AgentState>) {
     }
 }
 
+fn clean_canonical_path(p: &Path) -> PathBuf {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = c.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") && rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    c
+}
+
 pub fn run_agent(cfg: AgentConfig) -> Result<()> {
     // Bind control API FIRST so port-in-use fails cleanly before spawning child workers
     let listener = TcpListener::bind(&cfg.listen_addr)
@@ -911,7 +923,7 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
     let watch_paths: Vec<PathBuf> = cfg
         .watch_paths
         .iter()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .map(|p| clean_canonical_path(p))
         .collect();
     let settings = RuntimeSettings {
         auto_quarantine: cfg.auto_quarantine,

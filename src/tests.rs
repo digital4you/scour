@@ -834,3 +834,47 @@ fn test_fuzz_regressions_elf_overflow_and_corrupt_7z() {
     fat_loop[20..24].copy_from_slice(&32u32.to_be_bytes()); // slice_sz = 32
     assert!(crate::filetype::macho_info(&fat_loop).is_none());
 }
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn test_quarantine_vault_roundtrip_and_feed_registry() {
+    let dir = std::env::temp_dir().join(format!("scour_quar_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("dropper.exe");
+    let payload = b"MZ\x90\x00SUPER_SECRET_MALWARE_PAYLOAD_BYTES";
+    std::fs::write(&sample, payload).unwrap();
+
+    let mut vault = crate::agent::QuarantineVault::open(dir.join("vault")).unwrap();
+    let res = crate::agent::ScanResult {
+        clean: false,
+        verdict: "infected".into(),
+        matches: vec!["Win.Test.Dropper".into()],
+        detected_type: "pe".into(),
+        blake3: blake3::hash(payload).to_hex().to_string(),
+        size: payload.len() as u64,
+    };
+    let entry = vault.quarantine_file(&sample, &res).unwrap();
+    assert!(!sample.exists(), "original file should be removed after quarantine");
+    assert_eq!(vault.list().len(), 1);
+
+    // Verify stored blob is XOR-masked (does NOT contain cleartext payload!)
+    let stored = std::fs::read(dir.join("vault").join(format!("{}.quar", entry.id))).unwrap();
+    assert!(stored.starts_with(b"SCQR\x01\0\0\0"));
+    assert!(!stored.windows(10).any(|w| w == b"SUPER_SECR"), "quarantined blob must be XOR-masked");
+
+    // Re-open vault from disk ledger and restore cleanly
+    let mut vault2 = crate::agent::QuarantineVault::open(dir.join("vault")).unwrap();
+    assert_eq!(vault2.list().len(), 1);
+    let restored = vault2.restore(&entry.id).unwrap();
+    assert_eq!(restored, sample);
+    assert_eq!(std::fs::read(&sample).unwrap(), payload);
+    assert!(vault2.list().is_empty());
+
+    // Verify feed registry lists expected feeds
+    let feeds_txt = crate::update::list_feeds_text();
+    for id in ["clamav", "malwarebazaar", "eset", "yara-forge", "sanesecurity", "amnesty"] {
+        assert!(feeds_txt.contains(id), "missing feed {id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

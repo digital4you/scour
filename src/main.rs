@@ -34,9 +34,43 @@ USAGE:
       --threads N            worker threads (default: CPU count)
       --cache-size N         BLAKE3 result cache entries (default 65536, 0 to disable)
       --stream-max-length N  max upload/stream size in bytes (default 100M)
-      --tmpdir DIR           spill directory for uploads > 4 MiB (default $TMPDIR or /var/tmp)
+      --tmpdir DIR           spill directory for uploads > 4 MiB (default OS temp dir)
       --check-interval S     seconds between database reload checks (default 60, 0 to disable)
       --read-timeout S       socket read/write timeout (default 120)
+
+  scour update [OPTIONS]
+      Download curated threat-intel feeds (ClamAV, MalwareBazaar, ESET, YARA-Forge,
+      Sanesecurity, AmnestyTech) with ETag caching, compile into .scdb, and reload.
+      --list-feeds           list available signature feeds & licenses
+      --feeds LIST           comma-separated feeds (default: clamav,eset,yara-forge)
+      --feeds-dir DIR        directory to cache downloaded feeds (default: ./feeds)
+      -o FILE.scdb           compile downloaded feeds into this .scdb database
+      --clamav-dir DIR       existing ClamAV database directory (e.g. /var/lib/clamav)
+      --clamav-mirror URL    fetch main.cvd/daily.cvd from a private mirror URL
+      --no-freshclam         do not invoke local freshclam
+      --abusech-key KEY      auth.abuse.ch API key for malwarebazaar feed
+      --extra PATH           additional local signature file/directory (repeatable)
+      --include-pua          include Potentially Unwanted Application (.pua) rules
+      --reload-url URL       POST to running scour serve /reload after compiling
+      --api-key KEY          API key for --reload-url
+
+  scour agent [OPTIONS]
+      Privilege-separated server/desktop endpoint daemon: watches directories,
+      streams files to a sandboxed scour serve worker, manages quarantine, and
+      serves a local Control API + SSE event stream for desktop UIs.
+      --listen ADDR          local control API address (default: 127.0.0.1:8081)
+      --api-key KEY          optional API key for control API
+      --db FILE.scdb         auto-spawn a sandboxed local scour serve worker for this DB
+      --scanner-url URL      connect to an existing scour serve (e.g. http://127.0.0.1:8080)
+      --scanner-api-key KEY  API key for --scanner-url
+      --watch DIR            directory to watch recursively (repeatable)
+      --exclude SUBSTR       path substring to exclude (repeatable)
+      --quarantine-dir DIR   quarantine vault directory (default: ./quarantine)
+      --feeds-dir DIR        feeds cache dir for POST /agent/update (default: ./feeds)
+      --feeds LIST           comma-separated feeds for updates
+      --clamav-dir DIR       ClamAV directory for updates
+      --no-quarantine        detect & report without auto-quarantining
+      --policy-strict        enable strict policy alerts (macros, PDF JS, .lnk, polyglot)
 
 LIMITS & POLICY ALERTS (scan and serve):
   --max-file-size N   --max-scan-size N   --max-recursion N   --max-files N
@@ -60,6 +94,14 @@ impl Args {
         let v = self.0.remove(i + 1);
         self.0.remove(i);
         Some(v)
+    }
+    #[cfg(feature = "endpoint")]
+    fn take_all(&mut self, flag: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(v) = self.take(flag) {
+            out.push(v);
+        }
+        out
     }
     fn has(&mut self, flag: &str) -> bool {
         if let Some(i) = self.0.iter().position(|a| a == flag) {
@@ -273,7 +315,7 @@ fn run() -> Result<()> {
                 .map(PathBuf::from)
                 .or(fcfg.tmpdir)
                 .or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+                .unwrap_or_else(std::env::temp_dir);
             let check_interval = args
                 .take("--check-interval")
                 .map(|v| v.parse().map(Duration::from_secs))
@@ -314,6 +356,95 @@ fn run() -> Result<()> {
                 read_timeout,
                 cache_size,
             })?;
+        }
+        "update" => {
+            #[cfg(not(feature = "endpoint"))]
+            bail!("this scour binary was built without the 'endpoint' feature (container-minimal build)");
+            #[cfg(feature = "endpoint")]
+            {
+                if args.has("--list-feeds") {
+                    print!("{}", scour::update::list_feeds_text());
+                    return Ok(());
+                }
+                let feeds: Vec<String> = match args.take("--feeds") {
+                    Some(s) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                    None => scour::update::default_feed_ids(),
+                };
+                let feeds_dir = args.take("--feeds-dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./feeds"));
+                let out_db = args.take("-o").map(PathBuf::from);
+                let clamav_dir = args.take("--clamav-dir").map(PathBuf::from);
+                let clamav_mirror = args.take("--clamav-mirror");
+                let run_freshclam = !args.has("--no-freshclam");
+                let abusech_key = args.take("--abusech-key");
+                let extra_inputs: Vec<PathBuf> = args.take_all("--extra").into_iter().map(PathBuf::from).collect();
+                let include_pua = args.has("--include-pua");
+                let reload_url = args.take("--reload-url");
+                let api_key = args.take("--api-key");
+                if !args.0.is_empty() {
+                    bail!("unexpected arguments: {:?}", args.0);
+                }
+                let rep = scour::update::run_update(&scour::update::UpdateOptions {
+                    feeds,
+                    feeds_dir,
+                    out_db,
+                    clamav_dir,
+                    clamav_mirror,
+                    run_freshclam,
+                    extra_inputs,
+                    include_pua,
+                    abusech_key,
+                    reload_url,
+                    api_key,
+                })?;
+                eprintln!(
+                    "scour update: finished {} feed(s) in {:.1}s (compiled={}, reloaded={})",
+                    rep.feeds.len(),
+                    rep.elapsed_ms as f64 / 1000.0,
+                    rep.compiled_db.is_some(),
+                    rep.reloaded
+                );
+            }
+        }
+        "agent" => {
+            #[cfg(not(feature = "endpoint"))]
+            bail!("this scour binary was built without the 'endpoint' feature (container-minimal build)");
+            #[cfg(feature = "endpoint")]
+            {
+                let listen_addr = args.take("--listen").unwrap_or_else(|| "127.0.0.1:8081".into());
+                let api_key = args.take("--api-key");
+                let db_path = args.take("--db").map(PathBuf::from);
+                let scanner_url = args.take("--scanner-url");
+                let scanner_api_key = args.take("--scanner-api-key");
+                let watch_paths: Vec<PathBuf> = args.take_all("--watch").into_iter().map(PathBuf::from).collect();
+                let excludes = args.take_all("--exclude");
+                let quarantine_dir = args.take("--quarantine-dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./quarantine"));
+                let feeds_dir = args.take("--feeds-dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./feeds"));
+                let feeds: Vec<String> = match args.take("--feeds") {
+                    Some(s) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                    None => scour::update::default_feed_ids(),
+                };
+                let clamav_dir = args.take("--clamav-dir").map(PathBuf::from);
+                let auto_quarantine = !args.has("--no-quarantine");
+                let policy_strict = args.has("--policy-strict");
+                if !args.0.is_empty() {
+                    bail!("unexpected arguments: {:?}", args.0);
+                }
+                scour::agent::run_agent(scour::agent::AgentConfig {
+                    listen_addr,
+                    api_key,
+                    scanner_url,
+                    scanner_api_key,
+                    db_path,
+                    watch_paths,
+                    excludes,
+                    quarantine_dir,
+                    feeds_dir,
+                    feeds,
+                    clamav_dir,
+                    auto_quarantine,
+                    policy_strict,
+                })?;
+            }
         }
         "-h" | "--help" | "help" => print!("{USAGE}"),
         other => bail!("unknown command {other:?}\n\n{USAGE}"),

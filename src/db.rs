@@ -73,6 +73,25 @@ pub const CDB_FLAG_ENC_WANT: u32 = 1 << 2;
 pub const KIND_NDB: u8 = 0;
 pub const KIND_LDB: u8 = 1;
 
+/// Cross-platform change-detection fingerprint for `.scdb` reload checks.
+pub fn metadata_file_id(md: &std::fs::Metadata) -> (u64, u64, i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (md.dev(), md.ino(), md.mtime())
+    }
+    #[cfg(not(unix))]
+    {
+        let (secs, nanos) = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        (md.len(), secs, nanos)
+    }
+}
+
 pub const SUB_HEX1: u32 = 0;
 pub const SUB_HEX2: u32 = 1;
 pub const SUB_PCRE: u32 = 2;
@@ -435,6 +454,7 @@ impl Db {
         let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let md = f.metadata()?;
         let map = unsafe { Mmap::map(&f)? };
+        #[cfg(unix)]
         let _ = map.advise(memmap2::Advice::Random);
         if map.len() < 16 || &map[..8] != MAGIC {
             bail!("{}: not a scour v7 database (recompile with `scour compile`)", path.display());
@@ -455,11 +475,10 @@ impl Db {
             }
             sec[id] = (off, len);
         }
-        use std::os::unix::fs::MetadataExt;
         let db = Db {
             map,
             sec,
-            file_id: (md.dev(), md.ino(), md.mtime()),
+            file_id: metadata_file_id(&md),
             pcre_cache: RwLock::new(HashMap::new()),
             cdb_cache: RwLock::new(HashMap::new()),
         };

@@ -1676,15 +1676,37 @@ pub fn compile(inputs: &[PathBuf], out: &Path) -> Result<()> {
     compile_with_opts(inputs, out, CompileOptions::default())
 }
 
+fn collect_input_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut dirs = Vec::new();
+    let mut v: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_dir() {
+            dirs.push(p);
+        } else if p.is_file() {
+            v.push(p);
+        }
+    }
+    v.sort();
+    dirs.sort();
+    let stems_with_cld: HashSet<_> = v
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "cld"))
+        .filter_map(|p| p.file_stem().map(|s| s.to_owned()))
+        .collect();
+    v.retain(|p| !(p.extension().is_some_and(|e| e == "cvd") && p.file_stem().is_some_and(|s| stems_with_cld.contains(s))));
+    out.extend(v);
+    for d in dirs {
+        collect_input_files(&d, out)?;
+    }
+    Ok(())
+}
+
 pub fn compile_with_opts(inputs: &[PathBuf], out: &Path, opts: CompileOptions) -> Result<()> {
     let mut files: Vec<PathBuf> = Vec::new();
     for p in inputs {
         if p.is_dir() {
-            let mut v: Vec<PathBuf> = std::fs::read_dir(p)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
-            v.sort();
-            let stems_with_cld: HashSet<_> = v.iter().filter(|p| p.extension().is_some_and(|e| e == "cld")).filter_map(|p| p.file_stem().map(|s| s.to_owned())).collect();
-            v.retain(|p| !(p.extension().is_some_and(|e| e == "cvd") && p.file_stem().is_some_and(|s| stems_with_cld.contains(s))));
-            files.extend(v);
+            collect_input_files(p, &mut files)?;
         } else {
             files.push(p.clone());
         }

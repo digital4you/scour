@@ -17,6 +17,7 @@ use anyhow::{bail, Result};
 use memmap2::Mmap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ const SPILL_AT: usize = 4 << 20;
 
 pub enum HttpConn {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -33,6 +35,7 @@ impl Read for HttpConn {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             HttpConn::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
             HttpConn::Unix(s) => s.read(buf),
         }
     }
@@ -42,12 +45,14 @@ impl Write for HttpConn {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             HttpConn::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
             HttpConn::Unix(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             HttpConn::Tcp(s) => s.flush(),
+            #[cfg(unix)]
             HttpConn::Unix(s) => s.flush(),
         }
     }
@@ -57,12 +62,14 @@ impl HttpConn {
     fn shutdown_write(&self) {
         match self {
             HttpConn::Tcp(s) => { let _ = s.shutdown(Shutdown::Write); }
+            #[cfg(unix)]
             HttpConn::Unix(s) => { let _ = s.shutdown(Shutdown::Write); }
         }
     }
     fn set_read_timeout(&self, dur: Option<Duration>) {
         match self {
             HttpConn::Tcp(s) => { let _ = s.set_read_timeout(dur); }
+            #[cfg(unix)]
             HttpConn::Unix(s) => { let _ = s.set_read_timeout(dur); }
         }
     }

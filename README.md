@@ -109,7 +109,18 @@ curl -H "X-API-Key: $SCOUR_API_KEY" http://127.0.0.1:8080/metrics
 
 # 5. Local parallel CLI scans:
 scour scan --db sigs.scdb [--threads N] [--allmatch] [--alert-macros] FILE_OR_DIR...
+
+# 6. Built-in multi-feed updater (ClamAV, ESET malware-ioc, YARA-Forge Core, Sanesecurity, AmnestyTech, MalwareBazaar):
+scour update --list-feeds
+scour update --feeds clamav,eset,yara-forge --feeds-dir /var/lib/scour/feeds \
+    -o /var/lib/scour/sigs.scdb --reload-url http://127.0.0.1:8080/reload
+
+# 7. Server / Desktop privilege-separated endpoint agent (real-time watcher + XOR quarantine vault + local Control API):
+#    Spawns a Landlock-sandboxed `scour serve` worker automatically; never parses files in the host agent!
+scour agent --db /var/lib/scour/sigs.scdb --watch ~/Downloads --listen 127.0.0.1:8081
 ```
+
+> **Container deployments stay minimal:** `deploy/Dockerfile` builds with `--no-default-features`, omitting the `endpoint` feature (`ureq`/`notify`/`scour update`/`scour agent`) so the air-gapped `FROM scratch` image keeps its ~13 MiB size and zero-host-FS Landlock guarantees.
 
 ## How It Stays Fast With Tiny RAM
 

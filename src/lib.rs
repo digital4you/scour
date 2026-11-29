@@ -1,3 +1,5 @@
+#[cfg(feature = "endpoint")]
+pub mod agent;
 pub mod cache;
 pub mod compile;
 pub mod config;
@@ -16,6 +18,8 @@ pub mod rar;
 pub mod sandbox;
 pub mod server;
 pub mod unpack;
+#[cfg(feature = "endpoint")]
+pub mod update;
 pub mod yara;
 #[cfg(test)]
 mod tests;

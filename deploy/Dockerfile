@@ -3,7 +3,7 @@ FROM rust:1.95-slim-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked --bin scour
+RUN cargo build --release --locked --no-default-features --bin scour
 
 # Gather only the 4 minimal glibc runtime libraries needed by scour
 RUN mkdir -p /rootfs/usr/local/bin /rootfs/lib64 /rootfs/lib/x86_64-linux-gnu && \

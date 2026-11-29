@@ -20,8 +20,11 @@ use memmap2::Mmap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,15 +38,18 @@ const SPILL_AT: usize = 4 << 20;
 static SIG_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static SIG_RELOAD: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_term(_sig: libc::c_int) {
     SIG_SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
 extern "C" fn handle_hup(_sig: libc::c_int) {
     SIG_RELOAD.store(true, Ordering::SeqCst);
 }
 
 fn install_signals_and_harden() {
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGTERM, handle_term as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, handle_term as *const () as libc::sighandler_t);
@@ -87,11 +93,13 @@ pub(crate) struct Shared {
 
 enum ClientStream {
     Http(HttpConn),
+    #[cfg(unix)]
     ClamdUnix(UnixStream),
     ClamdTcp(TcpStream),
 }
 
 enum ClamdConn {
+    #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
 }
@@ -99,6 +107,7 @@ enum ClamdConn {
 impl Read for ClamdConn {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(unix)]
             ClamdConn::Unix(s) => s.read(buf),
             ClamdConn::Tcp(s) => s.read(buf),
         }
@@ -108,18 +117,21 @@ impl Read for ClamdConn {
 impl Write for ClamdConn {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(unix)]
             ClamdConn::Unix(s) => s.write(buf),
             ClamdConn::Tcp(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
+            #[cfg(unix)]
             ClamdConn::Unix(s) => s.flush(),
             ClamdConn::Tcp(s) => s.flush(),
         }
     }
 }
 
+#[cfg(unix)]
 impl ClamdConn {
     fn unix_fd(&self) -> Option<RawFd> {
         match self {
@@ -150,9 +162,8 @@ impl Shared {
     }
 
     pub(crate) fn reload(&self, force: bool) -> Result<bool> {
-        use std::os::unix::fs::MetadataExt;
         let md = std::fs::metadata(&self.cfg.db_path)?;
-        let id = (md.dev(), md.ino(), md.mtime());
+        let id = crate::db::metadata_file_id(&md);
         if !force && self.current().1.file_id == id {
             return Ok(false);
         }
@@ -202,10 +213,19 @@ impl Data {
 /// - Verifies `fstat` is a regular file.
 /// - Copies into RAM (<= 4 MiB) or a private unlinked temp file (> 4 MiB), bounded by `max_file_size`.
 pub fn read_file_safe(path: &Path, max_file_size: u64, tmpdir: &Path) -> Result<Data> {
+    #[cfg(unix)]
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    #[cfg(not(unix))]
+    let f = {
+        let smd = std::fs::symlink_metadata(path)?;
+        if smd.file_type().is_symlink() || !smd.file_type().is_file() {
+            bail!("not a regular file");
+        }
+        std::fs::OpenOptions::new().read(true).open(path)?
+    };
     read_open_file_safe(f, max_file_size, tmpdir)
 }
 
@@ -253,6 +273,7 @@ fn read_open_file_safe(mut f: File, max_file_size: u64, tmpdir: &Path) -> Result
 }
 
 /// Receive one file descriptor over a Unix domain socket via `SCM_RIGHTS` (`FILDES`).
+#[cfg(unix)]
 fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
     let mut dummy = [0u8; 1];
     let mut iov = libc::iovec {
@@ -330,8 +351,19 @@ pub fn tempfile(dir: &Path) -> Result<File> {
     static N: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
         let p = dir.join(format!("scour-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&p) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_DELETE_ON_CLOSE (0x04000000): automatically removed when closed
+            opts.custom_flags(0x0400_0000);
+        }
+        match opts.open(&p) {
             Ok(f) => {
+                #[cfg(unix)]
                 let _ = std::fs::remove_file(&p);
                 return Ok(f);
             }
@@ -495,27 +527,32 @@ fn handle_clamd(mut stream: ClamdConn, sh: &Shared) -> Result<()> {
                     }
                 }
             },
-            "FILDES" => match stream.unix_fd() {
-                None => replies.push("FILDES requires a Unix domain socket. ERROR".into()),
-                Some(sock_fd) => match recv_fd(sock_fd) {
-                    Err(e) => replies.push(format!("FILDES: {e} ERROR")),
-                    Ok(owned_fd) => {
-                        let raw = owned_fd.as_raw_fd();
-                        let file = File::from(owned_fd);
-                        match read_open_file_safe(file, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir) {
-                            Ok(d) => {
-                                let hits = scan_data_impl(sh, &d, false);
-                                if let Some(name) = hits.into_iter().next() {
-                                    replies.push(format!("fd[{raw}]: {name} FOUND"));
-                                } else {
-                                    replies.push(format!("fd[{raw}]: OK"));
+            "FILDES" => {
+                #[cfg(unix)]
+                match stream.unix_fd() {
+                    None => replies.push("FILDES requires a Unix domain socket. ERROR".into()),
+                    Some(sock_fd) => match recv_fd(sock_fd) {
+                        Err(e) => replies.push(format!("FILDES: {e} ERROR")),
+                        Ok(owned_fd) => {
+                            let raw = owned_fd.as_raw_fd();
+                            let file = File::from(owned_fd);
+                            match read_open_file_safe(file, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir) {
+                                Ok(d) => {
+                                    let hits = scan_data_impl(sh, &d, false);
+                                    if let Some(name) = hits.into_iter().next() {
+                                        replies.push(format!("fd[{raw}]: {name} FOUND"));
+                                    } else {
+                                        replies.push(format!("fd[{raw}]: OK"));
+                                    }
                                 }
+                                Err(e) => replies.push(format!("fd[{raw}]: {e} ERROR")),
                             }
-                            Err(e) => replies.push(format!("fd[{raw}]: {e} ERROR")),
                         }
-                    }
-                },
-            },
+                    },
+                }
+                #[cfg(not(unix))]
+                replies.push("FILDES requires a Unix domain socket. ERROR".into());
+            }
             "SCAN" | "CONTSCAN" | "MULTISCAN" | "ALLMATCHSCAN" => {
                 replies.push("Path scanning is unsupported in scour; use INSTREAM, FILDES, or the HTTP API. ERROR".into());
             }
@@ -538,6 +575,7 @@ fn handle_clamd(mut stream: ClamdConn, sh: &Shared) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn bind_unix_socket(p: &Path, mode: Option<u32>, label: &str) -> Result<UnixListener> {
     if p.exists() {
         if UnixStream::connect(p).is_ok() {
@@ -569,16 +607,26 @@ pub fn serve(cfg: Config) -> Result<()> {
     } else {
         None
     };
+    #[cfg(unix)]
     let http_unix = if let Some(p) = cfg.http_socket.clone() {
         Some(bind_unix_socket(&p, cfg.socket_mode, "http-unix")?)
     } else {
         None
     };
+    #[cfg(not(unix))]
+    if cfg.http_socket.is_some() {
+        bail!("--http-socket is not supported on this OS; use --http");
+    }
+    #[cfg(unix)]
     let clamd_unix = if let Some(p) = cfg.clamd_socket.clone() {
         Some(bind_unix_socket(&p, cfg.socket_mode, "clamd-compat")?)
     } else {
         None
     };
+    #[cfg(not(unix))]
+    if cfg.clamd_socket.is_some() {
+        bail!("--clamd-socket is not supported on this OS; use --clamd-tcp");
+    }
     let clamd_tcp = if let Some(addr) = cfg.clamd_tcp.clone() {
         let l = TcpListener::bind(&addr).with_context(|| format!("binding clamd-compat tcp {addr}"))?;
         log(&format!("listening on clamd-compat tcp {addr}"));
@@ -586,7 +634,11 @@ pub fn serve(cfg: Config) -> Result<()> {
     } else {
         None
     };
-    if http_tcp.is_none() && http_unix.is_none() && clamd_unix.is_none() && clamd_tcp.is_none() {
+    #[cfg(unix)]
+    let has_unix = http_unix.is_some() || clamd_unix.is_some();
+    #[cfg(not(unix))]
+    let has_unix = false;
+    if http_tcp.is_none() && !has_unix && clamd_tcp.is_none() {
         bail!("no listener configured (use --http, --http-socket, --clamd-socket, and/or --clamd-tcp)");
     }
 
@@ -642,6 +694,7 @@ pub fn serve(cfg: Config) -> Result<()> {
             };
             let res = match s {
                 ClientStream::Http(conn) => crate::http::handle_http(conn, &sh),
+                #[cfg(unix)]
                 ClientStream::ClamdUnix(u) => handle_clamd(ClamdConn::Unix(u), &sh),
                 ClientStream::ClamdTcp(t) => handle_clamd(ClamdConn::Tcp(t), &sh),
             };
@@ -693,6 +746,7 @@ pub fn serve(cfg: Config) -> Result<()> {
             }
         }));
     }
+    #[cfg(unix)]
     if let Some(l) = http_unix {
         let tx = tx.clone();
         handles.push(std::thread::spawn(move || {
@@ -705,6 +759,7 @@ pub fn serve(cfg: Config) -> Result<()> {
             }
         }));
     }
+    #[cfg(unix)]
     if let Some(l) = clamd_unix {
         let tx = tx.clone();
         handles.push(std::thread::spawn(move || {

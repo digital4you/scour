@@ -9,10 +9,12 @@ const USAGE: &str = "\
 scour: fast, low-memory, Landlock-sandboxed file-upload security & malware scanner
 
 USAGE:
-  scour compile -o OUT.scdb [--include-pua] DBDIR|FILE...
-      Compile ClamAV databases (.cvd/.cld/.ndb/.ldb/.hdb/.cdb/.idb/...), YARA rules
-      (.yar/.yara), and hash feeds (.sha256/.md5/.sha1/.csv) into one .scdb file.
+  scour compile -o OUT.scdb [OPTIONS] DBDIR|FILE...
+      Compile ClamAV databases (.cvd/.cld/.ndb/.ldb/.hdb/.cdb/.idb/.ign2/...), YARA
+      rules (.yar/.yara), and hash feeds (.sha256/.md5/.sha1/.csv) into one .scdb file.
       --include-pua          include Potentially Unwanted Application (.pua) rules
+      --skip-yara-indicators skip noisy informational *_INDICATOR_* YARA rules
+      --ignore-sig PATTERN   ignore signature name or glob (* / ?), repeatable
 
   scour scan --db FILE.scdb [OPTIONS] [LIMITS] PATH...
       Scan local files or directories in parallel.
@@ -50,7 +52,10 @@ USAGE:
       --no-freshclam         do not invoke local freshclam
       --abusech-key KEY      auth.abuse.ch API key for malwarebazaar feed
       --extra PATH           additional local signature file/directory (repeatable)
+      --ign2 FILE            .ign2 allow-list file (repeatable; supports * globs & YARA)
+      --ignore-sig PATTERN   ignore signature name or glob (* / ?), repeatable
       --include-pua          include Potentially Unwanted Application (.pua) rules
+      --include-indicators   include informational *_INDICATOR_* YARA rules (skipped by default)
       --reload-url URL       POST to running scour serve /reload after compiling
       --api-key KEY          API key for --reload-url
 
@@ -95,7 +100,6 @@ impl Args {
         self.0.remove(i);
         Some(v)
     }
-    #[cfg(feature = "endpoint")]
     fn take_all(&mut self, flag: &str) -> Vec<String> {
         let mut out = Vec::new();
         while let Some(v) = self.take(flag) {
@@ -145,12 +149,18 @@ fn run() -> Result<()> {
         "compile" => {
             let out = args.take("-o").context("missing -o OUT")?;
             let include_pua = args.has("--include-pua");
+            let skip_yara_indicators = args.has("--skip-yara-indicators");
+            let ignore_sigs = args.take_all("--ignore-sig");
             if args.0.is_empty() {
                 bail!("no input databases given");
             }
             let t = Instant::now();
             let inputs: Vec<PathBuf> = args.0.iter().map(PathBuf::from).collect();
-            compile::compile_with_opts(&inputs, &PathBuf::from(out), compile::CompileOptions { include_pua })?;
+            compile::compile_with_opts(
+                &inputs,
+                &PathBuf::from(out),
+                compile::CompileOptions { include_pua, skip_yara_indicators, ignore_sigs },
+            )?;
             eprintln!("Compile took {:.1}s; peak memory {}", t.elapsed().as_secs_f64(), memstats());
         }
         "scan" => {
@@ -376,8 +386,11 @@ fn run() -> Result<()> {
                 let clamav_mirror = args.take("--clamav-mirror");
                 let run_freshclam = !args.has("--no-freshclam");
                 let abusech_key = args.take("--abusech-key");
-                let extra_inputs: Vec<PathBuf> = args.take_all("--extra").into_iter().map(PathBuf::from).collect();
+                let mut extra_inputs: Vec<PathBuf> = args.take_all("--extra").into_iter().map(PathBuf::from).collect();
+                extra_inputs.extend(args.take_all("--ign2").into_iter().map(PathBuf::from));
+                let ignore_sigs = args.take_all("--ignore-sig");
                 let include_pua = args.has("--include-pua");
+                let include_indicators = args.has("--include-indicators");
                 let reload_url = args.take("--reload-url");
                 let api_key = args.take("--api-key");
                 if !args.0.is_empty() {
@@ -392,6 +405,8 @@ fn run() -> Result<()> {
                     run_freshclam,
                     extra_inputs,
                     include_pua,
+                    include_indicators,
+                    ignore_sigs,
                     abusech_key,
                     reload_url,
                     api_key,

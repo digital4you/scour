@@ -12,9 +12,40 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct CompileOptions {
     pub include_pua: bool,
+    /// Skip noisy informational YARA rules containing `_INDICATOR_` (e.g. `DITEKSHEN_INDICATOR_*`).
+    pub skip_yara_indicators: bool,
+    /// Additional signature names or `*`/`?` glob patterns to ignore (same semantics as `.ign2`).
+    pub ignore_sigs: Vec<String>,
+}
+
+/// Fast iterative `*`/`?` glob matcher for `.ign2` and `--ignore-sig` patterns.
+fn glob_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if star_pi != usize::MAX {
+            pi = star_pi + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[derive(Default)]
@@ -226,6 +257,7 @@ struct Builder {
     opts: CompileOptions,
     stats: Stats,
     ignore: HashSet<String>,
+    ignore_patterns: Vec<String>,
     names: Vec<u8>,
     sigs: Vec<u8>,
     nsigs: u32,
@@ -659,10 +691,11 @@ fn build_short_section(mut ents: Vec<[u32; 4]>) -> Vec<u8> {
 
 impl Builder {
     fn new(opts: CompileOptions) -> Self {
-        Builder {
-            opts,
+        let mut b = Builder {
+            opts: opts.clone(),
             stats: Stats::default(),
             ignore: HashSet::new(),
+            ignore_patterns: Vec::new(),
             names: vec![0],
             sigs: Vec::new(),
             nsigs: 0,
@@ -687,6 +720,22 @@ impl Builder {
             subs: Vec::new(),
             hashes: (0..9).map(|i| HashVec::new((i % 3) as u32)).collect(),
             infos: Vec::new(),
+        };
+        for pat in &opts.ignore_sigs {
+            b.add_ignore(pat);
+        }
+        b
+    }
+
+    fn add_ignore(&mut self, raw: &str) {
+        let pat = raw.trim();
+        if pat.is_empty() || pat.starts_with('#') {
+            return;
+        }
+        if pat.contains('*') || pat.contains('?') {
+            self.ignore_patterns.push(pat.to_string());
+        } else {
+            self.ignore.insert(pat.to_string());
         }
     }
 
@@ -697,7 +746,23 @@ impl Builder {
         off
     }
 
-    fn ignored(&self, name: &str) -> bool { self.ignore.contains(name) }
+    fn ignored(&self, name: &str) -> bool {
+        if self.ignore.contains(name) {
+            return true;
+        }
+        let bare = name.strip_prefix("Yara.");
+        if let Some(b) = bare && self.ignore.contains(b) {
+            return true;
+        }
+        if !self.ignore_patterns.is_empty() {
+            for pat in &self.ignore_patterns {
+                if glob_match(pat, name) || bare.is_some_and(|b| glob_match(pat, b)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 
     fn add_hash(&mut self, kind: u32, hex: &str, size: &str, name: &str, what: &'static str) {
         let algo = match hex.len() {
@@ -1071,6 +1136,12 @@ impl Builder {
 
     fn add_yara_rule(&mut self, rule: yara::YaraRule) -> Result<()> {
         if self.ignored(&rule.name) { bail!("ignored by .ign/.ign2"); }
+        if self.opts.skip_yara_indicators {
+            let up = rule.name.to_ascii_uppercase();
+            if up.contains("_INDICATOR_") || up.starts_with("YARA.INDICATOR_") {
+                bail!("yara: informational indicator (pass --include-indicators to load)");
+            }
+        }
         let (ast, max_sub) = parse_expr(&rule.clam_expr)?;
         if max_sub > rule.strings.len() || rule.strings.len() > 64 {
             bail!("yara expr out of bounds");
@@ -1197,9 +1268,9 @@ impl Builder {
                     let l = s.trim_end_matches(['\r', '\n']);
                     if !l.is_empty() && !l.starts_with('#') {
                         if ext == "ign2" {
-                            self.ignore.insert(l.split(':').next().unwrap_or("").to_string());
+                            self.add_ignore(l.split(':').next().unwrap_or(""));
                         } else if let Some(n) = l.split(':').nth(2) {
-                            self.ignore.insert(n.to_string());
+                            self.add_ignore(n);
                         }
                     }
                     line_buf.clear();
@@ -1368,6 +1439,7 @@ impl Builder {
     fn write(mut self, out: &Path) -> Result<()> {
         self.sub_buckets = HashMap::new();
         self.ignore = HashSet::new();
+        self.ignore_patterns = Vec::new();
 
         // Reserve space for directory header at offset 0 (max MAX_SECTION entries)
         let tmp: PathBuf = out.with_extension("tmp");

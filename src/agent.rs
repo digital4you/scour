@@ -818,6 +818,8 @@ fn handle_control_client(mut stream: TcpStream, st: Arc<AgentState>) {
                     run_freshclam: true,
                     extra_inputs: Vec::new(),
                     include_pua: false,
+                    include_indicators: false,
+                    ignore_sigs: Vec::new(),
                     abusech_key: None,
                     reload_url: Some(format!("{}/reload", st2.scanner_url.trim_end_matches('/'))),
                     api_key: st2.scanner_api_key.clone(),
@@ -906,15 +908,19 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         .build()
         .into();
 
+    let watch_paths: Vec<PathBuf> = cfg
+        .watch_paths
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
     let settings = RuntimeSettings {
         auto_quarantine: cfg.auto_quarantine,
         policy_strict: cfg.policy_strict,
-        watch_paths: cfg.watch_paths.clone(),
+        watch_paths: watch_paths.clone(),
         excludes: cfg.excludes.clone(),
         feeds: cfg.feeds.clone(),
     };
     let listen_addr = cfg.listen_addr.clone();
-    let watch_paths = cfg.watch_paths.clone();
 
     let st = Arc::new(AgentState {
         scanner_api_key: cfg.scanner_api_key.clone(),

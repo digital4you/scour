@@ -878,3 +878,52 @@ fn test_quarantine_vault_roundtrip_and_feed_registry() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_ign2_wildcards_and_yara_indicator_filtering() {
+    let dir = std::env::temp_dir().join(format!("scour_ign2_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let yar = r#"
+rule DITEKSHEN_INDICATOR_OLE_Remotetemplate {
+    strings: $a = "REMOTE_TEMPLATE_TRIGGER"
+    condition: $a
+}
+rule Exact_Ignored_Rule {
+    strings: $a = "EXACT_IGNORE_TRIGGER"
+    condition: $a
+}
+rule Glob_Ignored_Family_V2 {
+    strings: $a = "GLOB_IGNORE_TRIGGER"
+    condition: $a
+}
+rule Real_Malware_Rule {
+    strings: $a = "REAL_MALWARE_TRIGGER"
+    condition: $a
+}
+"#;
+    let ign2 = "# local allow-list\nExact_Ignored_Rule\nYara.Glob_Ignored_*\n";
+    std::fs::write(dir.join("rules.yar"), yar).unwrap();
+    std::fs::write(dir.join("local.ign2"), ign2).unwrap();
+    let out = dir.join("out.scdb");
+    crate::compile::compile_with_opts(
+        &[dir.clone()],
+        &out,
+        crate::compile::CompileOptions {
+            include_pua: false,
+            skip_yara_indicators: true,
+            ignore_sigs: vec![],
+        },
+    )
+    .unwrap();
+    let db = crate::db::Db::open(&out).unwrap();
+    let lim = Limits::default();
+    assert_eq!(Scanner::new(&db, &lim).scan(b"xx REMOTE_TEMPLATE_TRIGGER yy"), None);
+    assert_eq!(Scanner::new(&db, &lim).scan(b"xx EXACT_IGNORE_TRIGGER yy"), None);
+    assert_eq!(Scanner::new(&db, &lim).scan(b"xx GLOB_IGNORE_TRIGGER yy"), None);
+    assert_eq!(
+        Scanner::new(&db, &lim).scan(b"xx REAL_MALWARE_TRIGGER yy"),
+        Some("Yara.Real_Malware_Rule".into())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

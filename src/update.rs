@@ -80,6 +80,8 @@ pub struct UpdateOptions {
     pub run_freshclam: bool,
     pub extra_inputs: Vec<PathBuf>,
     pub include_pua: bool,
+    pub include_indicators: bool,
+    pub ignore_sigs: Vec<String>,
     pub abusech_key: Option<String>,
     pub reload_url: Option<String>,
     pub api_key: Option<String>,
@@ -737,7 +739,11 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
         compile::compile_with_opts(
             &compile_inputs,
             out,
-            CompileOptions { include_pua: opts.include_pua },
+            CompileOptions {
+                include_pua: opts.include_pua,
+                skip_yara_indicators: !opts.include_indicators,
+                ignore_sigs: opts.ignore_sigs.clone(),
+            },
         )?;
         compiled_db = Some(out.clone());
     }

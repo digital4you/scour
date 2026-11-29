@@ -118,13 +118,25 @@ pub mod fuzzing {
         let _ = sc.scan_report(data, true);
     }
 
-    /// Hammer hex pattern, YARA, and MIME-mismatch parsers on arbitrary bytes.
+    /// Hammer hex pattern, YARA, `.ign2` glob, and MIME-mismatch parsers on arbitrary bytes.
     pub fn fuzz_sig_parsers(data: &[u8]) {
         if let Ok(s) = std::str::from_utf8(data) {
             let _ = pattern::parse(s);
             let _ = yara::parse_yara_file(s);
             let _ = crate::http::is_mime_mismatch(s, "pe");
+            if let Some((pat, text)) = s.split_once('\n') {
+                let _ = crate::compile::glob_match(pat, text);
+            } else {
+                let _ = crate::compile::glob_match(s, "Yara.INDICATOR_Suspicious_Payload_Test");
+            }
         }
+    }
+
+    /// Hammer `.scdb` binary validation and `scour agent` JSON/quarantine parsers on arbitrary bytes.
+    pub fn fuzz_agent_and_db(data: &[u8]) {
+        let _ = crate::db::Db::validate_scdb_bytes(data);
+        #[cfg(feature = "endpoint")]
+        crate::agent::fuzz_agent_parsers(data);
     }
 
     /// Hammer HTTP/1.1 request, chunked-body, multipart, and auth parsers on arbitrary bytes.

@@ -549,20 +549,54 @@ impl Db {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.section(SEC_SIGS).len() % SIG_SIZE != 0 { bail!("corrupt SIGS"); }
-        if self.section(SEC_CONS).len() % CONS_SIZE != 0 { bail!("corrupt CONS"); }
-        if self.section(SEC_SUBPATS).len() % SUBPAT_SIZE != 0 { bail!("corrupt SUBPATS"); }
-        if self.section(SEC_REFS).len() % 4 != 0 { bail!("corrupt REFS"); }
-        if self.section(SEC_SIG_SUBS).len() % 8 != 0 { bail!("corrupt SIG_SUBS"); }
-        if self.section(SEC_PCRES).len() % PCRE_SIZE != 0 { bail!("corrupt PCRES"); }
-        if self.section(SEC_FUZZY_IMG).len() % 16 != 0 { bail!("corrupt FUZZY_IMG"); }
-        if self.section(SEC_ICONS).len() % ICON_REC_SIZE != 0 { bail!("corrupt ICONS"); }
-        if self.section(SEC_FALLBACK_LDB).len() % 8 != 0 { bail!("corrupt FALLBACK_LDB"); }
-        if self.section(SEC_BYTECMP).len() % BYTECMP_SIZE != 0 { bail!("corrupt BYTECMP"); }
-        if self.section(SEC_CDB).len() % CDB_REC_SIZE != 0 { bail!("corrupt CDB"); }
+        Self::validate_sections(&self.map, &self.sec)
+    }
+
+    /// Validate raw `.scdb` bytes in memory using the exact same checks as `Db::open`.
+    pub fn validate_scdb_bytes(map: &[u8]) -> Result<()> {
+        if map.len() < 16 || &map[..8] != MAGIC {
+            bail!("not a scour v7 database");
+        }
+        let n = rd32(map, 8) as usize;
+        let dir_end = 16usize
+            .checked_add(n.checked_mul(24).context("corrupt section count")?)
+            .context("corrupt directory")?;
+        if dir_end > map.len() || n > MAX_SECTION {
+            bail!("corrupt section directory length");
+        }
+        let mut sec = [(0usize, 0usize); MAX_SECTION];
+        for i in 0..n {
+            let d = 16 + i * 24;
+            let id = rd32(map, d) as usize;
+            let off = u64::from_le_bytes(map[d + 8..d + 16].try_into()?) as usize;
+            let len = u64::from_le_bytes(map[d + 16..d + 24].try_into()?) as usize;
+            if id >= MAX_SECTION || off.checked_add(len).is_none_or(|e| e > map.len()) || off % 8 != 0 {
+                bail!("corrupt section directory entry {i}");
+            }
+            sec[id] = (off, len);
+        }
+        Self::validate_sections(map, &sec)
+    }
+
+    fn validate_sections(map: &[u8], sec: &[(usize, usize); MAX_SECTION]) -> Result<()> {
+        let get_sec = |id: u32| -> &[u8] {
+            let Some(&(o, l)) = sec.get(id as usize) else { return &[] };
+            &map[o..o + l]
+        };
+        if get_sec(SEC_SIGS).len() % SIG_SIZE != 0 { bail!("corrupt SIGS"); }
+        if get_sec(SEC_CONS).len() % CONS_SIZE != 0 { bail!("corrupt CONS"); }
+        if get_sec(SEC_SUBPATS).len() % SUBPAT_SIZE != 0 { bail!("corrupt SUBPATS"); }
+        if get_sec(SEC_REFS).len() % 4 != 0 { bail!("corrupt REFS"); }
+        if get_sec(SEC_SIG_SUBS).len() % 8 != 0 { bail!("corrupt SIG_SUBS"); }
+        if get_sec(SEC_PCRES).len() % PCRE_SIZE != 0 { bail!("corrupt PCRES"); }
+        if get_sec(SEC_FUZZY_IMG).len() % 16 != 0 { bail!("corrupt FUZZY_IMG"); }
+        if get_sec(SEC_ICONS).len() % ICON_REC_SIZE != 0 { bail!("corrupt ICONS"); }
+        if get_sec(SEC_FALLBACK_LDB).len() % 8 != 0 { bail!("corrupt FALLBACK_LDB"); }
+        if get_sec(SEC_BYTECMP).len() % BYTECMP_SIZE != 0 { bail!("corrupt BYTECMP"); }
+        if get_sec(SEC_CDB).len() % CDB_REC_SIZE != 0 { bail!("corrupt CDB"); }
         for kind in 0..3u32 {
             for algo in 0..3u32 {
-                let s = self.section(SEC_HASH + kind * 3 + algo);
+                let s = get_sec(SEC_HASH + kind * 3 + algo);
                 if s.is_empty() { continue; }
                 if s.len() < 16 { bail!("truncated hash table"); }
                 let n = rd32(s, 0) as usize;
@@ -578,11 +612,11 @@ impl Db {
             }
         }
         for t in 0..13u32 {
-            let sa = self.section(SEC_ANCHOR + t);
+            let sa = get_sec(SEC_ANCHOR + t);
             if !sa.is_empty() { Self::validate_anchor(sa)?; }
-            let ss = self.section(SEC_SHORT + t);
+            let ss = get_sec(SEC_SHORT + t);
             if !ss.is_empty() { Self::validate_short(ss)?; }
-            let sf = self.section(SEC_FIXED + t);
+            let sf = get_sec(SEC_FIXED + t);
             if !sf.is_empty() { Self::validate_fixed(sf)?; }
         }
         Ok(())

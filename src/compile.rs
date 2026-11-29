@@ -22,7 +22,7 @@ pub struct CompileOptions {
 }
 
 /// Fast iterative `*`/`?` glob matcher for `.ign2` and `--ignore-sig` patterns.
-fn glob_match(pat: &str, text: &str) -> bool {
+pub fn glob_match(pat: &str, text: &str) -> bool {
     let (p, t) = (pat.as_bytes(), text.as_bytes());
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (usize::MAX, 0usize);

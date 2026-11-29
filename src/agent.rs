@@ -953,6 +953,28 @@ fn clean_canonical_path(p: &Path) -> PathBuf {
     c
 }
 
+/// Fuzz the hand-rolled JSON extractors and SCQR XOR stream cipher on arbitrary inputs.
+pub fn fuzz_agent_parsers(data: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(data) {
+        let _ = json_get_str(s, "path");
+        let _ = json_get_str(s, "id");
+        let _ = json_get_bool(s, "auto_quarantine");
+        let _ = json_get_bool(s, "quarantine");
+        let _ = json_get_u64(s, "size");
+        let _ = json_get_u64(s, "signatures");
+        let _ = json_get_str_array(s, "watch_paths");
+        let _ = json_get_str_array(s, "feeds");
+        let _ = json_get_str_array(s, "matches");
+    }
+    let split = data.len().min(32);
+    let id = String::from_utf8_lossy(&data[..split]);
+    let payload = &data[split..];
+    let mut buf = payload.to_vec();
+    xor_mask_in_place(&id, &mut buf);
+    xor_mask_in_place(&id, &mut buf);
+    debug_assert_eq!(buf.as_slice(), payload);
+}
+
 pub fn run_agent(cfg: AgentConfig) -> Result<()> {
     // Bind control API FIRST so port-in-use fails cleanly before spawning child workers
     let listener = TcpListener::bind(&cfg.listen_addr)

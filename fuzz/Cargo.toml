@@ -106,3 +106,10 @@ path = "fuzz_targets/fuzz_img.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_agent_db"
+path = "fuzz_targets/fuzz_agent_db.rs"
+test = false
+doc = false
+bench = false

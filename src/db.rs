@@ -441,6 +441,16 @@ pub struct FixedTable<'a> {
     pub short: Option<ShortTable<'a>>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SignatureStats {
+    pub total: usize,
+    pub content_rules: usize,
+    pub hash_sigs: usize,
+    pub cdb_rules: usize,
+    pub fuzzy_sigs: usize,
+    pub db_bytes: usize,
+}
+
 pub struct Db {
     map: Mmap,
     sec: [(usize, usize); MAX_SECTION],
@@ -585,6 +595,29 @@ impl Db {
 
     pub fn meta(&self) -> &str {
         std::str::from_utf8(self.section(SEC_META)).unwrap_or("")
+    }
+
+    pub fn signature_stats(&self) -> SignatureStats {
+        let content_rules = self.section(SEC_SIGS).len() / SIG_SIZE;
+        let mut hash_sigs = 0usize;
+        for kind in [HK_FILE, HK_PESECT] {
+            for algo in [HA_MD5, HA_SHA1, HA_SHA256] {
+                let s = self.section(SEC_HASH + kind * 3 + algo);
+                if s.len() >= 4 {
+                    hash_sigs += rd32(s, 0) as usize;
+                }
+            }
+        }
+        let cdb_rules = self.section(SEC_CDB).len() / CDB_REC_SIZE;
+        let fuzzy_sigs = self.section(SEC_FUZZY_IMG).len() / 16;
+        SignatureStats {
+            total: content_rules + hash_sigs + cdb_rules + fuzzy_sigs,
+            content_rules,
+            hash_sigs,
+            cdb_rules,
+            fuzzy_sigs,
+            db_bytes: self.map.len(),
+        }
     }
 
     pub fn name(&self, off: u32) -> &str {

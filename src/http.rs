@@ -422,11 +422,16 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
     if method == "GET" && path == "/health" {
         let (_, db) = sh.current();
         let (v, d) = server::db_version(&db);
+        let stats = db.signature_stats();
         let body = format!(
-            "{{\"status\":\"ok\",\"engine\":\"scour\",\"version\":{},\"db_version\":{},\"db_date\":{},\"sandbox\":{},\"uptime_s\":{}}}",
+            "{{\"status\":\"ok\",\"engine\":\"scour\",\"version\":{},\"db_version\":{},\"db_date\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"sandbox\":{},\"uptime_s\":{}}}",
             json_escape(env!("CARGO_PKG_VERSION")),
             json_escape(&v),
             json_escape(&d),
+            stats.total,
+            stats.content_rules,
+            stats.hash_sigs,
+            stats.db_bytes,
             json_escape(&sh.sandbox_status),
             sh.started.elapsed().as_secs()
         );

@@ -99,6 +99,7 @@ struct AgentState {
     scanner_url: String,
     scanner_api_key: Option<String>,
     settings: RwLock<RuntimeSettings>,
+    watcher: Mutex<Option<RecommendedWatcher>>,
     vault: Mutex<QuarantineVault>,
     hub: Mutex<EventHub>,
     suppressed: Mutex<HashMap<PathBuf, Instant>>,
@@ -501,16 +502,40 @@ fn handle_detected_file(st: &AgentState, path: &Path, res: &ScanResult, do_quara
     st.hub.lock().unwrap().publish(ev);
 }
 
-fn check_worker_health(st: &AgentState) -> (bool, String, String) {
+struct WorkerHealth {
+    healthy: bool,
+    sandbox: String,
+    db_version: String,
+    signatures: u64,
+    rule_count: u64,
+    hash_count: u64,
+    db_bytes: u64,
+}
+
+fn check_worker_health(st: &AgentState) -> WorkerHealth {
     let url = format!("{}/health", st.scanner_url.trim_end_matches('/'));
     match st.http.get(&url).call() {
         Ok(mut r) if r.status().as_u16() == 200 => {
             let body = r.body_mut().read_to_string().unwrap_or_default();
-            let sb = json_get_str(&body, "sandbox").unwrap_or_else(|| "unknown".into());
-            let dbv = json_get_str(&body, "db_version").unwrap_or_else(|| "0".into());
-            (true, sb, dbv)
+            WorkerHealth {
+                healthy: true,
+                sandbox: json_get_str(&body, "sandbox").unwrap_or_else(|| "unknown".into()),
+                db_version: json_get_str(&body, "db_version").unwrap_or_else(|| "0".into()),
+                signatures: json_get_u64(&body, "signatures").unwrap_or(0),
+                rule_count: json_get_u64(&body, "rule_count").unwrap_or(0),
+                hash_count: json_get_u64(&body, "hash_count").unwrap_or(0),
+                db_bytes: json_get_u64(&body, "db_bytes").unwrap_or(0),
+            }
         }
-        _ => (false, "unreachable".into(), "0".into()),
+        _ => WorkerHealth {
+            healthy: false,
+            sandbox: "unreachable".into(),
+            db_version: "0".into(),
+            signatures: 0,
+            rule_count: 0,
+            hash_count: 0,
+            db_bytes: 0,
+        },
     }
 }
 
@@ -634,18 +659,22 @@ fn handle_control_client(mut stream: TcpStream, st: Arc<AgentState>) {
 
     match (method, path) {
         ("GET", "/agent/status") => {
-            let (healthy, sandbox, db_ver) = check_worker_health(&st);
+            let wh = check_worker_health(&st);
             let set = st.settings.read().unwrap();
             let qcount = st.vault.lock().unwrap().list().len();
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let json = format!(
-                "{{\"status\":\"ok\",\"version\":{},\"uptime_s\":{},\"scanner_url\":{},\"scanner_healthy\":{},\"sandbox\":{},\"db_version\":{},\"watching\":{},\"auto_quarantine\":{},\"policy_strict\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"updating\":{}}}",
+                "{{\"status\":\"ok\",\"version\":{},\"uptime_s\":{},\"scanner_url\":{},\"scanner_healthy\":{},\"sandbox\":{},\"db_version\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"watching\":{},\"auto_quarantine\":{},\"policy_strict\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"updating\":{}}}",
                 json_escape(env!("CARGO_PKG_VERSION")),
                 st.started.elapsed().as_secs(),
                 json_escape(&st.scanner_url),
-                healthy,
-                json_escape(&sandbox),
-                json_escape(&db_ver),
+                wh.healthy,
+                json_escape(&wh.sandbox),
+                json_escape(&wh.db_version),
+                wh.signatures,
+                wh.rule_count,
+                wh.hash_count,
+                wh.db_bytes,
                 json_str_array(&wp),
                 set.auto_quarantine,
                 set.policy_strict,
@@ -869,6 +898,34 @@ fn handle_control_client(mut stream: TcpStream, st: Arc<AgentState>) {
             if let Some(fd) = json_get_str_array(&body, "feeds") {
                 set.feeds = fd;
             }
+            if let Some(raw_paths) = json_get_str_array(&body, "watch_paths") {
+                let mut next: Vec<PathBuf> = Vec::new();
+                for rp in raw_paths {
+                    let p = clean_canonical_path(Path::new(&rp));
+                    if p.exists() && !next.contains(&p) {
+                        next.push(p);
+                    }
+                }
+                if let Ok(mut wg) = st.watcher.lock()
+                    && let Some(w) = wg.as_mut()
+                {
+                    for old in &set.watch_paths {
+                        if !next.contains(old) {
+                            let _ = w.unwatch(old);
+                        }
+                    }
+                    for added in &next {
+                        if !set.watch_paths.contains(added) {
+                            if let Err(e) = w.watch(added, RecursiveMode::Recursive) {
+                                eprintln!("scour agent: watch error on {}: {e:#}", added.display());
+                            } else {
+                                eprintln!("scour agent: watching {}", added.display());
+                            }
+                        }
+                    }
+                }
+                set.watch_paths = next;
+            }
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let json = format!(
                 "{{\"auto_quarantine\":{},\"policy_strict\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
@@ -934,11 +991,40 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
     };
     let listen_addr = cfg.listen_addr.clone();
 
+    // Always initialize filesystem watcher so watch_paths can be added/removed live via PATCH /agent/config
+    let (ev_tx, ev_rx) = mpsc::channel::<PathBuf>();
+    let tx = ev_tx.clone();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        if let Ok(ev) = res {
+            let relevant = matches!(
+                ev.kind,
+                EventKind::Create(_) | EventKind::Modify(_)
+            );
+            if relevant {
+                for p in ev.paths {
+                    let _ = tx.send(p);
+                }
+            }
+        }
+    })
+    .context("initializing filesystem watcher")?;
+    for wp in &watch_paths {
+        if wp.exists() {
+            watcher
+                .watch(wp, RecursiveMode::Recursive)
+                .with_context(|| format!("watching {}", wp.display()))?;
+            eprintln!("scour agent: watching {}", wp.display());
+        } else {
+            eprintln!("scour agent: warning: watch path {} does not exist", wp.display());
+        }
+    }
+
     let st = Arc::new(AgentState {
         scanner_api_key: cfg.scanner_api_key.clone(),
         cfg,
         scanner_url,
         settings: RwLock::new(settings),
+        watcher: Mutex::new(Some(watcher)),
         vault: Mutex::new(vault),
         hub: Mutex::new(EventHub::new()),
         suppressed: Mutex::new(HashMap::new()),
@@ -948,38 +1034,6 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         started: Instant::now(),
         http,
     });
-
-    // Start real-time directory watcher on a dedicated thread
-    let (ev_tx, ev_rx) = mpsc::channel::<PathBuf>();
-    let mut _watcher: Option<RecommendedWatcher> = None;
-    if !watch_paths.is_empty() {
-        let tx = ev_tx.clone();
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(ev) = res {
-                let relevant = matches!(
-                    ev.kind,
-                    EventKind::Create(_) | EventKind::Modify(_)
-                );
-                if relevant {
-                    for p in ev.paths {
-                        let _ = tx.send(p);
-                    }
-                }
-            }
-        })
-        .context("initializing filesystem watcher")?;
-        for wp in &watch_paths {
-            if wp.exists() {
-                watcher
-                    .watch(wp, RecursiveMode::Recursive)
-                    .with_context(|| format!("watching {}", wp.display()))?;
-                eprintln!("scour agent: watching {}", wp.display());
-            } else {
-                eprintln!("scour agent: warning: watch path {} does not exist", wp.display());
-            }
-        }
-        _watcher = Some(watcher);
-    }
 
     // Debounced scan consumer for real-time watch events
     {

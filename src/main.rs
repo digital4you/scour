@@ -63,9 +63,9 @@ USAGE:
       Privilege-separated server/desktop endpoint daemon: watches directories,
       streams files to a sandboxed scour serve worker, manages quarantine, and
       serves a local Control API + SSE event stream for desktop UIs.
-      --listen ADDR          local control API address (default: 127.0.0.1:8081)
+      --listen ADDR          local control API address (TCP host:port or unix:///path/to.sock; default: 127.0.0.1:8081)
       --api-key KEY          optional API key for control API
-      --db FILE.scdb         auto-spawn a sandboxed local scour serve worker for this DB
+      --db FILE.scdb         auto-spawn a sandboxed local scour serve worker (bootstraps DB if missing)
       --scanner-url URL      connect to an existing scour serve (e.g. http://127.0.0.1:8080)
       --scanner-api-key KEY  API key for --scanner-url
       --watch DIR            directory to watch recursively (repeatable)

@@ -1748,6 +1748,15 @@ pub fn compile(inputs: &[PathBuf], out: &Path) -> Result<()> {
     compile_with_opts(inputs, out, CompileOptions::default())
 }
 
+/// Write a valid empty `.scdb` v7 database (used to bootstrap `scour agent` before the first feed download).
+pub fn write_empty_db(out: &Path) -> Result<()> {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating DB directory {}", parent.display()))?;
+    }
+    Builder::new(CompileOptions::default()).write(out)
+}
+
 fn collect_input_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let mut dirs = Vec::new();
     let mut v: Vec<PathBuf> = Vec::new();

@@ -581,13 +581,222 @@ fn spawn_local_worker(db: &Path, api_key: Option<&str>) -> Result<(WorkerGuard, 
     bail!("spawned scour serve worker on {url} did not become healthy in 5s")
 }
 
-fn send_http(stream: &mut TcpStream, status: u16, reason: &str, ctype: &str, body: &str) {
+fn send_http<W: Write>(stream: &mut W, status: u16, reason: &str, ctype: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+enum ControlStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl ControlStream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+            #[cfg(unix)]
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for ControlStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ControlStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+fn parse_unix_socket_path(listen_addr: &str) -> Option<PathBuf> {
+    if let Some(p) = listen_addr.strip_prefix("unix://") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    } else if let Some(p) = listen_addr.strip_prefix("unix:") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    } else if listen_addr.starts_with('/') {
+        return Some(PathBuf::from(listen_addr));
+    }
+    None
+}
+
+enum ControlListener {
+    Tcp {
+        listener: TcpListener,
+        addr: String,
+    },
+    #[cfg(unix)]
+    Unix {
+        listener: std::os::unix::net::UnixListener,
+        path: PathBuf,
+    },
+}
+
+impl ControlListener {
+    fn bind(listen_addr: &str) -> Result<Self> {
+        if let Some(sock_path) = parse_unix_socket_path(listen_addr) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                use std::os::unix::net::{UnixListener, UnixStream};
+
+                if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let existed = parent.exists();
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!("creating socket directory {}", parent.display())
+                    })?;
+                    if !existed {
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
+                if sock_path.exists() {
+                    if UnixStream::connect(&sock_path).is_ok() {
+                        bail!(
+                            "scour agent is already running on unix://{}",
+                            sock_path.display()
+                        );
+                    }
+                    let _ = std::fs::remove_file(&sock_path);
+                }
+                let listener = UnixListener::bind(&sock_path).with_context(|| {
+                    format!("binding Unix control socket {}", sock_path.display())
+                })?;
+                let _ = std::fs::set_permissions(
+                    &sock_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+                return Ok(Self::Unix {
+                    listener,
+                    path: sock_path,
+                });
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock_path;
+                bail!("Unix domain socket listeners are only supported on Unix platforms");
+            }
+        }
+        let listener = TcpListener::bind(listen_addr)
+            .with_context(|| format!("binding agent control API on {listen_addr}"))?;
+        Ok(Self::Tcp {
+            listener,
+            addr: listen_addr.to_string(),
+        })
+    }
+
+    fn accept_stream(&self) -> std::io::Result<ControlStream> {
+        match self {
+            Self::Tcp { listener, .. } => listener.accept().map(|(s, _)| ControlStream::Tcp(s)),
+            #[cfg(unix)]
+            Self::Unix { listener, .. } => listener.accept().map(|(s, _)| ControlStream::Unix(s)),
+        }
+    }
+
+    fn display_addr(&self) -> String {
+        match self {
+            Self::Tcp { addr, .. } => format!("http://{addr}"),
+            #[cfg(unix)]
+            Self::Unix { path, .. } => format!("unix://{}", path.display()),
+        }
+    }
+}
+
+impl Drop for ControlListener {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Self::Unix { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn trigger_background_update(st: &Arc<AgentState>) -> bool {
+    if st.updating.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        let feeds = st2.settings.read().unwrap().feeds.clone();
+        let opts = UpdateOptions {
+            feeds,
+            feeds_dir: st2.cfg.feeds_dir.clone(),
+            out_db: st2.cfg.db_path.clone(),
+            clamav_dir: st2.cfg.clamav_dir.clone(),
+            clamav_mirror: None,
+            run_freshclam: true,
+            extra_inputs: Vec::new(),
+            include_pua: false,
+            include_indicators: false,
+            ignore_sigs: Vec::new(),
+            abusech_key: None,
+            reload_url: Some(format!("{}/reload", st2.scanner_url.trim_end_matches('/'))),
+            api_key: st2.scanner_api_key.clone(),
+        };
+        let ev = match update::run_update(&opts) {
+            Ok(rep) => format!(
+                "{{\"type\":\"update_complete\",\"ok\":true,\"reloaded\":{},\"elapsed_ms\":{},\"timestamp\":{}}}",
+                rep.reloaded,
+                rep.elapsed_ms,
+                now_unix()
+            ),
+            Err(e) => format!(
+                "{{\"type\":\"update_complete\",\"ok\":false,\"error\":{},\"timestamp\":{}}}",
+                json_escape(&format!("{e:#}")),
+                now_unix()
+            ),
+        };
+        st2.hub.lock().unwrap().publish(ev);
+        st2.updating.store(false, Ordering::SeqCst);
+    });
+    true
 }
 
 fn check_auth(headers: &[(String, String)], expected: Option<&str>) -> bool {
@@ -606,7 +815,7 @@ fn check_auth(headers: &[(String, String)], expected: Option<&str>) -> bool {
     false
 }
 
-fn handle_control_client(mut stream: TcpStream, st: Arc<AgentState>) {
+fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let Ok(cloned) = stream.try_clone() else { return };
@@ -831,44 +1040,10 @@ fn handle_control_client(mut stream: TcpStream, st: Arc<AgentState>) {
             send_http(&mut stream, 202, "Accepted", "application/json", &resp);
         }
         ("POST", "/agent/update") => {
-            if st.updating.swap(true, Ordering::SeqCst) {
+            if !trigger_background_update(&st) {
                 send_http(&mut stream, 409, "Conflict", "application/json", "{\"error\":\"update already running\"}");
                 return;
             }
-            let st2 = st.clone();
-            std::thread::spawn(move || {
-                let feeds = st2.settings.read().unwrap().feeds.clone();
-                let opts = UpdateOptions {
-                    feeds,
-                    feeds_dir: st2.cfg.feeds_dir.clone(),
-                    out_db: st2.cfg.db_path.clone(),
-                    clamav_dir: st2.cfg.clamav_dir.clone(),
-                    clamav_mirror: None,
-                    run_freshclam: true,
-                    extra_inputs: Vec::new(),
-                    include_pua: false,
-                    include_indicators: false,
-                    ignore_sigs: Vec::new(),
-                    abusech_key: None,
-                    reload_url: Some(format!("{}/reload", st2.scanner_url.trim_end_matches('/'))),
-                    api_key: st2.scanner_api_key.clone(),
-                };
-                let ev = match update::run_update(&opts) {
-                    Ok(rep) => format!(
-                        "{{\"type\":\"update_complete\",\"ok\":true,\"reloaded\":{},\"elapsed_ms\":{},\"timestamp\":{}}}",
-                        rep.reloaded,
-                        rep.elapsed_ms,
-                        now_unix()
-                    ),
-                    Err(e) => format!(
-                        "{{\"type\":\"update_complete\",\"ok\":false,\"error\":{},\"timestamp\":{}}}",
-                        json_escape(&format!("{e:#}")),
-                        now_unix()
-                    ),
-                };
-                st2.hub.lock().unwrap().publish(ev);
-                st2.updating.store(false, Ordering::SeqCst);
-            });
             send_http(&mut stream, 202, "Accepted", "application/json", "{\"started\":true}");
         }
         ("GET", "/agent/config") => {
@@ -976,14 +1151,22 @@ pub fn fuzz_agent_parsers(data: &[u8]) {
 }
 
 pub fn run_agent(cfg: AgentConfig) -> Result<()> {
-    // Bind control API FIRST so port-in-use fails cleanly before spawning child workers
-    let listener = TcpListener::bind(&cfg.listen_addr)
-        .with_context(|| format!("binding agent control API on {}", cfg.listen_addr))?;
+    // Bind control API FIRST so duplicate instances fail cleanly before spawning child workers
+    let listener = ControlListener::bind(&cfg.listen_addr)?;
 
     let mut _child_worker: Option<WorkerGuard> = None;
+    let mut bootstrapped_empty_db = false;
     let scanner_url = if let Some(url) = &cfg.scanner_url {
         url.clone()
     } else if let Some(db) = &cfg.db_path {
+        if !db.exists() {
+            eprintln!(
+                "scour agent: {} not found; creating starter DB and scheduling initial feed download",
+                db.display()
+            );
+            crate::compile::write_empty_db(db)?;
+            bootstrapped_empty_db = true;
+        }
         let (child, url) = spawn_local_worker(db, cfg.scanner_api_key.as_deref())?;
         eprintln!("scour agent: spawned sandboxed worker at {url}");
         _child_worker = Some(child);
@@ -1011,7 +1194,6 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         excludes: cfg.excludes.clone(),
         feeds: cfg.feeds.clone(),
     };
-    let listen_addr = cfg.listen_addr.clone();
 
     // Always initialize filesystem watcher so watch_paths can be added/removed live via PATCH /agent/config
     let (ev_tx, ev_rx) = mpsc::channel::<PathBuf>();
@@ -1107,11 +1289,87 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         });
     }
 
-    eprintln!("scour agent: control API listening on http://{listen_addr}");
-
-    for stream in listener.incoming().flatten() {
-        let st = st.clone();
-        std::thread::spawn(move || handle_control_client(stream, st));
+    if bootstrapped_empty_db && !st.settings.read().unwrap().feeds.is_empty() {
+        eprintln!("scour agent: starting initial background signature feed download...");
+        trigger_background_update(&st);
     }
-    Ok(())
+
+    eprintln!("scour agent: control API listening on {}", listener.display_addr());
+
+    loop {
+        match listener.accept_stream() {
+            Ok(stream) => {
+                let st = st.clone();
+                std::thread::spawn(move || handle_control_client(stream, st));
+            }
+            Err(e) => {
+                eprintln!("scour agent: accept error: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unix_socket_variants() {
+        assert_eq!(
+            parse_unix_socket_path("unix:///run/user/1000/scour/agent.sock"),
+            Some(PathBuf::from("/run/user/1000/scour/agent.sock"))
+        );
+        assert_eq!(
+            parse_unix_socket_path("unix:/tmp/scour.sock"),
+            Some(PathBuf::from("/tmp/scour.sock"))
+        );
+        assert_eq!(
+            parse_unix_socket_path("/tmp/scour.sock"),
+            Some(PathBuf::from("/tmp/scour.sock"))
+        );
+        assert_eq!(parse_unix_socket_path("127.0.0.1:8081"), None);
+    }
+
+    #[test]
+    fn empty_db_bootstrap_is_valid() {
+        let dir = std::env::temp_dir().join(format!("scour_empty_db_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("nested").join("sigs.scdb");
+        crate::compile::write_empty_db(&db_path).expect("write empty db");
+        let db = crate::db::Db::open(&db_path).expect("open empty db");
+        assert_eq!(db.signature_stats().total, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_listener_perms_stale_recovery_and_duplicate_rejection() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("scour_uds_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock = dir.join("sub").join("agent.sock");
+        let addr = format!("unix://{}", sock.display());
+
+        // 1. Fresh bind creates 0700 parent dir and 0600 socket
+        let l1 = ControlListener::bind(&addr).expect("bind fresh UDS");
+        let dir_mode = std::fs::metadata(sock.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        let sock_mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
+
+        // 2. Duplicate bind while live listener exists is rejected cleanly
+        let err = ControlListener::bind(&addr).err().expect("duplicate bind must fail");
+        assert!(err.to_string().contains("already running"), "unexpected error: {err}");
+
+        // 3. Drop removes socket; simulate a stale socket file and verify recovery
+        drop(l1);
+        assert!(!sock.exists());
+        std::fs::write(&sock, b"").unwrap();
+        let l2 = ControlListener::bind(&addr).expect("stale socket recovery");
+        assert!(UnixStream::connect(&sock).is_ok());
+        drop(l2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

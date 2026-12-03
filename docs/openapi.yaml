@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: scour File-Upload Security & Malware Scanning API
-  version: 0.1.1
+  version: 0.2.1
   description: |
     Fast, low-memory, Linux Landlock-sandboxed HTTP/1.1 API for scanning uploaded files
     against ClamAV® signatures, YARA rules, threat-intel hash feeds, and deep content-policy signals.

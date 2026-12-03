@@ -175,6 +175,31 @@ fn test_mime_email_extraction_and_container() {
 }
 
 #[test]
+fn mail_report_attributes_repeated_hits_to_each_attachment() {
+    let (dir, db) = compile_sig_files("attachment-findings", &[("test.ndb", "Test.Attached:0:*:6D61726B65722D70617274\n")]);
+    let mail = concat!(
+        "From: sender@example.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=A\r\n\r\n",
+        "--A\r\nContent-Type: text/plain\r\n\r\nmarker-part\r\n",
+        "--A\r\nContent-Disposition: attachment; filename=\"same.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\nbWFya2VyLXBhcnQ=\r\n",
+        "--A\r\nContent-Disposition: attachment; filename=\"clean.bin\"\r\n\r\nclean\r\n",
+        "--A\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n",
+        "--B\r\nContent-Disposition: attachment; filename*=utf-8''same%2Ebin\r\nContent-Transfer-Encoding: base64\r\n\r\nbWFya2VyLXBhcnQ=\r\n",
+        "--B\r\nContent-Disposition: attachment\r\nContent-Transfer-Encoding: base64\r\n\r\nbWFya2VyLXBhcnQ=\r\n",
+        "--B--\r\n--A--\r\n"
+    );
+    let limits = Limits::default();
+    let (report, found) = Scanner::new(&db, &limits).scan_email_report(mail.as_bytes());
+    assert_eq!(report.matches, ["Test.Attached"]);
+    assert_eq!(found.iter().map(|f| (f.part.as_str(), f.filename.as_deref())).collect::<Vec<_>>(),
+               [("2", Some("same.bin")), ("4.1", Some("same.bin")), ("4.2", None)]);
+    assert!(found.iter().all(|f| f.matches == ["Test.Attached"]));
+    let body = b"From: sender@example.test\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nmarker-part";
+    let (report, found) = Scanner::new(&db, &limits).scan_email_report(body);
+    assert!(!report.matches.is_empty() && found.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn test_pdf_filters_and_container() {
     let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     let ldb = format!("Test.PdfPayload;Target:0,Container:CL_TYPE_PDF;0;{}\n", hex("HIDDEN_PDF_EXPLOIT"));
@@ -314,6 +339,42 @@ fn test_archives_and_heuristics_and_malformed_inputs() {
     assert!(Db::open(&corrupt_path).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn normalized_html_tracks_text_differences_and_preserves_both_targets() {
+    for input in [&b"a\0 B"[..], b"a\r\nb", b"a\x0bb", b"&amp;lt;", b"A  B", b"a &#0; b", b"  \0", b"a&#32;b"] {
+        let (html, differs) = filetype::normalize_html_for_scan(input);
+        let text = filetype::normalize_text(input);
+        assert_eq!(differs, html != text, "{input:?}");
+    }
+    let rules = "Bench.Entity:3:*:61266263\nBench.Spaces:7:*:6120206263\n";
+    let (dir, db) = compile_sig_files("norm-targets", &[("mixed.ndb", rules)]);
+    let hits = Scanner::new(&db, &Limits::default()).scan_all(b"<html>A&amp;BC A  BC</html>");
+    assert!(hits.iter().any(|v| v == "Bench.Entity"));
+    assert!(hits.iter().any(|v| v == "Bench.Spaces"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spill_reservation_lives_until_upload_is_dropped() {
+    use crate::server::{SpillBudget, UploadWriter};
+    let dir = temp_dir("spill-budget");
+    let len = (4 << 20) + 1024;
+    let budget = SpillBudget::new(len);
+    let mut first = UploadWriter::new(&dir, &budget, Some(len)).unwrap();
+    assert!(UploadWriter::new(&dir, &budget, Some(len)).is_err());
+    first.append(&vec![5; len as usize]).unwrap();
+    let body = first.finish().unwrap();
+    assert_eq!(body.data.as_slice().len(), len as usize);
+    assert!(UploadWriter::new(&dir, &budget, Some(len)).is_err());
+    drop(body);
+    let mut chunked = UploadWriter::new(&dir, &budget, None).unwrap();
+    chunked.append(&vec![0; len as usize]).unwrap();
+    assert!(chunked.append(&[0]).is_err());
+    drop(chunked);
+    assert!(UploadWriter::new(&dir, &budget, Some(len)).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

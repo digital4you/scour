@@ -1,0 +1,946 @@
+{
+  "toolchain": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "kernel": "7.0.0-44-generic",
+  "hashes": {
+    "before": {
+      "gray.jpg": "8000000000000000",
+      "color.jpg": "8000000080008000",
+      "odd-gray.png": "8000000000000000"
+    },
+    "after": {
+      "gray.jpg": "8000000000000000",
+      "color.jpg": "8000000080008000",
+      "odd-gray.png": "8000000000000000"
+    }
+  },
+  "sha256": {
+    "gray.jpg": "fe78000da90bd7a6b61319da532af729f5c12b07d810ba6f4ebaa4100205fbcf",
+    "color.jpg": "196c7c2ac6299ae24476d15900f8f1d5728fa09684d965da6a5c00655dd882b0",
+    "clean.eml": "dbf23f16d232d9f12a13c86870b09f6d5b48df42f6507bdc9faaa5341106203d",
+    "two-hits.eml": "6cca7b40e7307c88667416b7b37e897a81f34f464a8218666df2ecf5e4e0eaa9",
+    "before": "1f5e0ec75074b7435258617323d52d5b3baca2b0ebf9e46e80e683b1cd0ba9f7",
+    "after": "0579df482ca174b9ff43af85aa02ad3cfa1ab9a2b182976009aebb7c2524a801",
+    "fixture.scdb": "2868f2d971316314df62544f7b5cecce200700da3d9e3ea6a123eea77f0c24c6"
+  },
+  "rows": [
+    {
+      "file": "gray.jpg",
+      "clients": 1,
+      "path": "/scan",
+      "samples": {
+        "before": [
+          {
+            "peak_mib": 51.51953125,
+            "cpu_ms": 380.491473,
+            "wall_ms": 497.1366770041641
+          },
+          {
+            "peak_mib": 51.51171875,
+            "cpu_ms": 336.70574,
+            "wall_ms": 386.90761500038207
+          },
+          {
+            "peak_mib": 51.7109375,
+            "cpu_ms": 474.41439,
+            "wall_ms": 593.7117879802827
+          },
+          {
+            "peak_mib": 52.07421875,
+            "cpu_ms": 418.735771,
+            "wall_ms": 894.0966189838946
+          },
+          {
+            "peak_mib": 51.75390625,
+            "cpu_ms": 480.51468,
+            "wall_ms": 1005.3952049929649
+          },
+          {
+            "peak_mib": 52.03125,
+            "cpu_ms": 409.487205,
+            "wall_ms": 579.4051440025214
+          },
+          {
+            "peak_mib": 51.84375,
+            "cpu_ms": 452.726117,
+            "wall_ms": 707.3185140034184
+          }
+        ],
+        "after": [
+          {
+            "peak_mib": 19.7109375,
+            "cpu_ms": 184.127998,
+            "wall_ms": 302.63602099148557
+          },
+          {
+            "peak_mib": 19.3203125,
+            "cpu_ms": 133.231677,
+            "wall_ms": 212.9824839939829
+          },
+          {
+            "peak_mib": 19.55859375,
+            "cpu_ms": 124.159547,
+            "wall_ms": 187.61518600513227
+          },
+          {
+            "peak_mib": 19.4296875,
+            "cpu_ms": 209.541034,
+            "wall_ms": 333.77744499011897
+          },
+          {
+            "peak_mib": 19.65234375,
+            "cpu_ms": 160.981929,
+            "wall_ms": 298.3124640013557
+          },
+          {
+            "peak_mib": 19.61328125,
+            "cpu_ms": 122.572817,
+            "wall_ms": 179.10016601672396
+          },
+          {
+            "peak_mib": 19.375,
+            "cpu_ms": 117.563995,
+            "wall_ms": 259.0394550061319
+          }
+        ]
+      },
+      "medians": {
+        "before": {
+          "peak_mib": 51.75390625,
+          "cpu_ms": 418.735771,
+          "wall_ms": 593.7117879802827
+        },
+        "after": {
+          "peak_mib": 19.55859375,
+          "cpu_ms": 133.231677,
+          "wall_ms": 259.0394550061319
+        }
+      },
+      "reports": [
+        {
+          "clean": false,
+          "verdict": "infected",
+          "matches": [
+            "Bench.Image0"
+          ],
+          "detected_type": "jpeg",
+          "mime_mismatch": false,
+          "size": 105726,
+          "blake3": "5a9863e5100f15554ca307dff95e23e44737457b977a38a2cbe23799460df6ce",
+          "entropy": 4.37,
+          "signals": {
+            "macros": false,
+            "pdf_js": false,
+            "svg_script": false,
+            "encrypted": false,
+            "polyglot": false,
+            "external_rels": false,
+            "suspicious_lnk": false,
+            "signed": false,
+            "archive_entries": 0
+          }
+        }
+      ]
+    },
+    {
+      "file": "color.jpg",
+      "clients": 1,
+      "path": "/scan",
+      "samples": {
+        "before": [
+          {
+            "peak_mib": 42.66015625,
+            "cpu_ms": 215.399256,
+            "wall_ms": 297.72289100219496
+          },
+          {
+            "peak_mib": 42.328125,
+            "cpu_ms": 232.817936,
+            "wall_ms": 426.3816660095472
+          },
+          {
+            "peak_mib": 42.31640625,
+            "cpu_ms": 215.033537,
+            "wall_ms": 442.89312200271524
+          },
+          {
+            "peak_mib": 42.30859375,
+            "cpu_ms": 286.744541,
+            "wall_ms": 373.7711450085044
+          },
+          {
+            "peak_mib": 42.6796875,
+            "cpu_ms": 254.580901,
+            "wall_ms": 344.53944899723865
+          },
+          {
+            "peak_mib": 42.31640625,
+            "cpu_ms": 222.39575499999998,
+            "wall_ms": 327.8005470056087
+          },
+          {
+            "peak_mib": 42.74609375,
+            "cpu_ms": 350.55271600000003,
+            "wall_ms": 585.937947005732
+          }
+        ],
+        "after": [
+          {
+            "peak_mib": 42.265625,
+            "cpu_ms": 351.386749,
+            "wall_ms": 747.6763709855732
+          },
+          {
+            "peak_mib": 42.28515625,
+            "cpu_ms": 258.91547499999996,
+            "wall_ms": 534.9794779904187
+          },
+          {
+            "peak_mib": 42.328125,
+            "cpu_ms": 332.59536099999997,
+            "wall_ms": 696.53566199122
+          },
+          {
+            "peak_mib": 42.7109375,
+            "cpu_ms": 231.070088,
+            "wall_ms": 421.5961940062698
+          },
+          {
+            "peak_mib": 42.671875,
+            "cpu_ms": 274.4801,
+            "wall_ms": 410.00565502326936
+          },
+          {
+            "peak_mib": 42.57421875,
+            "cpu_ms": 355.43413999999996,
+            "wall_ms": 523.8439549866598
+          },
+          {
+            "peak_mib": 42.5859375,
+            "cpu_ms": 339.645165,
+            "wall_ms": 545.9940459986683
+          }
+        ]
+      },
+      "medians": {
+        "before": {
+          "peak_mib": 42.328125,
+          "cpu_ms": 232.817936,
+          "wall_ms": 373.7711450085044
+        },
+        "after": {
+          "peak_mib": 42.57421875,
+          "cpu_ms": 332.59536099999997,
+          "wall_ms": 534.9794779904187
+        }
+      },
+      "reports": [
+        {
+          "clean": false,
+          "verdict": "infected",
+          "matches": [
+            "Bench.Image1"
+          ],
+          "detected_type": "jpeg",
+          "mime_mismatch": false,
+          "size": 201852,
+          "blake3": "6371699ccd45f9449dda8d7f4bc08ff03df3df42d990b8c9a4a5098ae15a55c3",
+          "entropy": 4.34,
+          "signals": {
+            "macros": false,
+            "pdf_js": false,
+            "svg_script": false,
+            "encrypted": false,
+            "polyglot": false,
+            "external_rels": false,
+            "suspicious_lnk": false,
+            "signed": false,
+            "archive_entries": 0
+          }
+        }
+      ]
+    },
+    {
+      "file": "clean.eml",
+      "clients": 1,
+      "path": "/scan",
+      "samples": {
+        "before": [
+          {
+            "peak_mib": 24.1875,
+            "cpu_ms": 189.320293,
+            "wall_ms": 489.41769800148904
+          },
+          {
+            "peak_mib": 24.4140625,
+            "cpu_ms": 170.040662,
+            "wall_ms": 241.8559420038946
+          },
+          {
+            "peak_mib": 24.5078125,
+            "cpu_ms": 159.459776,
+            "wall_ms": 233.5296480159741
+          },
+          {
+            "peak_mib": 24.3515625,
+            "cpu_ms": 163.056692,
+            "wall_ms": 280.14065997558646
+          },
+          {
+            "peak_mib": 24.54296875,
+            "cpu_ms": 203.653836,
+            "wall_ms": 295.39861498051323
+          },
+          {
+            "peak_mib": 24.3984375,
+            "cpu_ms": 193.192569,
+            "wall_ms": 262.1119650139008
+          },
+          {
+            "peak_mib": 24.5703125,
+            "cpu_ms": 142.390021,
+            "wall_ms": 194.06716397497803
+          }
+        ],
+        "after": [
+          {
+            "peak_mib": 17.71484375,
+            "cpu_ms": 188.895728,
+            "wall_ms": 249.11166200763546
+          },
+          {
+            "peak_mib": 17.96484375,
+            "cpu_ms": 174.49975,
+            "wall_ms": 222.28258298127912
+          },
+          {
+            "peak_mib": 17.4609375,
+            "cpu_ms": 194.78658000000001,
+            "wall_ms": 393.69765401352197
+          },
+          {
+            "peak_mib": 17.7421875,
+            "cpu_ms": 161.39701599999998,
+            "wall_ms": 228.60742098418996
+          },
+          {
+            "peak_mib": 17.6953125,
+            "cpu_ms": 155.464552,
+            "wall_ms": 227.1275719976984
+          },
+          {
+            "peak_mib": 17.76953125,
+            "cpu_ms": 154.806534,
+            "wall_ms": 215.9120769938454
+          },
+          {
+            "peak_mib": 17.953125,
+            "cpu_ms": 169.426471,
+            "wall_ms": 273.5979489807505
+          }
+        ]
+      },
+      "medians": {
+        "before": {
+          "peak_mib": 24.4140625,
+          "cpu_ms": 170.040662,
+          "wall_ms": 262.1119650139008
+        },
+        "after": {
+          "peak_mib": 17.7421875,
+          "cpu_ms": 169.426471,
+          "wall_ms": 228.60742098418996
+        }
+      },
+      "reports": [
+        {
+          "clean": true,
+          "verdict": "clean",
+          "matches": [],
+          "detected_type": "mail",
+          "mime_mismatch": false,
+          "size": 11480704,
+          "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+          "entropy": 6.05,
+          "signals": {
+            "macros": false,
+            "pdf_js": false,
+            "svg_script": false,
+            "encrypted": false,
+            "polyglot": false,
+            "external_rels": false,
+            "suspicious_lnk": false,
+            "signed": false,
+            "archive_entries": 0
+          }
+        }
+      ]
+    },
+    {
+      "file": "clean.eml",
+      "clients": 2,
+      "path": "/scan",
+      "samples": {
+        "before": [
+          {
+            "peak_mib": 41.73046875,
+            "cpu_ms": 378.870425,
+            "wall_ms": 464.5011450047605
+          },
+          {
+            "peak_mib": 40.70703125,
+            "cpu_ms": 373.28004200000004,
+            "wall_ms": 285.98548099398613
+          },
+          {
+            "peak_mib": 41.80078125,
+            "cpu_ms": 386.480616,
+            "wall_ms": 421.0838119906839
+          },
+          {
+            "peak_mib": 43.59375,
+            "cpu_ms": 329.911057,
+            "wall_ms": 413.7862180068623
+          },
+          {
+            "peak_mib": 41.11328125,
+            "cpu_ms": 318.843176,
+            "wall_ms": 455.0969990086742
+          },
+          {
+            "peak_mib": 40.1484375,
+            "cpu_ms": 335.535193,
+            "wall_ms": 504.01294499170035
+          },
+          {
+            "peak_mib": 41.84765625,
+            "cpu_ms": 355.966212,
+            "wall_ms": 410.2717060013674
+          }
+        ],
+        "after": [
+          {
+            "peak_mib": 30.078125,
+            "cpu_ms": 359.84288200000003,
+            "wall_ms": 449.2848909867462
+          },
+          {
+            "peak_mib": 29.75,
+            "cpu_ms": 324.429454,
+            "wall_ms": 243.31640300806612
+          },
+          {
+            "peak_mib": 29.8984375,
+            "cpu_ms": 355.019012,
+            "wall_ms": 235.89326400542632
+          },
+          {
+            "peak_mib": 29.86328125,
+            "cpu_ms": 352.673171,
+            "wall_ms": 447.4342459870968
+          },
+          {
+            "peak_mib": 29.859375,
+            "cpu_ms": 289.67784300000005,
+            "wall_ms": 350.9904110105708
+          },
+          {
+            "peak_mib": 30.09765625,
+            "cpu_ms": 309.875579,
+            "wall_ms": 445.0860679789912
+          },
+          {
+            "peak_mib": 29.6953125,
+            "cpu_ms": 338.289929,
+            "wall_ms": 325.0923430023249
+          }
+        ]
+      },
+      "medians": {
+        "before": {
+          "peak_mib": 41.73046875,
+          "cpu_ms": 355.966212,
+          "wall_ms": 421.0838119906839
+        },
+        "after": {
+          "peak_mib": 29.86328125,
+          "cpu_ms": 338.289929,
+          "wall_ms": 350.9904110105708
+        }
+      },
+      "reports": [
+        {
+          "clean": true,
+          "verdict": "clean",
+          "matches": [],
+          "detected_type": "mail",
+          "mime_mismatch": false,
+          "size": 11480704,
+          "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+          "entropy": 6.05,
+          "signals": {
+            "macros": false,
+            "pdf_js": false,
+            "svg_script": false,
+            "encrypted": false,
+            "polyglot": false,
+            "external_rels": false,
+            "suspicious_lnk": false,
+            "signed": false,
+            "archive_entries": 0
+          }
+        },
+        {
+          "clean": true,
+          "verdict": "clean",
+          "matches": [],
+          "detected_type": "mail",
+          "mime_mismatch": false,
+          "size": 11480704,
+          "blake3": "ad787991633adb2049fa082dcd810b3fd5bb250a6ec3e87e964777ca935603f3",
+          "entropy": 6.05,
+          "signals": {
+            "macros": false,
+            "pdf_js": false,
+            "svg_script": false,
+            "encrypted": false,
+            "polyglot": false,
+            "external_rels": false,
+            "suspicious_lnk": false,
+            "signed": false,
+            "archive_entries": 0
+          }
+        }
+      ]
+    },
+    {
+      "file": "two-hits.eml",
+      "clients": 1,
+      "path": "/scan",
+      "samples": {
+        "before": [
+          {
+            "peak_mib": 24.48046875,
+            "cpu_ms": 140.023336,
+            "wall_ms": 422.21276101190597
+          },
+          {
+            "peak_mib": 24.34375,
+            "cpu_ms": 143.885379,
+            "wall_ms": 273.982483020518
+          },
+          {
+            "peak_mib": 24.24609375,
+            "cpu_ms": 162.283325,
+            "wall_ms": 292.7721059822943
+          },
+          {
+            "peak_mib": 24.60546875,
+            "cpu_ms": 132.675016,
+            "wall_ms": 295.95245100790635
+          },
+          {
+            "peak_mib": 24.84765625,
+            "cpu_ms": 136.701165,
+            "wall_ms": 188.01724800141528
+          },
+          {
+            "peak_mib": 24.59375,
+            "cpu_ms": 127.20541399999999,
+            "wall_ms": 306.5050499862991
+          },
+          {
+            "peak_mib": 24.6484375,
+            "cpu_ms": 143.358942,
+            "wall_ms": 212.92163597536273
+          }
+        ],
+        "after": [
+          {
+            "peak_mib": 17.41015625,
+            "cpu_ms": 35.47127,
+            "wall_ms": 123.88524602283724
+          },
+          {
+            "peak_mib": 17.66796875,
+            "cpu_ms": 34.810948,
+            "wall_ms": 92.50077302567661
+          },
+          {
+            "peak_mib": 17.6953125,
+            "cpu_ms": 34.303459,
+            "wall_ms": 77.56496901856735
+          },
+          {
+            "peak_mib": 17.734375,
+            "cpu_ms": 35.381367,
+            "wall_ms": 91.8661639734637
+          },
+          {
+            "peak_mib": 17.6328125,
+            "cpu_ms": 36.982875,
+            "wall_ms": 92.26480801589787
+          },
+          {
+            "peak_mib": 17.76953125,
+            "cpu_ms": 44.040566,
+            "wall_ms": 60.25680198217742
+          },
+          {
+            "peak_mib": 17.71875,
+            "cpu_ms": 47.983751999999996,
+            "wall_ms": 97.06552102579735
+          }
+        ]
+      },
+      "medians": {
+        "before": {
+          "peak_mib": 24.59375,
+          "cpu_ms": 140.023336,
+          "wall_ms": 292.7721059822943
+        },
+        "after": {
+          "peak_mib": 17.6953125,
+          "cpu_ms": 35.47127,
+          "wall_ms": 92.26480801589787
+        }
+      },
+      "reports": [
+        {
+          "clean": false,
+          "verdict": "infected",
+          "matches": [
+            "Bench.MailMarker"
+          ],
+          "detected_type": "mail",
+          "mime_mismatch": false,
+          "size": 11480704,
+          "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+          "entropy": 6.05,
+          "signals": {
+            "macros": false,
+            "pdf_js": false,
+            "svg_script": false,
+            "encrypted": false,
+            "polyglot": false,
+            "external_rels": false,
+            "suspicious_lnk": false,
+            "signed": false,
+            "archive_entries": 0
+          }
+        }
+      ]
+    },
+    {
+      "file": "two-hits.eml",
+      "clients": 1,
+      "path": "/scan?allmatch=1",
+      "samples": {
+        "before": [
+          {
+            "peak_mib": 24.37890625,
+            "cpu_ms": 205.328568,
+            "wall_ms": 279.8214209906291
+          },
+          {
+            "peak_mib": 24.7578125,
+            "cpu_ms": 208.82262300000002,
+            "wall_ms": 307.11934401188046
+          },
+          {
+            "peak_mib": 24.4375,
+            "cpu_ms": 197.603859,
+            "wall_ms": 394.9936360004358
+          },
+          {
+            "peak_mib": 24.86328125,
+            "cpu_ms": 165.334663,
+            "wall_ms": 331.0600509867072
+          },
+          {
+            "peak_mib": 24.5625,
+            "cpu_ms": 160.054529,
+            "wall_ms": 284.6445649920497
+          },
+          {
+            "peak_mib": 24.4140625,
+            "cpu_ms": 185.435091,
+            "wall_ms": 237.96056400169618
+          },
+          {
+            "peak_mib": 24.48046875,
+            "cpu_ms": 193.535136,
+            "wall_ms": 286.3318659947254
+          }
+        ],
+        "after": [
+          {
+            "peak_mib": 17.90625,
+            "cpu_ms": 190.761576,
+            "wall_ms": 295.10558300535195
+          },
+          {
+            "peak_mib": 17.9921875,
+            "cpu_ms": 192.437717,
+            "wall_ms": 295.22044499753974
+          },
+          {
+            "peak_mib": 17.83984375,
+            "cpu_ms": 171.381364,
+            "wall_ms": 335.9863799996674
+          },
+          {
+            "peak_mib": 17.9140625,
+            "cpu_ms": 185.514881,
+            "wall_ms": 280.44890900491737
+          },
+          {
+            "peak_mib": 18.0625,
+            "cpu_ms": 192.420363,
+            "wall_ms": 267.835220991401
+          },
+          {
+            "peak_mib": 17.8203125,
+            "cpu_ms": 151.861959,
+            "wall_ms": 204.144774004817
+          },
+          {
+            "peak_mib": 17.98828125,
+            "cpu_ms": 182.294096,
+            "wall_ms": 280.9177600138355
+          }
+        ]
+      },
+      "medians": {
+        "before": {
+          "peak_mib": 24.48046875,
+          "cpu_ms": 193.535136,
+          "wall_ms": 286.3318659947254
+        },
+        "after": {
+          "peak_mib": 17.9140625,
+          "cpu_ms": 185.514881,
+          "wall_ms": 280.9177600138355
+        }
+      },
+      "reports": [
+        {
+          "clean": false,
+          "verdict": "infected",
+          "matches": [
+            "Bench.MailMarker"
+          ],
+          "detected_type": "mail",
+          "mime_mismatch": false,
+          "size": 11480704,
+          "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+          "entropy": 6.05,
+          "signals": {
+            "macros": false,
+            "pdf_js": false,
+            "svg_script": false,
+            "encrypted": false,
+            "polyglot": false,
+            "external_rels": false,
+            "suspicious_lnk": false,
+            "signed": false,
+            "archive_entries": 0
+          }
+        }
+      ]
+    }
+  ],
+  "attachment_report": {
+    "clean": false,
+    "verdict": "infected",
+    "matches": [
+      "Bench.MailMarker"
+    ],
+    "detected_type": "mail",
+    "mime_mismatch": false,
+    "size": 11480704,
+    "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+    "entropy": 6.05,
+    "signals": {
+      "macros": false,
+      "pdf_js": false,
+      "svg_script": false,
+      "encrypted": false,
+      "polyglot": false,
+      "external_rels": false,
+      "suspicious_lnk": false,
+      "signed": false,
+      "archive_entries": 0
+    },
+    "flagged_attachments": [
+      {
+        "part": "1",
+        "filename": "file-1.bin",
+        "matches": [
+          "Bench.MailMarker"
+        ]
+      },
+      {
+        "part": "8",
+        "filename": "file-8.bin",
+        "matches": [
+          "Bench.MailMarker"
+        ]
+      }
+    ]
+  },
+  "first_vs_detailed": {
+    "default": [
+      {
+        "peak_mib": 17.640625,
+        "cpu_ms": 36.545745999999994,
+        "wall_ms": 49.28271198878065
+      },
+      {
+        "peak_mib": 17.6875,
+        "cpu_ms": 45.078431,
+        "wall_ms": 90.60420500463806
+      },
+      {
+        "peak_mib": 17.8046875,
+        "cpu_ms": 43.911993,
+        "wall_ms": 59.81825399794616
+      },
+      {
+        "peak_mib": 17.44921875,
+        "cpu_ms": 34.375893999999995,
+        "wall_ms": 54.470470000524074
+      },
+      {
+        "peak_mib": 17.66015625,
+        "cpu_ms": 44.083435,
+        "wall_ms": 52.8985190030653
+      },
+      {
+        "peak_mib": 17.6328125,
+        "cpu_ms": 44.254290999999995,
+        "wall_ms": 104.42168600275181
+      },
+      {
+        "peak_mib": 17.55078125,
+        "cpu_ms": 33.727829,
+        "wall_ms": 63.68116399971768
+      }
+    ],
+    "details": [
+      {
+        "peak_mib": 17.7265625,
+        "cpu_ms": 196.79620300000002,
+        "wall_ms": 289.11763097858056
+      },
+      {
+        "peak_mib": 17.73046875,
+        "cpu_ms": 150.476055,
+        "wall_ms": 230.51568699884228
+      },
+      {
+        "peak_mib": 17.3984375,
+        "cpu_ms": 187.868527,
+        "wall_ms": 422.33760000090115
+      },
+      {
+        "peak_mib": 17.62109375,
+        "cpu_ms": 181.071076,
+        "wall_ms": 256.2199399981182
+      },
+      {
+        "peak_mib": 17.83984375,
+        "cpu_ms": 183.864257,
+        "wall_ms": 218.47582099144347
+      },
+      {
+        "peak_mib": 17.609375,
+        "cpu_ms": 166.81539700000002,
+        "wall_ms": 336.7861669976264
+      },
+      {
+        "peak_mib": 17.69921875,
+        "cpu_ms": 173.043465,
+        "wall_ms": 242.0422930154018
+      }
+    ]
+  },
+  "pinned_color": {
+    "cpu": 0,
+    "samples": {
+      "before": [
+        {
+          "peak_mib": 42.5546875,
+          "cpu_ms": 230.325985,
+          "wall_ms": 302.24499700125307
+        },
+        {
+          "peak_mib": 42.56640625,
+          "cpu_ms": 345.186255,
+          "wall_ms": 408.54211000259966
+        },
+        {
+          "peak_mib": 42.94140625,
+          "cpu_ms": 347.083808,
+          "wall_ms": 381.7085729970131
+        },
+        {
+          "peak_mib": 42.71484375,
+          "cpu_ms": 341.603835,
+          "wall_ms": 372.844402998453
+        },
+        {
+          "peak_mib": 42.890625,
+          "cpu_ms": 346.620044,
+          "wall_ms": 367.40284800180234
+        },
+        {
+          "peak_mib": 42.55078125,
+          "cpu_ms": 215.524764,
+          "wall_ms": 248.29556501936167
+        },
+        {
+          "peak_mib": 42.58984375,
+          "cpu_ms": 227.35028599999998,
+          "wall_ms": 307.32226598775014
+        }
+      ],
+      "after": [
+        {
+          "peak_mib": 42.578125,
+          "cpu_ms": 240.31975,
+          "wall_ms": 399.0715460095089
+        },
+        {
+          "peak_mib": 42.5546875,
+          "cpu_ms": 351.701545,
+          "wall_ms": 470.82114199292846
+        },
+        {
+          "peak_mib": 42.42578125,
+          "cpu_ms": 342.79138,
+          "wall_ms": 389.80386799084954
+        },
+        {
+          "peak_mib": 42.62890625,
+          "cpu_ms": 338.782067,
+          "wall_ms": 351.567473000614
+        },
+        {
+          "peak_mib": 42.73828125,
+          "cpu_ms": 344.325823,
+          "wall_ms": 365.0938280043192
+        },
+        {
+          "peak_mib": 42.64453125,
+          "cpu_ms": 261.678175,
+          "wall_ms": 277.4819159822073
+        },
+        {
+          "peak_mib": 42.55078125,
+          "cpu_ms": 338.431053,
+          "wall_ms": 401.8074590130709
+        }
+      ]
+    }
+  }
+}

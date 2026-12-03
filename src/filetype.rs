@@ -206,6 +206,12 @@ pub fn detect(b: &[u8]) -> Kind {
 /// horizontal spacing (multiple spaces remain intact for space-sensitive Target:7 rules).
 pub fn normalize_text(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
+    normalize_text_into(b, &mut out);
+    out
+}
+
+pub(crate) fn normalize_text_into(b: &[u8], out: &mut Vec<u8>) {
+    out.clear();
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -223,7 +229,6 @@ pub fn normalize_text(b: &[u8]) -> Vec<u8> {
         }
         i += 1;
     }
-    out
 }
 
 /// HTML normalization closer to ClamAV's htmlnorm:
@@ -231,8 +236,13 @@ pub fn normalize_text(b: &[u8]) -> Vec<u8> {
 /// - decodes numeric (`&#NN;`, `&#xHH;`) and common named HTML entities
 /// - lowercases ASCII and collapses whitespace runs to one space.
 pub fn normalize_html(b: &[u8]) -> Vec<u8> {
+    normalize_html_for_scan(b).0
+}
+
+pub(crate) fn normalize_html_for_scan(b: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(b.len());
     let mut in_ws = false;
+    let mut differs_from_text = false;
     let mut i = 0;
     let push_byte = |out: &mut Vec<u8>, in_ws: &mut bool, c: u8| {
         if c == 0 {
@@ -255,16 +265,20 @@ pub fn normalize_html(b: &[u8]) -> Vec<u8> {
             if let Some(rel) = b[i + 1..b.len().min(i + 12)].iter().position(|&x| x == b';') {
                 let ent = &b[i + 1..i + 1 + rel];
                 if let Some(decoded) = decode_html_entity(ent) {
+                    differs_from_text = true;
                     push_byte(&mut out, &mut in_ws, decoded);
                     i += rel + 2;
                     continue;
                 }
             }
         }
+        if (c.is_ascii_whitespace() || c == 0x0b) && (c != b' ' || in_ws) {
+            differs_from_text = true;
+        }
         push_byte(&mut out, &mut in_ws, c);
         i += 1;
     }
-    out
+    (out, differs_from_text)
 }
 
 fn decode_html_entity(ent: &[u8]) -> Option<u8> {

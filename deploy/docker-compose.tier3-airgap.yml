@@ -17,7 +17,9 @@ services:
       - --db=/db/sigs.scdb
       - --http-socket=/run/scour/scour.sock
       - --socket-mode=0666
-      - --tmpdir=/tmp
+      - --tmpdir=/var/spool/scour
+      - --spill-max=200M
+      - --image-work-memory=40M
       - --stream-max-length=100M
       - --threads=4
       - --sandbox=strict
@@ -42,9 +44,11 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
+      - scour_spill:/var/spool/scour
       - ${SCOUR_DB_DIR:-/var/lib/scour}:/db:ro
       - scour_sock:/run/scour:rw
     restart: unless-stopped
 
 volumes:
+  scour_spill:
   scour_sock:

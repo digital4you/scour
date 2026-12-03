@@ -12,9 +12,8 @@
 //!                                 alert_polyglot=1, alert_encrypted=1, alert_mime_mismatch=1
 
 use crate::engine::Limits;
-use crate::server::{self, Data, Shared};
+use crate::server::{self, Shared, SpillBudget, Upload, UploadWriter};
 use anyhow::{bail, Result};
-use memmap2::Mmap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 #[cfg(unix)]
@@ -23,7 +22,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: usize = 16 << 10;
-const SPILL_AT: usize = 4 << 20;
 
 pub enum HttpConn {
     Tcp(TcpStream),
@@ -189,29 +187,13 @@ fn read_head<R: Read>(s: &mut R) -> Result<Option<(String, String, Vec<(String, 
 }
 
 /// Read body strictly bounded by `max_len`, spilling to a private unlinked temp file above 4 MiB.
-fn read_body_fixed<R: Read>(s: &mut R, leftover: &[u8], content_len: u64, max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
+fn read_body_fixed<'a, R: Read>(s: &mut R, leftover: &[u8], content_len: u64, max_len: u64, tmpdir: &'a std::path::Path, budget: &'a SpillBudget) -> Result<Option<Upload<'a>>> {
     if content_len > max_len {
         return Ok(None);
     }
-    let mut mem = Vec::new();
-    let mut file: Option<std::fs::File> = None;
-    let mut append = |bytes: &[u8]| -> Result<()> {
-        match &mut file {
-            Some(f) => f.write_all(bytes)?,
-            None => {
-                mem.extend_from_slice(bytes);
-                if mem.len() > SPILL_AT {
-                    let mut f = server::tempfile(tmpdir)?;
-                    f.write_all(&mem)?;
-                    mem = Vec::new();
-                    file = Some(f);
-                }
-            }
-        }
-        Ok(())
-    };
+    let mut writer = UploadWriter::new(tmpdir, budget, Some(content_len))?;
     let take_left = (leftover.len() as u64).min(content_len) as usize;
-    append(&leftover[..take_left])?;
+    writer.append(&leftover[..take_left])?;
     let mut rem = content_len - take_left as u64;
     let mut chunk = [0u8; 64 << 10];
     while rem > 0 {
@@ -220,19 +202,15 @@ fn read_body_fixed<R: Read>(s: &mut R, leftover: &[u8], content_len: u64, max_le
         if n == 0 {
             bail!("truncated HTTP body");
         }
-        append(&chunk[..n])?;
+        writer.append(&chunk[..n])?;
         rem -= n as u64;
     }
-    match file {
-        Some(f) => Ok(Some(Data::Map(unsafe { Mmap::map(&f)? }))),
-        None => Ok(Some(Data::Mem(mem))),
-    }
+    Ok(Some(writer.finish()?))
 }
 
-fn read_body_chunked<R: Read>(s: &mut R, leftover: &[u8], max_len: u64, tmpdir: &std::path::Path) -> Result<Option<Data>> {
+fn read_body_chunked<'a, R: Read>(s: &mut R, leftover: &[u8], max_len: u64, tmpdir: &'a std::path::Path, budget: &'a SpillBudget) -> Result<Option<Upload<'a>>> {
     let mut reader = std::io::Cursor::new(leftover).chain(s);
-    let mut mem = Vec::new();
-    let mut file: Option<std::fs::File> = None;
+    let mut writer = UploadWriter::new(tmpdir, budget, None)?;
     let mut total = 0u64;
     let mut chunk_buf = [0u8; 64 << 10];
 
@@ -262,27 +240,13 @@ fn read_body_chunked<R: Read>(s: &mut R, leftover: &[u8], max_len: u64, tmpdir: 
         while sz > 0 {
             let want = sz.min(chunk_buf.len() as u64) as usize;
             reader.read_exact(&mut chunk_buf[..want])?;
-            match &mut file {
-                Some(f) => f.write_all(&chunk_buf[..want])?,
-                None => {
-                    mem.extend_from_slice(&chunk_buf[..want]);
-                    if mem.len() > SPILL_AT {
-                        let mut f = server::tempfile(tmpdir)?;
-                        f.write_all(&mem)?;
-                        mem = Vec::new();
-                        file = Some(f);
-                    }
-                }
-            }
+            writer.append(&chunk_buf[..want])?;
             sz -= want as u64;
         }
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
     }
-    match file {
-        Some(f) => Ok(Some(Data::Map(unsafe { Mmap::map(&f)? }))),
-        None => Ok(Some(Data::Mem(mem))),
-    }
+    Ok(Some(writer.finish()?))
 }
 
 struct MultipartPart<'a> {
@@ -513,23 +477,12 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             let alert_mime_mismatch = strict_policy || query_flag(query, "alert_mime_mismatch");
 
             let mut req_limits: Limits = sh.cfg.limits.clone();
-            let mut custom_limits = false;
-            if strict_policy {
-                req_limits.alert_encrypted = true;
-                req_limits.alert_macros = true;
-                req_limits.alert_pdf_js = true;
-                req_limits.alert_svg_script = true;
-                req_limits.alert_polyglot = true;
-                req_limits.alert_lnk = true;
-                custom_limits = true;
-            } else {
-                if query_flag(query, "alert_encrypted") { req_limits.alert_encrypted = true; custom_limits = true; }
-                if query_flag(query, "alert_macros") { req_limits.alert_macros = true; custom_limits = true; }
-                if query_flag(query, "alert_pdf_js") { req_limits.alert_pdf_js = true; custom_limits = true; }
-                if query_flag(query, "alert_svg_script") { req_limits.alert_svg_script = true; custom_limits = true; }
-                if query_flag(query, "alert_polyglot") { req_limits.alert_polyglot = true; custom_limits = true; }
-                if query_flag(query, "alert_lnk") { req_limits.alert_lnk = true; custom_limits = true; }
-            }
+            req_limits.alert_encrypted |= strict_policy || query_flag(query, "alert_encrypted");
+            req_limits.alert_macros |= strict_policy || query_flag(query, "alert_macros");
+            req_limits.alert_pdf_js |= strict_policy || query_flag(query, "alert_pdf_js");
+            req_limits.alert_svg_script |= strict_policy || query_flag(query, "alert_svg_script");
+            req_limits.alert_polyglot |= strict_policy || query_flag(query, "alert_polyglot");
+            req_limits.alert_lnk |= strict_policy || query_flag(query, "alert_lnk");
 
             let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
             let is_chunked = headers
@@ -540,7 +493,8 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 .iter()
                 .find(|(k, _)| k == "content-length")
                 .and_then(|(_, v)| v.parse().ok());
-            if !is_chunked && clen_opt.is_some_and(|n| n > sh.cfg.stream_max) {
+            let max_upload = sh.spill.max_upload(sh.cfg.stream_max);
+            if !is_chunked && clen_opt.is_some_and(|n| n > max_upload) {
                 send_early_json(&mut s, 413, "Payload Too Large", "{\"error\":\"stream size limit exceeded\"}")?;
                 return Ok(());
             }
@@ -549,16 +503,23 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 s.flush()?;
             }
             let data = if is_chunked {
-                read_body_chunked(&mut s, &leftover, sh.cfg.stream_max, &sh.cfg.tmpdir)?
+                read_body_chunked(&mut s, &leftover, max_upload, &sh.cfg.tmpdir, &sh.spill)
             } else {
                 let clen = clen_opt.unwrap_or(leftover.len() as u64);
-                read_body_fixed(&mut s, &leftover, clen, sh.cfg.stream_max, &sh.cfg.tmpdir)?
+                read_body_fixed(&mut s, &leftover, clen, max_upload, &sh.cfg.tmpdir, &sh.spill)
+            };
+            let data = match data {
+                Err(e) if server::spill_full(&e) => {
+                    send_early_json(&mut s, 503, "Service Unavailable", "{\"error\":\"upload capacity exhausted; retry later\"}")?;
+                    return Ok(());
+                }
+                result => result?,
             };
             let Some(data) = data else {
                 send_early_json(&mut s, 413, "Payload Too Large", "{\"error\":\"stream size limit exceeded\"}")?;
                 return Ok(());
             };
-            let raw = data.as_slice();
+            let raw = data.data.as_slice();
 
             let is_multipart = ct.to_ascii_lowercase().starts_with("multipart/form-data");
             let parts = if is_multipart {
@@ -575,11 +536,8 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 (raw, None, dm)
             };
 
-            let (mut rep, blake3_hex, cached) = if custom_limits {
-                server::scan_slice_with_limits(sh, payload, allmatch, &req_limits)
-            } else {
-                server::scan_slice_detailed(sh, payload, allmatch)
-            };
+            let attachment_details = query_flag(query, "attachment_details");
+            let (mut rep, blake3_hex, cached, findings) = server::scan_slice_with_limits(sh, payload, allmatch, &req_limits, attachment_details);
 
             let mime_mismatch = declared_mime
                 .as_deref()
@@ -603,8 +561,16 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 None => String::new(),
             };
             let sig = &rep.signals;
+            let attachment_field = if attachment_details {
+                let entries = findings.iter().map(|f| {
+                    let name = f.filename.as_deref().map_or_else(|| "null".into(), json_escape);
+                    let names = f.matches.iter().map(|m| json_escape(m)).collect::<Vec<_>>().join(",");
+                    format!("{{\"part\":{},\"filename\":{name},\"matches\":[{names}]}}", json_escape(&f.part))
+                }).collect::<Vec<_>>().join(",");
+                format!(",\"flagged_attachments\":[{entries}]")
+            } else { String::new() };
             let body = format!(
-                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"mime_mismatch\":{mime_mismatch},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"suspicious_lnk\":{},\"signed\":{},\"archive_entries\":{}}}{fname_field}{dm_field}}}",
+                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"mime_mismatch\":{mime_mismatch},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"suspicious_lnk\":{},\"signed\":{},\"archive_entries\":{}}}{fname_field}{dm_field}{attachment_field}}}",
                 json_escape(rep.detected_type),
                 payload.len(),
                 t0.elapsed().as_secs_f64() * 1000.0,
@@ -635,6 +601,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
 pub(crate) fn fuzz_http_parsers(data: &[u8]) {
     let mut cur = std::io::Cursor::new(data);
     let tmp = std::env::temp_dir();
+    let budget = SpillBudget::new(256 << 10);
     if let Ok(Some((_method, target, headers, leftover))) = read_head(&mut cur) {
         let _ = auth_ok(&headers, Some("fuzz-secret-key"));
         let (_path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
@@ -646,7 +613,7 @@ pub(crate) fn fuzz_http_parsers(data: &[u8]) {
             .find(|(k, _)| k == "transfer-encoding")
             .is_some_and(|(_, v)| v.to_ascii_lowercase().contains("chunked"));
         let body = if is_chunked {
-            read_body_chunked(&mut cur, &leftover, 256 << 10, &tmp).ok().flatten()
+            read_body_chunked(&mut cur, &leftover, 256 << 10, &tmp, &budget).ok().flatten()
         } else {
             let clen = headers
                 .iter()
@@ -654,14 +621,14 @@ pub(crate) fn fuzz_http_parsers(data: &[u8]) {
                 .and_then(|(_, v)| v.parse::<u64>().ok())
                 .unwrap_or(leftover.len() as u64)
                 .min(256 << 10);
-            read_body_fixed(&mut cur, &leftover, clen, 256 << 10, &tmp).ok().flatten()
+            read_body_fixed(&mut cur, &leftover, clen, 256 << 10, &tmp, &budget).ok().flatten()
         };
         if let Some(d) = body {
-            let _ = extract_multipart_files(d.as_slice(), ct);
+            let _ = extract_multipart_files(d.data.as_slice(), ct);
         }
     }
     // Also fuzz chunked & multipart parsers directly on raw bytes
     let mut empty = std::io::Cursor::new(&[][..]);
-    let _ = read_body_chunked(&mut empty, data, 256 << 10, &tmp);
+    let _ = read_body_chunked(&mut empty, data, 256 << 10, &tmp, &budget);
     let _ = extract_multipart_files(data, "multipart/form-data; boundary=BOUND");
 }

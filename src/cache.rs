@@ -15,6 +15,7 @@ const NUM_SHARDS: usize = 16;
 struct CacheKey {
     db_gen: u64,
     allmatch: bool,
+    policy: u8,
     size: u64,
     hash: [u8; 32],
 }
@@ -91,11 +92,15 @@ impl ResultCache {
     }
 
     pub fn get(&self, db_gen: u64, allmatch: bool, size: u64, hash: [u8; 32]) -> Option<CachedResult> {
+        self.get_for_policy(db_gen, allmatch, 0, size, hash)
+    }
+
+    pub(crate) fn get_for_policy(&self, db_gen: u64, allmatch: bool, policy: u8, size: u64, hash: [u8; 32]) -> Option<CachedResult> {
         if !self.enabled {
             return None;
         }
         let shard_idx = (hash[0] as usize) & (NUM_SHARDS - 1);
-        let key = CacheKey { db_gen, allmatch, size, hash };
+        let key = CacheKey { db_gen, allmatch, policy, size, hash };
         let res = self.shards[shard_idx].lock().unwrap().get(&key);
         if res.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -106,11 +111,15 @@ impl ResultCache {
     }
 
     pub fn insert(&self, db_gen: u64, allmatch: bool, size: u64, hash: [u8; 32], val: CachedResult) {
+        self.insert_for_policy(db_gen, allmatch, 0, size, hash, val)
+    }
+
+    pub(crate) fn insert_for_policy(&self, db_gen: u64, allmatch: bool, policy: u8, size: u64, hash: [u8; 32], val: CachedResult) {
         if !self.enabled {
             return;
         }
         let shard_idx = (hash[0] as usize) & (NUM_SHARDS - 1);
-        let key = CacheKey { db_gen, allmatch, size, hash };
+        let key = CacheKey { db_gen, allmatch, policy, size, hash };
         self.shards[shard_idx].lock().unwrap().insert(key, val);
     }
 

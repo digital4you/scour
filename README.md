@@ -43,6 +43,7 @@ Full OpenAPI 3.1 specification: [`docs/openapi.yaml`](docs/openapi.yaml).
   - `clean`, `verdict`, `matches[]`, `detected_type`, `declared_mime`, `mime_mismatch`, `size`, `blake3`, `cached`, `scan_ms`, `entropy`
   - `signals`: `macros`, `pdf_js`, `svg_script`, `encrypted`, `polyglot`, `external_rels`, `suspicious_lnk`, `signed` (PE Authenticode), `archive_entries`
   - Per-request policy query overrides: `?allmatch=1`, `?policy=strict`, `?alert_macros=1`, `?alert_pdf_js=1`, `?alert_svg_script=1`, `?alert_polyglot=1`, `?alert_encrypted=1`, `?alert_lnk=1`, `?alert_mime_mismatch=1`
+  - `POST /scan?attachment_details=1` scans all email attachments within the configured limits and adds `flagged_attachments` to the response. Each finding includes the one-based MIME part position, the supplied filename (or `null`), and the matching signatures. Detections inside attached archives or forwarded messages are attributed to the enclosing attachment. Detailed email scans bypass the result cache.
 - `GET /health` — unauthenticated health/readiness probe with DB version and active Landlock sandbox status
 - `GET /stats` — JSON scan, cache, and memory statistics
 - `GET /metrics` — Prometheus text exposition metrics (`scour_scans_total`, `scour_infected_total`, `scour_cache_*`, `scour_rss_bytes`)
@@ -123,6 +124,10 @@ scour agent --db /var/lib/scour/sigs.scdb --watch ~/Downloads --listen 127.0.0.1
 > **Container deployments stay minimal:** `deploy/Dockerfile` builds with `--no-default-features`, omitting the `endpoint` feature (`ureq`/`notify`/`scour update`/`scour agent`) so the air-gapped `FROM scratch` image keeps its ~13 MiB size and zero-host-FS Landlock guarantees.
 
 ## How It Stays Fast With Tiny RAM
+
+The Compose profiles use a disk-backed Docker volume for large uploads and reserve up to 200 MiB across active spill files. Fixed-length uploads above 4 MiB go directly to disk. Chunked uploads spill when they cross that threshold. HTTP clients receive `503` when temporary capacity is exhausted and can retry after other scans finish. The daemon settings are `--spill-max` and `--tmpdir`.
+
+`--image-work-memory` controls concurrent fuzzy-image decodes using an estimate based on image dimensions and decoder output size. An image larger than the budget runs alone. The estimate covers image work only. Allow additional container memory for the database working set, uploads, decompression and the result cache.
 
 - **Trigger-only LDB indexing:** compile-time AST analysis picks minimal rare required triggers (avoiding generic headers like `MZ`/`\x7fELF`), evaluating remaining subsignatures, PCREs, PE icons, and `VI:` lazily.
 - **64-bit word-blocked 3-bit Bloom filters:** 4-byte anchor tables test 3 bits inside a single `u64` (~0.07% FPR) with 4× unrolled scanning and nocase anchors folded directly in.

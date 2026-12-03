@@ -1,0 +1,267 @@
+{
+  "hashes": {
+    "before": {
+      "gray-0.png": "a0e863b87a3659ad",
+      "gray-0.jpg": "a0e863bc7a1659ad",
+      "gray-1.png": "878440eefd7f00d9",
+      "gray-1.jpg": "878440eefd7f00d9",
+      "gray-2.png": "9f1918ed94b0273b",
+      "gray-2.jpg": "9f1918ed94b0273b",
+      "gray-3.png": "8eaab569e7015cd8",
+      "gray-3.jpg": "8e8ab569e7095cd8",
+      "gray-4.png": "f39b27ae085113ae",
+      "gray-4.jpg": "f39b27ae085113ae",
+      "gray-5.png": "e706797a498dd512",
+      "gray-5.jpg": "e714797a498dd512",
+      "gray-6.png": "952a54517cdc39cd",
+      "gray-6.jpg": "942a54517ddc39cd",
+      "gray-7.png": "c56427bb711435b3",
+      "gray-7.jpg": "c56427bb711435b3",
+      "gray-8.png": "db9a606c2a3ae7a1",
+      "gray-8.jpg": "db9a60742a3ae7a1",
+      "gray-9.png": "a136c58d7b4b6d11",
+      "gray-9.jpg": "a136c58d7b4b6d11",
+      "gray-10.png": "c84ef2c78fa90c63",
+      "gray-10.jpg": "c84ef2c78fe90c62",
+      "gray-11.png": "9f50f9411b309a5f",
+      "gray-11.jpg": "9f50f9411b309a5f"
+    },
+    "after": {
+      "gray-0.png": "a0e863b87a3659ad",
+      "gray-0.jpg": "a0e863bc7a1659ad",
+      "gray-1.png": "878440eefd7f00d9",
+      "gray-1.jpg": "878440eefd7f00d9",
+      "gray-2.png": "9f1918ed94b0273b",
+      "gray-2.jpg": "9f1918ed94b0273b",
+      "gray-3.png": "8eaab569e7015cd8",
+      "gray-3.jpg": "8e8ab569e7095cd8",
+      "gray-4.png": "f39b27ae085113ae",
+      "gray-4.jpg": "f39b27ae085113ae",
+      "gray-5.png": "e706797a498dd512",
+      "gray-5.jpg": "e714797a498dd512",
+      "gray-6.png": "952a54517cdc39cd",
+      "gray-6.jpg": "942a54517ddc39cd",
+      "gray-7.png": "c56427bb711435b3",
+      "gray-7.jpg": "c56427bb711435b3",
+      "gray-8.png": "db9a606c2a3ae7a1",
+      "gray-8.jpg": "db9a60742a3ae7a1",
+      "gray-9.png": "a136c58d7b4b6d11",
+      "gray-9.jpg": "a136c58d7b4b6d11",
+      "gray-10.png": "c84ef2c78fa90c63",
+      "gray-10.jpg": "c84ef2c78fe90c62",
+      "gray-11.png": "9f50f9411b309a5f",
+      "gray-11.jpg": "9f50f9411b309a5f"
+    }
+  },
+  "contracts": {
+    "before": {
+      "/scan": {
+        "clean": false,
+        "verdict": "infected",
+        "matches": [
+          "Bench.MailMarker"
+        ],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+        "cached": false,
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      "/scan?policy=strict": {
+        "clean": false,
+        "verdict": "infected",
+        "matches": [
+          "Bench.MailMarker"
+        ],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+        "cached": false,
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      "/scan?allmatch=1": {
+        "clean": false,
+        "verdict": "infected",
+        "matches": [
+          "Bench.MailMarker"
+        ],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+        "cached": false,
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      "/scan?attachment_details=0": {
+        "clean": false,
+        "verdict": "infected",
+        "matches": [
+          "Bench.MailMarker"
+        ],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+        "cached": true,
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    },
+    "after": {
+      "/scan": {
+        "clean": false,
+        "verdict": "infected",
+        "matches": [
+          "Bench.MailMarker"
+        ],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+        "cached": false,
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      "/scan?policy=strict": {
+        "clean": false,
+        "verdict": "infected",
+        "matches": [
+          "Bench.MailMarker"
+        ],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+        "cached": false,
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      "/scan?allmatch=1": {
+        "clean": false,
+        "verdict": "infected",
+        "matches": [
+          "Bench.MailMarker"
+        ],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+        "cached": false,
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      "/scan?attachment_details=0": {
+        "clean": false,
+        "verdict": "infected",
+        "matches": [
+          "Bench.MailMarker"
+        ],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "58cf9445de665ee9722d13ea68b200983012f6561bb73d547e1b6234aac79c7d",
+        "cached": true,
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    }
+  },
+  "agent": {
+    "before": {
+      "files_scanned": 1,
+      "threats_detected": 1,
+      "quarantine_count": 0
+    },
+    "after": {
+      "files_scanned": 1,
+      "threats_detected": 1,
+      "quarantine_count": 0
+    }
+  },
+  "agent_sha256": "a11ad9ef05bb29187a1481aa7d76a8bbca4d8ccdb47111c1dff1a47e09217ae4"
+}

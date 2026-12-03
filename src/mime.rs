@@ -7,8 +7,41 @@ const MAX_MIME_PARTS: usize = 256;
 /// Extract decoded payloads from a MIME email message.
 pub fn extract_parts(data: &[u8], max_part_size: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    parse_entity(data, max_part_size, 0, &mut out);
+    visit_parts(data, max_part_size, false, |bytes, _| {
+        out.push(bytes);
+        true
+    });
     out
+}
+
+pub(crate) struct Attachment {
+    pub part: String,
+    pub filename: Option<String>,
+}
+
+pub(crate) fn visit_parts(data: &[u8], max_part_size: usize, details: bool, visit: impl FnMut(Vec<u8>, Option<&Attachment>) -> bool) {
+    let mut visitor = PartVisitor { remaining: MAX_MIME_PARTS, details, visit };
+    parse_entity(data, max_part_size, 0, &mut Vec::new(), None, &mut visitor);
+}
+
+struct PartVisitor<F> {
+    remaining: usize,
+    details: bool,
+    visit: F,
+}
+
+impl<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool> PartVisitor<F> {
+    fn emit(&mut self, bytes: Vec<u8>, attachment: Option<&Attachment>) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            if !(self.visit)(bytes, attachment) { self.remaining = 0; }
+        }
+    }
+}
+
+fn attachment(path: &[usize], filename: Option<String>) -> Attachment {
+    let part = if path.is_empty() { "1".into() } else { path.iter().map(usize::to_string).collect::<Vec<_>>().join(".") };
+    Attachment { part, filename }
 }
 
 fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
@@ -27,7 +60,7 @@ fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
 
 /// Strip RFC-822 `(comments)` (including nested comments and escaped `\)`) outside double quotes.
 fn strip_rfc822_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(s.len());
     let b = s.as_bytes();
     let mut i = 0;
     let mut in_quote = false;
@@ -44,7 +77,7 @@ fn strip_rfc822_comments(s: &str) -> String {
             } else if c == b')' {
                 cdepth -= 1;
                 if cdepth == 0 {
-                    out.push(' ');
+                    out.push(b' ');
                 }
             }
             i += 1;
@@ -52,29 +85,29 @@ fn strip_rfc822_comments(s: &str) -> String {
         }
         if in_quote {
             if c == b'\\' && i + 1 < b.len() {
-                out.push('\\');
-                out.push(b[i + 1] as char);
+                out.push(b'\\');
+                out.push(b[i + 1]);
                 i += 2;
                 continue;
             }
             if c == b'"' {
                 in_quote = false;
             }
-            out.push(c as char);
+            out.push(c);
             i += 1;
             continue;
         }
         if c == b'"' {
             in_quote = true;
-            out.push('"');
+            out.push(b'"');
         } else if c == b'(' {
             cdepth = 1;
         } else {
-            out.push(c as char);
+            out.push(c);
         }
         i += 1;
     }
-    out
+    String::from_utf8(out).expect("removing ASCII comments preserves UTF-8")
 }
 
 /// Unfold RFC 5322 headers into `(lowercase_name, value)` pairs, stripping comments in header names.
@@ -99,6 +132,10 @@ fn parse_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
 /// Extract all candidate `boundary` values from a `Content-Type` header, handling
 /// RFC-822 comments, quoted-pair unescaping (`\"`, `\\`), and RFC-2231 `boundary*0*=charset'lang'val`.
 fn extract_boundaries(header_val: &str) -> Vec<String> {
+    parameter_values(header_val, "boundary")
+}
+
+fn parameter_values(header_val: &str, parameter: &str) -> Vec<String> {
     let clean = strip_rfc822_comments(header_val);
     let bytes = clean.as_bytes();
     let mut out: Vec<String> = Vec::new();
@@ -130,21 +167,21 @@ fn extract_boundaries(header_val: &str) -> Vec<String> {
     let parse_val = |raw: &str| -> (String, Option<String>) {
         let r = raw.trim();
         if let Some(q) = r.strip_prefix('"') {
-            let mut v = String::new();
+            let mut v = Vec::new();
             let qb = q.as_bytes();
             let mut j = 0;
             while j < qb.len() {
                 if qb[j] == b'\\' && j + 1 < qb.len() {
-                    v.push(qb[j + 1] as char);
+                    v.push(qb[j + 1]);
                     j += 2;
                 } else if qb[j] == b'"' {
                     break;
                 } else {
-                    v.push(qb[j] as char);
+                    v.push(qb[j]);
                     j += 1;
                 }
             }
-            (v, None)
+            (String::from_utf8_lossy(&v).into_owned(), None)
         } else {
             // Unquoted token: emit literal token up to whitespace, plus a variant
             // stripping trailing/escape backslashes to defeat MIME-client smuggling
@@ -163,15 +200,19 @@ fn extract_boundaries(header_val: &str) -> Vec<String> {
     for seg in segs {
         let Some((k, v)) = seg.split_once('=') else { continue };
         let kl = k.trim().to_ascii_lowercase();
-        if kl == "boundary" {
+        if kl == parameter {
             let (val, alt) = parse_val(v);
+            if parameter != "boundary" {
+                if !val.is_empty() { out.push(val); }
+                continue;
+            }
             for cand in [Some(val), alt].into_iter().flatten() {
                 if !cand.is_empty() && cand.len() <= 200 && !out.contains(&cand) {
                     out.push(cand);
                 }
             }
-        } else if let Some(rest) = kl.strip_prefix("boundary*") {
-            let extended = rest.ends_with('*');
+        } else if let Some(rest) = kl.strip_prefix(parameter).and_then(|k| k.strip_prefix('*')) {
+            let extended = rest.ends_with('*') || (rest.is_empty() && parameter != "boundary");
             let num_s = rest.trim_end_matches('*');
             let sec: u32 = if num_s.is_empty() { 0 } else if let Ok(n) = num_s.parse() { n } else { continue };
             let (mut val, _) = parse_val(v);
@@ -190,8 +231,8 @@ fn extract_boundaries(header_val: &str) -> Vec<String> {
     if !rfc2231.is_empty() {
         rfc2231.sort_by_key(|(s, _)| *s);
         let joined: String = rfc2231.into_iter().map(|(_, s)| s).collect();
-        if !joined.is_empty() && joined.len() <= 200 && !out.contains(&joined) {
-            out.push(joined);
+        if !joined.is_empty() && (parameter != "boundary" || joined.len() <= 200) && !out.contains(&joined) {
+            if parameter == "boundary" { out.push(joined); } else { out.insert(0, joined); }
         }
     }
     out
@@ -224,8 +265,11 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<Vec<u8>>) {
-    if depth > 8 || out.len() >= MAX_MIME_PARTS || data.is_empty() {
+fn parse_entity<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
+    data: &[u8], max_part_size: usize, depth: usize, path: &mut Vec<usize>,
+    enclosing: Option<&Attachment>, visitor: &mut PartVisitor<F>,
+) {
+    if depth > 8 || visitor.remaining == 0 || data.is_empty() {
         return;
     }
     let Some((hdr_end, body_start)) = find_header_end(data) else { return };
@@ -243,6 +287,15 @@ fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<V
     }
 
     let ct_lower = content_type.to_ascii_lowercase();
+    let local = if visitor.details && enclosing.is_none() {
+        let disposition = headers.iter().find(|(k, _)| k == "content-disposition").map_or("", |(_, v)| v.as_str());
+        let filename = parameter_values(disposition, "filename").into_iter().next()
+            .or_else(|| parameter_values(&content_type, "name").into_iter().next());
+        let explicit = disposition.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("attachment");
+        let implicit = depth > 0 && !ct_lower.is_empty() && !ct_lower.starts_with("text/") && !ct_lower.starts_with("multipart/");
+        (explicit || filename.is_some() || implicit).then(|| attachment(path, filename))
+    } else { None };
+    let owner = enclosing.or(local.as_ref());
     if ct_lower.starts_with("multipart/") {
         let boundaries = extract_boundaries(&content_type);
         if !boundaries.is_empty() {
@@ -251,9 +304,11 @@ fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<V
                 let delim_bytes = delim.as_bytes();
                 let mut pos = 0usize;
                 let mut first = true;
+                let mut index = 0;
                 while let Some(rel) = memchr::memmem::find(&body[pos..], delim_bytes) {
                     let hit = pos + rel;
                     if !first {
+                        index += 1;
                         let mut part = &body[pos..hit];
                         if part.ends_with(b"\r\n") {
                             part = &part[..part.len() - 2];
@@ -261,8 +316,10 @@ fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<V
                             part = &part[..part.len() - 1];
                         }
                         if !part.is_empty() {
-                            parse_entity(part, max_part_size, depth + 1, out);
-                            if out.len() >= MAX_MIME_PARTS {
+                            path.push(index);
+                            parse_entity(part, max_part_size, depth + 1, path, owner, visitor);
+                            path.pop();
+                            if visitor.remaining == 0 {
                                 return;
                             }
                         }
@@ -287,7 +344,7 @@ fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<V
         Some(decode_base64(body, max_part_size))
     } else if cte.contains("quoted-printable") {
         Some(decode_quoted_printable(body, max_part_size))
-    } else if depth > 0 && !body.is_empty() && body.len() <= max_part_size {
+    } else if (depth > 0 || owner.is_some()) && !body.is_empty() && body.len() <= max_part_size {
         Some(body.to_vec())
     } else {
         None
@@ -296,17 +353,15 @@ fn parse_entity(data: &[u8], max_part_size: usize, depth: usize, out: &mut Vec<V
     if let Some(bytes) = decoded {
         if !bytes.is_empty() {
             if ct_lower.starts_with("message/rfc822") {
-                parse_entity(&bytes, max_part_size, depth + 1, out);
+                parse_entity(&bytes, max_part_size, depth + 1, path, owner, visitor);
             }
-            if out.len() < MAX_MIME_PARTS {
-                out.push(bytes);
-            }
+            visitor.emit(bytes, owner);
         }
     }
 
     // Also detect inline uuencoded blocks (`begin <mode> <filename>\n...end`)
-    if out.len() < MAX_MIME_PARTS {
-        extract_uuencoded(body, max_part_size, out);
+    if visitor.remaining > 0 {
+        extract_uuencoded(body, max_part_size, path, owner, visitor);
     }
 }
 
@@ -388,8 +443,11 @@ pub fn decode_quoted_printable(input: &[u8], max_out: usize) -> Vec<u8> {
     out
 }
 
-fn extract_uuencoded(body: &[u8], max_out: usize, out: &mut Vec<Vec<u8>>) {
+fn extract_uuencoded<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
+    body: &[u8], max_out: usize, path: &mut Vec<usize>, owner: Option<&Attachment>, visitor: &mut PartVisitor<F>,
+) {
     let mut pos = 0;
+    let mut index = 0;
     while let Some(rel) = memchr::memmem::find(&body[pos..], b"begin ") {
         let hit = pos + rel;
         let at_bol = hit == 0 || body[hit - 1] == b'\n';
@@ -437,8 +495,17 @@ fn extract_uuencoded(body: &[u8], max_out: usize, out: &mut Vec<Vec<u8>>) {
                 }
             }
         }
-        if !decoded.is_empty() && out.len() < MAX_MIME_PARTS {
-            out.push(decoded);
+        if !decoded.is_empty() {
+            index += 1;
+            let local = if visitor.details && owner.is_none() {
+                path.push(index);
+                let name = String::from_utf8_lossy(&body[hit + 10..hit + nl]).trim().to_owned();
+                let loc = attachment(path, Some(name));
+                path.pop();
+                Some(loc)
+            } else { None };
+            visitor.emit(decoded, owner.or(local.as_ref()));
+            if visitor.remaining == 0 { return; }
         }
         pos = cur;
     }

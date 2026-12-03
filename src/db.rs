@@ -452,6 +452,7 @@ pub struct SignatureStats {
 }
 
 pub struct Db {
+    pattern_targets: u32,
     map: Mmap,
     sec: [(usize, usize); MAX_SECTION],
     pub file_id: (u64, u64, i64),
@@ -485,7 +486,8 @@ impl Db {
             }
             sec[id] = (off, len);
         }
-        let db = Db {
+        let mut db = Db {
+            pattern_targets: 0,
             map,
             sec,
             file_id: metadata_file_id(&md),
@@ -493,6 +495,14 @@ impl Db {
             cdb_cache: RwLock::new(HashMap::new()),
         };
         db.validate().with_context(|| format!("validating {}", path.display()))?;
+        for target in 0..16 {
+            if [SEC_ANCHOR, SEC_SHORT, SEC_FIXED].iter().any(|id| !db.section(id + target).is_empty()) {
+                db.pattern_targets |= 1 << target;
+            }
+        }
+        let fallbacks = db.fallback_ldbs().chunks_exact(2).filter(|p| p[0] < 16)
+            .fold(0u32, |bits, p| bits | (1 << p[0]));
+        db.pattern_targets |= fallbacks;
         Ok(db)
     }
 
@@ -814,6 +824,10 @@ impl Db {
 
     pub fn fallback_ldbs(&self) -> &[u32] {
         as_u32s(self.section(SEC_FALLBACK_LDB))
+    }
+
+    pub(crate) fn has_patterns_for(&self, target: crate::filetype::Kind) -> bool {
+        self.pattern_targets & (1 << target as u32) != 0
     }
 
     pub fn has_cdbs(&self) -> bool {

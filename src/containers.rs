@@ -22,6 +22,19 @@ pub struct ExtractedItem {
     pub encrypted: bool,
 }
 
+// Scanner callers borrow member bytes. Standalone extraction callers own their results.
+type MemberVisitor<'a> = dyn FnMut(&str, &[u8], u64) -> bool + 'a;
+pub(crate) type MemberWalker = fn(&[u8], usize, usize, usize, &mut MemberVisitor<'_>);
+
+fn collect_members(walk: impl FnOnce(&mut MemberVisitor<'_>)) -> Vec<ExtractedItem> {
+    let mut items = Vec::new();
+    walk(&mut |name, bytes, compressed_size| {
+        items.push(ExtractedItem { name: name.into(), data: bytes.to_vec(), compressed_size, crc32: None, encrypted: false });
+        true
+    });
+    items
+}
+
 /// Result of extracting an archive under strict size/count caps.
 #[derive(Default)]
 pub struct ArchiveExtract {
@@ -71,37 +84,61 @@ fn valid_7z_start_header(data: &[u8]) -> bool {
 
 /// Extract files from a 7-Zip (`.7z`) archive (pure Rust, capped per-file and total bytes).
 pub fn extract_7z(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> ArchiveExtract {
-    let mut res = ArchiveExtract { items: Vec::new(), encrypted_seen: false };
+    let mut items = Vec::new();
+    let encrypted_seen = visit_7z(data, max_one, max_total, max_files, true, |item| {
+        items.push(item);
+        true
+    });
+    ArchiveExtract { items, encrypted_seen }
+}
+
+/// Hand off one member at a time. Reports can require checking remaining streams
+/// for read errors even after the scanner has reached its first match.
+pub(crate) fn visit_7z(data: &[u8], max_one: usize, max_total: usize, max_files: usize,
+                      finish_metadata: bool, mut visit: impl FnMut(ExtractedItem) -> bool) -> bool {
     if !valid_7z_start_header(data) {
-        return res;
+        return false;
     }
     let mut reader = match sevenz_rust2::ArchiveReader::new(Cursor::new(data), sevenz_rust2::Password::empty()) {
         Ok(r) => r,
         Err(_) => {
             // Valid 7z header + CRC that fails to open with empty password => encrypted header
-            res.encrypted_seen = true;
-            return res;
+            return true;
         }
     };
     let mut total = 0usize;
+    let mut files = 0usize;
+    let mut scanning = true;
+    let mut encrypted_seen = false;
     let limit_files = max_files.min(MAX_ITEMS);
     let _ = reader.for_each_entries(|entry, r| {
-        if res.items.len() >= limit_files || total >= max_total {
-            return Ok(false);
+        if files >= limit_files || total >= max_total || (!scanning && !finish_metadata) {
+            // Ok(false) only stops the current solid block in sevenz-rust2.
+            return Err(sevenz_rust2::Error::Other("visit complete".into()));
         }
         if entry.is_directory() {
             return Ok(true);
         }
-        let ulen = entry.size() as usize;
+        let ulen = entry.size();
         let budget = max_one.min(max_total.saturating_sub(total));
-        if ulen > budget {
+        if ulen > budget as u64 {
             return Ok(true);
         }
-        let mut buf = Vec::with_capacity(ulen.min(1 << 20));
-        match r.take(budget as u64 + 1).read_to_end(&mut buf) {
+        let mut limited = r.take(budget as u64 + 1);
+        if !scanning {
+            match std::io::copy(&mut limited, &mut std::io::sink()) {
+                Ok(n) if n <= budget as u64 => { files += 1; total += n as usize; }
+                Err(_) => encrypted_seen = true,
+                _ => {}
+            }
+            return Ok(true);
+        }
+        let mut buf = Vec::with_capacity((ulen as usize).min(1 << 20));
+        match limited.read_to_end(&mut buf) {
             Ok(_) if buf.len() <= budget => {
                 total += buf.len();
-                res.items.push(ExtractedItem {
+                files += 1;
+                scanning = visit(ExtractedItem {
                     name: entry.name().to_string(),
                     data: buf,
                     compressed_size: entry.compressed_size,
@@ -110,13 +147,13 @@ pub fn extract_7z(data: &[u8], max_one: usize, max_total: usize, max_files: usiz
                 });
             }
             Err(_) => {
-                res.encrypted_seen = true;
+                encrypted_seen = true;
             }
             _ => {}
         }
         Ok(true)
     });
-    res
+    encrypted_seen
 }
 
 /// Decompress a Zstandard (`.zst`) stream under strict output cap.
@@ -138,9 +175,13 @@ pub fn is_iso9660(data: &[u8]) -> bool {
 
 /// Pure-Rust ISO-9660 & Joliet (UTF-16BE) file extractor with visited-LBA cycle guard.
 pub fn extract_iso9660(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
-    let mut out = Vec::new();
+    collect_members(|visit| visit_iso9660(data, max_one, max_total, max_files, visit))
+}
+
+pub(crate) fn visit_iso9660(data: &[u8], max_one: usize, max_total: usize, max_files: usize, visit: &mut MemberVisitor<'_>) {
+    let mut count = 0;
     if !is_iso9660(data) {
-        return out;
+        return;
     }
     const SECT: usize = 2048;
 
@@ -172,7 +213,7 @@ pub fn extract_iso9660(data: &[u8], max_one: usize, max_total: usize, max_files:
 
     let (start_root, is_joliet) = match root_joliet.or(root_pvd) {
         Some(r) => (r, root_joliet.is_some()),
-        None => return out,
+        None => return,
     };
 
     let mut visited_dirs: HashSet<u32> = HashSet::new();
@@ -181,7 +222,7 @@ pub fn extract_iso9660(data: &[u8], max_one: usize, max_total: usize, max_files:
     let limit_files = max_files.min(MAX_ITEMS);
 
     while let Some((prefix, lba, dlen, depth)) = stack.pop() {
-        if depth > 12 || out.len() >= limit_files || total >= max_total || !visited_dirs.insert(lba) {
+        if depth > 12 || count >= limit_files || total >= max_total || !visited_dirs.insert(lba) {
             continue;
         }
         let dir_off = (lba as usize).saturating_mul(SECT);
@@ -189,7 +230,7 @@ pub fn extract_iso9660(data: &[u8], max_one: usize, max_total: usize, max_files:
         let Some(dir) = data.get(dir_off..dir_off.saturating_add(dir_len).min(data.len())) else { continue };
 
         let mut pos = 0usize;
-        while pos < dir.len() && out.len() < limit_files && total < max_total {
+        while pos < dir.len() && count < limit_files && total < max_total {
             let rec_len = dir[pos] as usize;
             if rec_len == 0 {
                 // Skip to next 2048-byte sector boundary
@@ -234,19 +275,13 @@ pub fn extract_iso9660(data: &[u8], max_one: usize, max_total: usize, max_files:
                     let foff = (extent as usize).saturating_mul(SECT);
                     if let Some(slice) = data.get(foff..foff.saturating_add(flen)) {
                         total += slice.len();
-                        out.push(ExtractedItem {
-                            name: full_name,
-                            data: slice.to_vec(),
-                            compressed_size: flen as u64,
-                            crc32: None,
-                            encrypted: false,
-                        });
+                        count += 1;
+                        if !visit(&full_name, slice, flen as u64) { return; }
                     }
                 }
             }
         }
     }
-    out
 }
 
 /// Detect RTF (`{\rtf` or `{\rt`) documents.
@@ -665,12 +700,16 @@ pub fn is_cpio(b: &[u8]) -> bool {
 
 /// Pure-Rust CPIO extractor supporting `newc`/`crc`, `odc`, `bin-le`, and `bin-be`.
 pub fn extract_cpio(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
-    let mut out = Vec::new();
+    collect_members(|visit| visit_cpio(data, max_one, max_total, max_files, visit))
+}
+
+pub(crate) fn visit_cpio(data: &[u8], max_one: usize, max_total: usize, max_files: usize, visit: &mut MemberVisitor<'_>) {
+    let mut count = 0;
     let mut total = 0usize;
     let mut off = 0usize;
     let limit = max_files.min(MAX_ITEMS);
 
-    while off < data.len() && out.len() < limit && total < max_total {
+    while off < data.len() && count < limit && total < max_total {
         if data[off..].starts_with(b"070701") || data[off..].starts_with(b"070702") {
             if off + 110 > data.len() { break; }
             let hex8 = |o: usize| std::str::from_utf8(&data[off + o..off + o + 8]).ok().and_then(|s| usize::from_str_radix(s, 16).ok());
@@ -686,7 +725,8 @@ pub fn extract_cpio(data: &[u8], max_one: usize, max_total: usize, max_files: us
             let budget = max_one.min(max_total.saturating_sub(total));
             if fsize > 0 && fsize <= budget {
                 total += fsize;
-                out.push(ExtractedItem { name, data: data[data_start..data_end].to_vec(), compressed_size: fsize as u64, crc32: None, encrypted: false });
+                count += 1;
+                if !visit(&name, &data[data_start..data_end], fsize as u64) { return; }
             }
             let next = (data_end + 3) & !3;
             if next <= off { break; }
@@ -705,7 +745,8 @@ pub fn extract_cpio(data: &[u8], max_one: usize, max_total: usize, max_files: us
             let budget = max_one.min(max_total.saturating_sub(total));
             if fsize > 0 && fsize <= budget {
                 total += fsize;
-                out.push(ExtractedItem { name, data: data[name_end..data_end].to_vec(), compressed_size: fsize as u64, crc32: None, encrypted: false });
+                count += 1;
+                if !visit(&name, &data[name_end..data_end], fsize as u64) { return; }
             }
             if data_end <= off { break; }
             off = data_end;
@@ -728,7 +769,8 @@ pub fn extract_cpio(data: &[u8], max_one: usize, max_total: usize, max_files: us
             let budget = max_one.min(max_total.saturating_sub(total));
             if fsize > 0 && fsize <= budget {
                 total += fsize;
-                out.push(ExtractedItem { name, data: data[data_start..data_end].to_vec(), compressed_size: fsize as u64, crc32: None, encrypted: false });
+                count += 1;
+                if !visit(&name, &data[data_start..data_end], fsize as u64) { return; }
             }
             let next = (data_end + 1) & !1;
             if next <= off { break; }
@@ -737,25 +779,27 @@ pub fn extract_cpio(data: &[u8], max_one: usize, max_total: usize, max_files: us
             break;
         }
     }
-    out
 }
 
 /// Pure-Rust Microsoft Cabinet (`.cab`, `MSCF`) extractor supporting Uncompressed (0) and MSZIP (1).
 pub fn extract_cab(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
-    let mut out = Vec::new();
+    collect_members(|visit| visit_cab(data, max_one, max_total, max_files, visit))
+}
+
+pub(crate) fn visit_cab(data: &[u8], max_one: usize, max_total: usize, max_files: usize, visit: &mut MemberVisitor<'_>) {
     if data.len() < 36 || !data.starts_with(b"MSCF\0\0\0\0") {
-        return out;
+        return;
     }
     let rd16 = |o: usize| data.get(o..o.checked_add(2)?).map(|s| u16::from_le_bytes([s[0], s[1]]));
     let rd32 = |o: usize| data.get(o..o.checked_add(4)?).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     let (Some(coff_files), Some(cfolders), Some(cfiles), Some(flags)) = (rd32(16), rd16(26), rd16(28), rd16(30)) else {
-        return out;
+        return;
     };
     let mut off = 36usize;
     let mut cb_cfdata = 0usize;
     let mut cb_cffolder = 0usize;
     if (flags & 0x0004) != 0 {
-        let (Some(h), Some(f), Some(d)) = (rd16(off), data.get(off + 2).copied(), data.get(off + 3).copied()) else { return out };
+        let (Some(h), Some(f), Some(d)) = (rd16(off), data.get(off + 2).copied(), data.get(off + 3).copied()) else { return };
         cb_cffolder = f as usize;
         cb_cfdata = d as usize;
         off = off.saturating_add(4 + h as usize);
@@ -763,13 +807,13 @@ pub fn extract_cab(data: &[u8], max_one: usize, max_total: usize, max_files: usi
     if (flags & 0x0001) != 0 {
         // skip szCabinetPrev + szDiskPrev
         for _ in 0..2 {
-            let Some(rel) = data.get(off..).and_then(|s| memchr::memchr(0, s)) else { return out };
+            let Some(rel) = data.get(off..).and_then(|s| memchr::memchr(0, s)) else { return };
             off += rel + 1;
         }
     }
     if (flags & 0x0002) != 0 {
         for _ in 0..2 {
-            let Some(rel) = data.get(off..).and_then(|s| memchr::memchr(0, s)) else { return out };
+            let Some(rel) = data.get(off..).and_then(|s| memchr::memchr(0, s)) else { return };
             off += rel + 1;
         }
     }
@@ -822,29 +866,28 @@ pub fn extract_cab(data: &[u8], max_one: usize, max_total: usize, max_files: usi
             if let Some(slice) = fbuf.get(cf.uoff..cf.uoff.saturating_add(cf.usize_)) {
                 if total + slice.len() <= max_total {
                     total += slice.len();
-                    out.push(ExtractedItem {
-                        name: cf.name.clone(),
-                        data: slice.to_vec(),
-                        compressed_size: slice.len() as u64,
-                        crc32: None,
-                        encrypted: false,
-                    });
+                    if !visit(&cf.name, slice, slice.len() as u64) { return; }
                 }
             }
         }
     }
-    out
 }
 
 /// Pure-Rust Microsoft Outlook TNEF (`winmail.dat`, magic `0x223E9F78`) attachment extractor.
 pub fn extract_tnef(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
+    visit_tnef(data, max_one, max_total, |bytes| { out.push(bytes.to_vec()); true });
+    out
+}
+
+pub(crate) fn visit_tnef(data: &[u8], max_one: usize, max_total: usize, mut visit: impl FnMut(&[u8]) -> bool) {
+    let mut count = 0;
     if data.len() < 16 || !data.starts_with(&[0x78, 0x9F, 0x3E, 0x22]) {
-        return out;
+        return;
     }
     let mut pos = 6usize; // 4-byte signature + 2-byte legacy key
     let mut total = 0usize;
-    while pos + 9 <= data.len() && out.len() < 64 && total < max_total {
+    while pos + 9 <= data.len() && count < 64 && total < max_total {
         let lvl = data[pos];
         if lvl != 1 && lvl != 2 { break; }
         let attr = u32::from_le_bytes(data[pos + 1..pos + 5].try_into().unwrap());
@@ -857,12 +900,12 @@ pub fn extract_tnef(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8
             let budget = max_one.min(max_total.saturating_sub(total));
             if len <= budget {
                 total += len;
-                out.push(data[val_start..val_end].to_vec());
+                count += 1;
+                if !visit(&data[val_start..val_end]) { return; }
             }
         }
         pos = val_end.saturating_add(2); // skip 2-byte checksum
     }
-    out
 }
 
 /// Pure-Rust MS-DOS `COMPRESS.EXE` (`SZDD\x88\xF0\x27\x33`) LZSS decompressor.
@@ -979,9 +1022,15 @@ pub fn extract_binhex(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
 /// using pure-Rust `bzip2-rs` (catches `clam.bz2.zip` without requiring C `libbz2`).
 pub fn extract_zip_bzip2_entries(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
+    visit_zip_bzip2(data, max_one, max_total, |bytes| { out.push(bytes); true });
+    out
+}
+
+pub(crate) fn visit_zip_bzip2(data: &[u8], max_one: usize, max_total: usize, mut visit: impl FnMut(Vec<u8>) -> bool) {
+    let mut count = 0;
     let mut total = 0usize;
     let mut pos = 0usize;
-    while pos + 30 <= data.len() && out.len() < 64 && total < max_total {
+    while pos + 30 <= data.len() && count < 64 && total < max_total {
         let Some(rel) = memchr::memmem::find(&data[pos..], b"PK\x03\x04") else { break };
         let h = pos + rel;
         pos = h + 4;
@@ -999,32 +1048,36 @@ pub fn extract_zip_bzip2_entries(data: &[u8], max_one: usize, max_total: usize) 
         let _ = bzip2_rs::DecoderReader::new(comp).take(budget as u64 + 1).read_to_end(&mut buf);
         if !buf.is_empty() && buf.len() <= budget {
             total += buf.len();
-            out.push(buf);
+            count += 1;
+            if !visit(buf) { return; }
         }
     }
-    out
 }
 
 /// Extract files from a macOS XAR / `.pkg` archive (`xar!` magic, big-endian header + zlib XML TOC).
 pub fn extract_xar(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
-    let mut out = Vec::new();
+    collect_members(|visit| visit_xar(data, max_one, max_total, max_files, visit))
+}
+
+pub(crate) fn visit_xar(data: &[u8], max_one: usize, max_total: usize, max_files: usize, visit: &mut MemberVisitor<'_>) {
+    let mut count = 0;
     if data.len() < 28 || &data[..4] != b"xar!" {
-        return out;
+        return;
     }
     let hdr_sz = u16::from_be_bytes([data[4], data[5]]) as usize;
     let toc_comp = u64::from_be_bytes([data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15]]) as usize;
     let toc_uncomp = u64::from_be_bytes([data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23]]) as usize;
     if hdr_sz < 28 || toc_comp == 0 || toc_uncomp == 0 || toc_uncomp > (4 << 20) {
-        return out;
+        return;
     }
-    let Some(heap_start) = hdr_sz.checked_add(toc_comp) else { return out };
+    let Some(heap_start) = hdr_sz.checked_add(toc_comp) else { return };
     if heap_start > data.len() {
-        return out;
+        return;
     }
     let mut toc_buf = Vec::new();
     let dec = flate2::read::ZlibDecoder::new(&data[hdr_sz..heap_start]);
     if dec.take((4 << 20) as u64).read_to_end(&mut toc_buf).is_err() {
-        return out;
+        return;
     }
     let toc = String::from_utf8_lossy(&toc_buf);
 
@@ -1039,7 +1092,7 @@ pub fn extract_xar(data: &[u8], max_one: usize, max_total: usize, max_files: usi
     let mut total = 0usize;
     let mut pos = 0usize;
     let cap_files = max_files.min(MAX_ITEMS);
-    while out.len() < cap_files && total < max_total {
+    while count < cap_files && total < max_total {
         let Some(rel) = toc[pos..].find("<file") else { break };
         let fstart = pos + rel;
         let Some(fend_rel) = toc[fstart..].find("</file>") else { break };
@@ -1061,32 +1114,25 @@ pub fn extract_xar(data: &[u8], max_one: usize, max_total: usize, max_files: usi
         let budget = max_one.min(max_total.saturating_sub(total));
         if budget == 0 { break; }
         let raw = &data[s_off..e_off];
+        let mut v = Vec::new();
         let payload = if dblock.contains("application/x-gzip") {
-            let mut v = Vec::new();
             let zd = flate2::read::ZlibDecoder::new(raw);
             let _ = zd.take(budget as u64).read_to_end(&mut v);
-            v
+            &v[..]
         } else if dblock.contains("application/x-bzip2") {
-            let mut v = Vec::new();
             let _ = bzip2_rs::DecoderReader::new(raw).take(budget as u64).read_to_end(&mut v);
-            v
+            &v[..]
         } else if raw.len() <= budget {
-            raw.to_vec()
+            raw
         } else {
             continue;
         };
         if !payload.is_empty() {
             total += payload.len();
-            out.push(ExtractedItem {
-                name,
-                data: payload,
-                compressed_size: len as u64,
-                crc32: None,
-                encrypted: false,
-            });
+            count += 1;
+            if !visit(&name, payload, len as u64) { return; }
         }
     }
-    out
 }
 
 // ============================================================================

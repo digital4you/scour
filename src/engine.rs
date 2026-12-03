@@ -70,13 +70,22 @@ pub struct ScanReport {
     pub signals: ScanSignals,
 }
 
+pub struct AttachmentFinding {
+    pub part: String,
+    pub filename: Option<String>,
+    pub matches: Vec<String>,
+}
+
 pub struct Scanner<'a> {
+    pub(crate) image_budget: Option<&'a crate::img::ImageBudget>,
+    reporting: bool,
     db: &'a Db,
     limits: &'a Limits,
     scanned_bytes: u64,
     scanned_files: u32,
     allmatch: bool,
     matches: Vec<String>,
+    attachment_findings: Option<Vec<AttachmentFinding>>,
     signals: ScanSignals,
     top_type: &'static str,
 }
@@ -139,18 +148,22 @@ fn hash_bytes(algo: u32, data: &[u8]) -> Vec<u8> {
 impl<'a> Scanner<'a> {
     pub fn new(db: &'a Db, limits: &'a Limits) -> Self {
         Scanner {
+            image_budget: None,
+            reporting: false,
             db,
             limits,
             scanned_bytes: 0,
             scanned_files: 0,
             allmatch: false,
             matches: Vec::new(),
+            attachment_findings: None,
             signals: ScanSignals::default(),
             top_type: "binary",
         }
     }
 
     pub fn scan(&mut self, data: &[u8]) -> Option<String> {
+        self.reporting = false;
         self.allmatch = false;
         self.matches.clear();
         self.signals = ScanSignals::default();
@@ -159,6 +172,7 @@ impl<'a> Scanner<'a> {
     }
 
     pub fn scan_all(&mut self, data: &[u8]) -> Vec<String> {
+        self.reporting = false;
         self.allmatch = true;
         self.matches.clear();
         self.signals = ScanSignals::default();
@@ -167,6 +181,7 @@ impl<'a> Scanner<'a> {
     }
 
     pub fn scan_report(&mut self, data: &[u8], allmatch: bool) -> ScanReport {
+        self.reporting = true;
         self.allmatch = allmatch;
         self.matches.clear();
         self.signals = ScanSignals::default();
@@ -179,6 +194,31 @@ impl<'a> Scanner<'a> {
             detected_type: self.top_type,
             entropy,
             signals: std::mem::take(&mut self.signals),
+        }
+    }
+
+    pub(crate) fn scan_email_report(&mut self, data: &[u8]) -> (ScanReport, Vec<AttachmentFinding>) {
+        self.attachment_findings = Some(Vec::new());
+        let report = self.scan_report(data, true);
+        (report, self.attachment_findings.take().unwrap_or_default())
+    }
+
+    fn scan_attachment(&mut self, bytes: &[u8], depth: u32, attachment: &crate::mime::Attachment) {
+        // A signature can appear in the parent and in several different attachments.
+        let message_matches = std::mem::take(&mut self.matches);
+        self.scan_obj(bytes, depth, CONT_MAIL);
+        let hits = std::mem::replace(&mut self.matches, message_matches);
+        if hits.is_empty() { return; }
+        for name in &hits {
+            if !self.matches.contains(name) { self.matches.push(name.clone()); }
+        }
+        let findings = self.attachment_findings.as_mut().expect("attachment details requested");
+        if let Some(existing) = findings.iter_mut().find(|f| f.part == attachment.part && f.filename == attachment.filename) {
+            for name in hits {
+                if !existing.matches.contains(&name) { existing.matches.push(name); }
+            }
+        } else {
+            findings.push(AttachmentFinding { part: attachment.part.clone(), filename: attachment.filename.clone(), matches: hits });
         }
     }
 
@@ -297,7 +337,7 @@ impl<'a> Scanner<'a> {
 
         // 2b. Fuzzy image hash (`fuzzy_img#...`) on graphics files
         if kind == Kind::Graphics && self.db.has_fuzzy_imgs() {
-            if let Some(fhash) = crate::img::fuzzy_image_hash(data) {
+            if let Some(fhash) = crate::img::fuzzy_image_hash_with_budget(data, self.image_budget) {
                 let mut fhits = Vec::new();
                 self.db.fuzzy_img_lookup(fhash, &mut fhits);
                 for sig_id in fhits {
@@ -344,11 +384,12 @@ impl<'a> Scanner<'a> {
         }
 
         // 4. normalized text/HTML/mail content signatures
-        if text_like {
-            let norm = if kind == Kind::Html {
-                filetype::normalize_html(data)
+        let has_text_rules = self.db.has_patterns_for(Kind::Text);
+        if text_like && (has_text_rules || self.db.has_patterns_for(kind)) {
+            let (mut norm, text_differs) = if kind == Kind::Html {
+                filetype::normalize_html_for_scan(data)
             } else {
-                filetype::normalize_text(data)
+                (filetype::normalize_text(data), false)
             };
             let norm_t1 = if kind != Kind::Text { Some(kind as u32) } else { None };
             let nobj = Obj::new(&norm, kind, None, container);
@@ -374,24 +415,22 @@ impl<'a> Scanner<'a> {
                     if self.record_hit_name(&mut obj, name) { return; }
                 }
             }
-            if kind == Kind::Html {
-                let tnorm = filetype::normalize_text(data);
-                if tnorm != norm {
-                    let tobj = Obj::new(&tnorm, kind, None, container);
-                    triggered_ldbs.clear();
-                    matched_ndbs.clear();
-                    self.scan_patterns(&tnorm, Kind::Text as u32, None, &tobj, &mut matched_ndbs, &mut triggered_ldbs);
-                    for sig_id in matched_ndbs.drain(..) {
-                        if let Some(sig) = self.db.sig(sig_id) {
-                            if self.record_hit(&mut obj, sig.name_off()) { return; }
-                        }
+            if text_differs && has_text_rules {
+                filetype::normalize_text_into(data, &mut norm);
+                let tobj = Obj::new(&norm, kind, None, container);
+                triggered_ldbs.clear();
+                matched_ndbs.clear();
+                self.scan_patterns(&norm, Kind::Text as u32, None, &tobj, &mut matched_ndbs, &mut triggered_ldbs);
+                for sig_id in matched_ndbs.drain(..) {
+                    if let Some(sig) = self.db.sig(sig_id) {
+                        if self.record_hit(&mut obj, sig.name_off()) { return; }
                     }
-                    if !triggered_ldbs.is_empty() {
-                        let mut found_names = Vec::new();
-                        self.collect_triggered_ldbs(&mut triggered_ldbs, &tnorm, &tobj, &mut found_names);
-                        for name in found_names {
-                            if self.record_hit_name(&mut obj, name) { return; }
-                        }
+                }
+                if !triggered_ldbs.is_empty() {
+                    let mut found_names = Vec::new();
+                    self.collect_triggered_ldbs(&mut triggered_ldbs, &norm, &tobj, &mut found_names);
+                    for name in found_names {
+                        if self.record_hit_name(&mut obj, name) { return; }
                     }
                 }
             }
@@ -439,9 +478,16 @@ impl<'a> Scanner<'a> {
                 }
             } else if kind == Kind::Mail {
                 let max_part = self.room().min(usize::MAX as u64) as usize;
-                for part in crate::mime::extract_parts(data, max_part) {
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                    self.scan_obj(&part, depth + 1, CONT_MAIL);
+                if self.scanned_files < self.limits.max_files {
+                    let details = depth == 0 && self.attachment_findings.is_some();
+                    crate::mime::visit_parts(data, max_part, details, |part, owner| {
+                        if let Some(owner) = owner {
+                            self.scan_attachment(&part, depth + 1, owner);
+                        } else {
+                            self.scan_obj(&part, depth + 1, CONT_MAIL);
+                        }
+                        !self.done() && self.scanned_files < self.limits.max_files
+                    });
                 }
             } else if kind == Kind::Pdf {
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
@@ -628,124 +674,101 @@ impl<'a> Scanner<'a> {
             Archive::Tnef => {
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
-                for att in crate::containers::extract_tnef(data, max_one, max_tot) {
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                    self.scan_obj(&att, depth + 1, CONT_OTHER);
-                }
+                crate::containers::visit_tnef(data, max_one, max_tot, |att| {
+                    if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                    self.scan_obj(att, depth + 1, CONT_OTHER);
+                    !self.done() && self.scanned_files < self.limits.max_files
+                });
             }
-            Archive::Cpio => {
-                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
-                let max_tot = self.room().min(usize::MAX as u64) as usize;
-                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
-                for it in crate::containers::extract_cpio(data, max_one, max_tot, rem_files) {
-                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                    self.scan_obj(&it.data, depth + 1, CONT_OTHER);
-                }
-            }
-            Archive::Cab => {
+            Archive::Cpio | Archive::Cab | Archive::Iso | Archive::Xar => {
+                use crate::containers::{visit_cab, visit_cpio, visit_iso9660, visit_xar};
+                let (walk, container): (crate::containers::MemberWalker, u32) = match a {
+                    Archive::Cab => (visit_cab, CONT_CAB),
+                    Archive::Iso => (visit_iso9660, CONT_ISO),
+                    Archive::Cpio => (visit_cpio, CONT_OTHER),
+                    _ => (visit_xar, CONT_OTHER),
+                };
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
                 let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
                 let mut cdb_hits = Vec::new();
-                for (idx, it) in crate::containers::extract_cab(data, max_one, max_tot, rem_files).into_iter().enumerate() {
+                let mut position = 0;
+                walk(data, max_one, max_tot, rem_files, &mut |name: &str, bytes: &[u8], compressed_size| {
+                    position += 1;
                     self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
-                    if self.db.has_cdbs() {
+                    if container != CONT_OTHER && self.db.has_cdbs() {
                         cdb_hits.clear();
-                        self.db.match_cdb(CONT_CAB, data.len() as u64, &it.name, it.compressed_size, it.data.len() as u64, false, (idx + 1) as u32, None, &mut cdb_hits);
+                        self.db.match_cdb(container, data.len() as u64, name, compressed_size, bytes.len() as u64, false, position, None, &mut cdb_hits);
                         for noff in &cdb_hits {
-                            if self.record_heuristic(self.db.name(*noff)) { return; }
+                            if self.record_heuristic(self.db.name(*noff)) { return false; }
                         }
                     }
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                    self.scan_obj(&it.data, depth + 1, CONT_CAB);
-                }
+                    if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                    self.scan_obj(bytes, depth + 1, container);
+                    true
+                });
             }
-            Archive::Rar => {
+            Archive::Rar | Archive::SevenZ => {
+                let (container, alert) = if a == Archive::Rar {
+                    (CONT_RAR, "Heuristics.Encrypted.RAR")
+                } else {
+                    (CONT_7Z, "Heuristics.Encrypted.7z")
+                };
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
                 let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
-                let ext = crate::rar::extract_rar(data, max_one, max_tot, rem_files);
-                if ext.encrypted_seen {
+                let before = (self.scanned_files, self.scanned_bytes, self.matches.len(), self.signals.clone());
+                let mut position = 0;
+                let mut cdb_hits = Vec::new();
+                let finish_metadata = self.reporting || self.limits.alert_encrypted;
+                let visit = |it: crate::containers::ExtractedItem| {
+                    position += 1;
+                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                    if self.db.has_cdbs() {
+                        cdb_hits.clear();
+                        self.db.match_cdb(container, data.len() as u64, &it.name, it.compressed_size, it.data.len() as u64, it.encrypted, position, it.crc32, &mut cdb_hits);
+                        for noff in &cdb_hits {
+                            if self.record_heuristic(self.db.name(*noff)) { return false; }
+                        }
+                    }
+                    if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                    if container == CONT_7Z || !it.data.is_empty() {
+                        self.scan_obj(&it.data, depth + 1, container);
+                    }
+                    true
+                };
+                let encrypted = if a == Archive::Rar {
+                    crate::rar::visit_rar(data, max_one, max_tot, rem_files, visit)
+                } else {
+                    crate::containers::visit_7z(data, max_one, max_tot, rem_files, finish_metadata, visit)
+                };
+                if encrypted {
+                    // The container encryption alert precedes member verdicts, including
+                    // when a decoder reports encryption late in a solid stream.
+                    if self.limits.alert_encrypted {
+                        if !self.allmatch {
+                            self.scanned_files = before.0;
+                            self.scanned_bytes = before.1;
+                            self.matches.truncate(before.2);
+                            self.signals = before.3;
+                        }
+                        if !self.matches[..before.2].iter().any(|s| s == alert) {
+                            self.matches.retain(|s| s != alert);
+                            self.matches.insert(before.2, alert.into());
+                        }
+                    }
                     self.signals.is_encrypted = true;
-                    if self.limits.alert_encrypted && self.record_heuristic("Heuristics.Encrypted.RAR") { return; }
-                }
-                let mut cdb_hits = Vec::new();
-                for (idx, it) in ext.items.into_iter().enumerate() {
-                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
-                    if self.db.has_cdbs() {
-                        cdb_hits.clear();
-                        self.db.match_cdb(CONT_RAR, data.len() as u64, &it.name, it.compressed_size, it.data.len() as u64, it.encrypted, (idx + 1) as u32, it.crc32, &mut cdb_hits);
-                        for noff in &cdb_hits {
-                            if self.record_heuristic(self.db.name(*noff)) { return; }
-                        }
-                    }
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                    if !it.data.is_empty() {
-                        self.scan_obj(&it.data, depth + 1, CONT_RAR);
-                    }
-                }
-            }
-            Archive::Xar => {
-                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
-                let max_tot = self.room().min(usize::MAX as u64) as usize;
-                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
-                for it in crate::containers::extract_xar(data, max_one, max_tot, rem_files) {
-                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                    self.scan_obj(&it.data, depth + 1, CONT_OTHER);
-                }
-            }
-            Archive::SevenZ => {
-                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
-                let max_tot = self.room().min(usize::MAX as u64) as usize;
-                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
-                let ext = crate::containers::extract_7z(data, max_one, max_tot, rem_files);
-                if ext.encrypted_seen {
-                    self.signals.is_encrypted = true;
-                    if self.limits.alert_encrypted && self.record_heuristic("Heuristics.Encrypted.7z") { return; }
-                }
-                let mut cdb_hits = Vec::new();
-                for (idx, it) in ext.items.into_iter().enumerate() {
-                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
-                    if self.db.has_cdbs() {
-                        cdb_hits.clear();
-                        self.db.match_cdb(CONT_7Z, data.len() as u64, &it.name, it.compressed_size, it.data.len() as u64, it.encrypted, (idx + 1) as u32, it.crc32, &mut cdb_hits);
-                        for noff in &cdb_hits {
-                            if self.record_heuristic(self.db.name(*noff)) { return; }
-                        }
-                    }
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                    self.scan_obj(&it.data, depth + 1, CONT_7Z);
-                }
-            }
-            Archive::Iso => {
-                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
-                let max_tot = self.room().min(usize::MAX as u64) as usize;
-                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
-                let items = crate::containers::extract_iso9660(data, max_one, max_tot, rem_files);
-                let mut cdb_hits = Vec::new();
-                for (idx, it) in items.into_iter().enumerate() {
-                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
-                    if self.db.has_cdbs() {
-                        cdb_hits.clear();
-                        self.db.match_cdb(CONT_ISO, data.len() as u64, &it.name, it.compressed_size, it.data.len() as u64, false, (idx + 1) as u32, None, &mut cdb_hits);
-                        for noff in &cdb_hits {
-                            if self.record_heuristic(self.db.name(*noff)) { return; }
-                        }
-                    }
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
-                    self.scan_obj(&it.data, depth + 1, CONT_ISO);
                 }
             }
             Archive::Zip => {
                 // Also extract BZip2-compressed (method 12) ZIP entries via pure-Rust `bzip2-rs`
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
-                for bz_item in crate::containers::extract_zip_bzip2_entries(data, max_one, max_tot) {
-                    if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                crate::containers::visit_zip_bzip2(data, max_one, max_tot, |bz_item| {
+                    if self.done() || self.scanned_files >= self.limits.max_files { return false; }
                     self.scan_obj(&bz_item, depth + 1, CONT_ZIP);
-                }
+                    !self.done() && self.scanned_files < self.limits.max_files
+                });
                 if self.done() { return; }
                 // Support both standard ZIPs and single-segment split ZIPs (`PK\x07\x08PK\x03\x04` where CD offsets are from 0)
                 let Some(mut z) = zip::ZipArchive::new(std::io::Cursor::new(data))

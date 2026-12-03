@@ -11,7 +11,9 @@ RUN mkdir -p /rootfs/usr/local/bin /rootfs/lib64 /rootfs/lib/x86_64-linux-gnu &&
     cp -L /lib64/ld-linux-x86-64.so.2 /rootfs/lib64/ && \
     cp -L /lib/x86_64-linux-gnu/libc.so.6 /rootfs/lib/x86_64-linux-gnu/ && \
     cp -L /lib/x86_64-linux-gnu/libm.so.6 /rootfs/lib/x86_64-linux-gnu/ && \
-    cp -L /lib/x86_64-linux-gnu/libgcc_s.so.1 /rootfs/lib/x86_64-linux-gnu/
+    cp -L /lib/x86_64-linux-gnu/libgcc_s.so.1 /rootfs/lib/x86_64-linux-gnu/ && \
+    install -d -o 65532 -g 65532 -m 0700 /rootfs/var/spool/scour && \
+    install -d -o 65532 -g 65532 /rootfs/run/scour
 
 FROM scratch
 COPY --from=builder /rootfs/ /

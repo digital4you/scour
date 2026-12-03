@@ -92,6 +92,24 @@ components:
           items:
             type: string
           description: Matched ClamAV, YARA, threat-intel, or policy rule names
+        flagged_attachments:
+          type: array
+          description: Returned when attachment_details is enabled. One entry per flagged attachment in an uploaded email. Detections inside an attached archive or forwarded message belong to that enclosing attachment. Message-body detections appear in the top-level matches.
+          items:
+            type: object
+            required: [part, filename, matches]
+            properties:
+              part:
+                type: string
+                description: One-based MIME part position, dotted for nested multipart sections.
+                example: "2.1"
+              filename:
+                type: [string, "null"]
+                description: Sender-supplied filename, or null for an unnamed attachment.
+              matches:
+                type: array
+                items:
+                  type: string
         detected_type:
           type: string
           example: pdf
@@ -187,6 +205,12 @@ paths:
           schema:
             type: boolean
           description: Report all matching signatures instead of stopping at the first hit
+        - name: attachment_details
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: Scan all attachments of an uploaded email within the configured limits and return flagged_attachments. Detailed email scans bypass the result cache. Other file types return an empty attachment list.
         - name: policy
           in: query
           schema:
@@ -249,7 +273,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
-          description: Upload exceeds --stream-max-length
+          description: Upload exceeds the per-request stream limit or cannot fit the configured spill capacity.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Spill storage is full or reserved by other active uploads. Retry later.
           content:
             application/json:
               schema:

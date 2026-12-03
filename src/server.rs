@@ -12,7 +12,7 @@
 
 use crate::cache::{CachedResult, ResultCache};
 use crate::db::Db;
-use crate::engine::{Limits, ScanReport, Scanner};
+use crate::engine::{AttachmentFinding, Limits, ScanReport, Scanner};
 use crate::http::HttpConn;
 use crate::sandbox::{self, SandboxMode};
 use anyhow::{bail, Context, Result};
@@ -74,6 +74,8 @@ pub struct Config {
     pub threads: usize,
     pub limits: Limits,
     pub stream_max: u64,
+    pub spill_max: u64,
+    pub image_work_memory: u64,
     pub tmpdir: PathBuf,
     pub check_interval: Duration,
     pub read_timeout: Duration,
@@ -81,6 +83,8 @@ pub struct Config {
 }
 
 pub(crate) struct Shared {
+    pub spill: SpillBudget,
+    image_budget: crate::img::ImageBudget,
     pub cfg: Config,
     pub db: RwLock<(u64, Arc<Db>)>,
     pub cache: ResultCache,
@@ -208,6 +212,100 @@ impl Data {
     }
 }
 
+pub(crate) struct SpillBudget {
+    limit: u64,
+    used: AtomicU64,
+}
+
+impl SpillBudget {
+    pub(crate) fn new(limit: u64) -> Self {
+        Self { limit, used: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn max_upload(&self, stream_limit: u64) -> u64 {
+        stream_limit.min(self.limit.max(SPILL_AT as u64))
+    }
+}
+
+struct SpillLease<'a> {
+    budget: &'a SpillBudget,
+    bytes: u64,
+}
+
+impl SpillLease<'_> {
+    fn reserve(&mut self, needed: u64) -> std::io::Result<()> {
+        let extra = needed.saturating_sub(self.bytes);
+        if extra > 0 {
+            self.budget.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(extra).filter(|&n| n <= self.budget.limit)
+            }).map_err(|_| std::io::Error::new(std::io::ErrorKind::StorageFull, "upload spill budget in use"))?;
+            self.bytes = needed;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SpillLease<'_> {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct Upload<'a> {
+    pub data: Data,
+    _lease: SpillLease<'a>,
+}
+
+pub(crate) struct UploadWriter<'a> {
+    dir: &'a Path,
+    lease: SpillLease<'a>,
+    mem: Vec<u8>,
+    file: Option<File>,
+    len: u64,
+}
+
+impl<'a> UploadWriter<'a> {
+    pub(crate) fn new(dir: &'a Path, budget: &'a SpillBudget, known_len: Option<u64>) -> Result<Self> {
+        let mut writer = Self { dir, lease: SpillLease { budget, bytes: 0 }, mem: Vec::new(), file: None, len: 0 };
+        if let Some(len) = known_len.filter(|&n| n > SPILL_AT as u64) {
+            writer.lease.reserve(len)?;
+            writer.file = Some(tempfile(dir)?);
+        }
+        Ok(writer)
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        self.len = self.len.checked_add(bytes.len() as u64).context("upload length overflow")?;
+        if self.len <= SPILL_AT as u64 && self.file.is_none() {
+            self.mem.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.lease.reserve(self.len)?;
+        if self.file.is_none() {
+            let mut f = tempfile(self.dir)?;
+            f.write_all(&self.mem)?;
+            self.mem = Vec::new();
+            self.file = Some(f);
+        }
+        self.file.as_mut().unwrap().write_all(bytes)?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<Upload<'a>> {
+        let data = match self.file {
+            // The unlinked file belongs exclusively to this upload.
+            Some(f) if self.len > 0 => Data::Map(unsafe { Mmap::map(&f)? }),
+            _ => Data::Mem(self.mem),
+        };
+        Ok(Upload { data, _lease: self.lease })
+    }
+}
+
+pub(crate) fn spill_full(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded))
+}
+
 /// Safely open and read an external file without TOCTOU or SIGBUS hazards (used by `scour scan` CLI):
 /// - Opens with `O_NOFOLLOW | O_NONBLOCK` so symlinks aren't followed and FIFOs cannot block.
 /// - Verifies `fstat` is a regular file.
@@ -226,50 +324,30 @@ pub fn read_file_safe(path: &Path, max_file_size: u64, tmpdir: &Path) -> Result<
         }
         std::fs::OpenOptions::new().read(true).open(path)?
     };
-    read_open_file_safe(f, max_file_size, tmpdir)
+    let budget = SpillBudget::new(max_file_size);
+    Ok(read_open_file_safe(f, max_file_size, tmpdir, &budget)?.map_or(Data::TooLarge, |u| u.data))
 }
 
-fn read_open_file_safe(mut f: File, max_file_size: u64, tmpdir: &Path) -> Result<Data> {
+fn read_open_file_safe<'a>(mut f: File, max_file_size: u64, tmpdir: &'a Path, budget: &'a SpillBudget) -> Result<Option<Upload<'a>>> {
     let md = f.metadata()?;
     if !md.file_type().is_file() {
         bail!("not a regular file");
     }
     let len = md.len();
-    if len == 0 {
-        return Ok(Data::Mem(Vec::new()));
-    }
     if len > max_file_size {
-        return Ok(Data::TooLarge);
+        return Ok(None);
     }
     let _ = f.seek(SeekFrom::Start(0));
-    if len as usize <= SPILL_AT {
-        let mut buf = Vec::with_capacity(len as usize);
-        let n = (&mut f).take(max_file_size.saturating_add(1)).read_to_end(&mut buf)?;
-        if n as u64 > max_file_size {
-            return Ok(Data::TooLarge);
-        }
-        Ok(Data::Mem(buf))
-    } else {
-        let mut tf = tempfile(tmpdir)?;
-        let mut total = 0u64;
-        let mut chunk = [0u8; 64 << 10];
-        loop {
-            let n = f.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > max_file_size {
-                return Ok(Data::TooLarge);
-            }
-            tf.write_all(&chunk[..n])?;
-        }
-        if total == 0 {
-            return Ok(Data::Mem(Vec::new()));
-        }
-        // SAFETY: `tf` is unlinked and private to this request; cannot be truncated externally.
-        Ok(Data::Map(unsafe { Mmap::map(&tf)? }))
+    let mut writer = UploadWriter::new(tmpdir, budget, Some(len))?;
+    if len == 0 { return Ok(Some(writer.finish()?)); }
+    let mut chunk = [0u8; 64 << 10];
+    loop {
+        let n = f.read(&mut chunk)?;
+        if n == 0 { break; }
+        if n as u64 > max_file_size - writer.len { return Ok(None); }
+        writer.append(&chunk[..n])?;
     }
+    Ok(Some(writer.finish()?))
 }
 
 /// Receive one file descriptor over a Unix domain socket via `SCM_RIGHTS` (`FILDES`).
@@ -307,9 +385,8 @@ fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
     bail!("no file descriptor passed with FILDES")
 }
 
-fn read_instream(r: &mut impl Read, sh: &Shared) -> Result<Option<Data>> {
-    let mut mem: Vec<u8> = Vec::new();
-    let mut file: Option<File> = None;
+fn read_instream<'a>(r: &mut impl Read, sh: &'a Shared) -> Result<Option<Upload<'a>>> {
+    let mut writer = UploadWriter::new(&sh.cfg.tmpdir, &sh.spill, None)?;
     let mut total: u64 = 0;
     let mut chunk = vec![0u8; 64 << 10];
     loop {
@@ -320,31 +397,17 @@ fn read_instream(r: &mut impl Read, sh: &Shared) -> Result<Option<Data>> {
             break;
         }
         total += len as u64;
-        if total > sh.cfg.stream_max {
+        if total > sh.spill.max_upload(sh.cfg.stream_max) {
             return Ok(None);
         }
         while len > 0 {
             let n = len.min(chunk.len());
             r.read_exact(&mut chunk[..n]).context("reading chunk")?;
-            match &mut file {
-                Some(f) => f.write_all(&chunk[..n])?,
-                None => {
-                    mem.extend_from_slice(&chunk[..n]);
-                    if mem.len() > SPILL_AT {
-                        let mut f = tempfile(&sh.cfg.tmpdir)?;
-                        f.write_all(&mem)?;
-                        mem = Vec::new();
-                        file = Some(f);
-                    }
-                }
-            }
+            writer.append(&chunk[..n])?;
             len -= n;
         }
     }
-    match file {
-        Some(f) => Ok(Some(Data::Map(unsafe { Mmap::map(&f)? }))),
-        None => Ok(Some(Data::Mem(mem))),
-    }
+    Ok(Some(writer.finish()?))
 }
 
 pub fn tempfile(dir: &Path) -> Result<File> {
@@ -364,7 +427,7 @@ pub fn tempfile(dir: &Path) -> Result<File> {
         match opts.open(&p) {
             Ok(f) => {
                 #[cfg(unix)]
-                let _ = std::fs::remove_file(&p);
+                std::fs::remove_file(&p).context("unlinking private spill file")?;
                 return Ok(f);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -374,43 +437,37 @@ pub fn tempfile(dir: &Path) -> Result<File> {
     bail!("could not create temp file")
 }
 
-pub(crate) fn scan_slice_detailed(sh: &Shared, slice: &[u8], allmatch: bool) -> (ScanReport, String, bool) {
+pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, limits: &Limits, attachment_details: bool) -> (ScanReport, String, bool, Vec<AttachmentFinding>) {
     let (db_gen, db) = sh.current();
+    // Numeric scan limits are immutable for the lifetime of this daemon/cache.
+    let policy = limits.alert_encrypted as u8
+        | (limits.alert_macros as u8) << 1 | (limits.alert_pdf_js as u8) << 2
+        | (limits.alert_svg_script as u8) << 3 | (limits.alert_polyglot as u8) << 4
+        | (limits.alert_lnk as u8) << 5 | (limits.alert_exceeds_max as u8) << 6;
     let h = ResultCache::hash_data(slice);
     let hex_hash = crate::cvd::hex(&h);
-    if sh.cache.is_enabled() {
-        if let Some(CachedResult::Report(rep)) = sh.cache.get(db_gen, allmatch, slice.len() as u64, h) {
+    let detailed_mail = attachment_details && crate::filetype::detect(slice) == crate::filetype::Kind::Mail;
+    let cacheable = sh.cache.is_enabled() && !detailed_mail;
+    if cacheable {
+        if let Some(CachedResult::Report(rep)) = sh.cache.get_for_policy(db_gen, allmatch, policy, slice.len() as u64, h) {
             sh.scans.fetch_add(1, Ordering::Relaxed);
             if !rep.matches.is_empty() {
                 sh.found.fetch_add(1, Ordering::Relaxed);
             }
-            return (rep, hex_hash, true);
+            return (rep, hex_hash, true, Vec::new());
         }
     }
-    let mut scanner = Scanner::new(&db, &sh.cfg.limits);
-    let rep = scanner.scan_report(slice, allmatch);
-    sh.scans.fetch_add(1, Ordering::Relaxed);
-    if !rep.matches.is_empty() {
-        sh.found.fetch_add(1, Ordering::Relaxed);
-    }
-    if sh.cache.is_enabled() {
-        sh.cache.insert(db_gen, allmatch, slice.len() as u64, h, CachedResult::Report(rep.clone()));
-    }
-    (rep, hex_hash, false)
-}
-
-/// Scan with per-request policy overrides (bypasses default-limits cache so strict/custom policies never poison it).
-pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, limits: &Limits) -> (ScanReport, String, bool) {
-    let (_, db) = sh.current();
-    let h = ResultCache::hash_data(slice);
-    let hex_hash = crate::cvd::hex(&h);
     let mut scanner = Scanner::new(&db, limits);
-    let rep = scanner.scan_report(slice, allmatch);
+    scanner.image_budget = Some(&sh.image_budget);
+    let (rep, findings) = if detailed_mail { scanner.scan_email_report(slice) } else { (scanner.scan_report(slice, allmatch), Vec::new()) };
     sh.scans.fetch_add(1, Ordering::Relaxed);
     if !rep.matches.is_empty() {
         sh.found.fetch_add(1, Ordering::Relaxed);
     }
-    (rep, hex_hash, false)
+    if cacheable {
+        sh.cache.insert_for_policy(db_gen, allmatch, policy, slice.len() as u64, h, CachedResult::Report(rep.clone()));
+    }
+    (rep, hex_hash, false, findings)
 }
 
 fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
@@ -422,7 +479,7 @@ fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
         }
         return Vec::new();
     }
-    scan_slice_detailed(sh, data.as_slice(), allmatch).0.matches
+    scan_slice_with_limits(sh, data.as_slice(), allmatch, &sh.cfg.limits, false).0.matches
 }
 
 /// Read one clamd-compat command without read-ahead buffering so `FILDES` SCM_RIGHTS
@@ -513,13 +570,18 @@ fn handle_clamd(mut stream: ClamdConn, sh: &Shared) -> Result<()> {
                 req_id = 0;
             }
             "END" => return Ok(()),
-            "INSTREAM" => match read_instream(&mut stream, sh)? {
-                None => {
+            "INSTREAM" => match read_instream(&mut stream, sh) {
+                Err(e) if spill_full(&e) => {
+                    replies.push("Temporary upload capacity exhausted. ERROR".into());
+                    close = true;
+                }
+                Err(e) => return Err(e),
+                Ok(None) => {
                     replies.push("INSTREAM size limit exceeded. ERROR".into());
                     close = true;
                 }
-                Some(d) => {
-                    let hits = scan_data_impl(sh, &d, false);
+                Ok(Some(d)) => {
+                    let hits = scan_data_impl(sh, &d.data, false);
                     if let Some(name) = hits.into_iter().next() {
                         replies.push(format!("stream: {name} FOUND"));
                     } else {
@@ -536,9 +598,10 @@ fn handle_clamd(mut stream: ClamdConn, sh: &Shared) -> Result<()> {
                         Ok(owned_fd) => {
                             let raw = owned_fd.as_raw_fd();
                             let file = File::from(owned_fd);
-                            match read_open_file_safe(file, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir) {
+                            match read_open_file_safe(file, sh.cfg.limits.max_file_size, &sh.cfg.tmpdir, &sh.spill) {
                                 Ok(d) => {
-                                    let hits = scan_data_impl(sh, &d, false);
+                                    let data = d.as_ref().map_or(&Data::TooLarge, |upload| &upload.data);
+                                    let hits = scan_data_impl(sh, data, false);
                                     if let Some(name) = hits.into_iter().next() {
                                         replies.push(format!("fd[{raw}]: {name} FOUND"));
                                     } else {
@@ -672,6 +735,8 @@ pub fn serve(cfg: Config) -> Result<()> {
     let threads = cfg.threads.max(1);
     let cache = ResultCache::new(cfg.cache_size);
     let sh = Arc::new(Shared {
+        spill: SpillBudget::new(cfg.spill_max),
+        image_budget: crate::img::ImageBudget::new(cfg.image_work_memory),
         cfg,
         db: RwLock::new((1, db)),
         cache,

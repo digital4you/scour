@@ -1,0 +1,830 @@
+[
+  {
+    "build": "before",
+    "file": "gray.jpg",
+    "clients": 1,
+    "trial": 1,
+    "peak_mib": 51.16796875,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "jpeg",
+        "mime_mismatch": false,
+        "size": 105726,
+        "blake3": "5a9863e5100f15554ca307dff95e23e44737457b977a38a2cbe23799460df6ce",
+        "entropy": 4.37,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "gray.jpg",
+    "clients": 1,
+    "trial": 1,
+    "peak_mib": 14.984375,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "jpeg",
+        "mime_mismatch": false,
+        "size": 105726,
+        "blake3": "5a9863e5100f15554ca307dff95e23e44737457b977a38a2cbe23799460df6ce",
+        "entropy": 4.37,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "gray.jpg",
+    "clients": 1,
+    "trial": 2,
+    "peak_mib": 15.43359375,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "jpeg",
+        "mime_mismatch": false,
+        "size": 105726,
+        "blake3": "5a9863e5100f15554ca307dff95e23e44737457b977a38a2cbe23799460df6ce",
+        "entropy": 4.37,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "before",
+    "file": "gray.jpg",
+    "clients": 1,
+    "trial": 2,
+    "peak_mib": 47.7265625,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "jpeg",
+        "mime_mismatch": false,
+        "size": 105726,
+        "blake3": "5a9863e5100f15554ca307dff95e23e44737457b977a38a2cbe23799460df6ce",
+        "entropy": 4.37,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "before",
+    "file": "gray.jpg",
+    "clients": 1,
+    "trial": 3,
+    "peak_mib": 47.6875,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "jpeg",
+        "mime_mismatch": false,
+        "size": 105726,
+        "blake3": "5a9863e5100f15554ca307dff95e23e44737457b977a38a2cbe23799460df6ce",
+        "entropy": 4.37,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "gray.jpg",
+    "clients": 1,
+    "trial": 3,
+    "peak_mib": 15.484375,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "jpeg",
+        "mime_mismatch": false,
+        "size": 105726,
+        "blake3": "5a9863e5100f15554ca307dff95e23e44737457b977a38a2cbe23799460df6ce",
+        "entropy": 4.37,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "before",
+    "file": "clean.eml",
+    "clients": 1,
+    "trial": 1,
+    "peak_mib": 27.56640625,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "clean.eml",
+    "clients": 1,
+    "trial": 1,
+    "peak_mib": 26.52734375,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "clean.eml",
+    "clients": 1,
+    "trial": 2,
+    "peak_mib": 26.4609375,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "before",
+    "file": "clean.eml",
+    "clients": 1,
+    "trial": 2,
+    "peak_mib": 26.40625,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "before",
+    "file": "clean.eml",
+    "clients": 1,
+    "trial": 3,
+    "peak_mib": 26.23046875,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "clean.eml",
+    "clients": 1,
+    "trial": 3,
+    "peak_mib": 26.40625,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "before",
+    "file": "clean.eml",
+    "clients": 2,
+    "trial": 1,
+    "peak_mib": 50.2734375,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "ad787991633adb2049fa082dcd810b3fd5bb250a6ec3e87e964777ca935603f3",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "clean.eml",
+    "clients": 2,
+    "trial": 1,
+    "peak_mib": 40.50390625,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "ad787991633adb2049fa082dcd810b3fd5bb250a6ec3e87e964777ca935603f3",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "clean.eml",
+    "clients": 2,
+    "trial": 2,
+    "peak_mib": 50.35546875,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "ad787991633adb2049fa082dcd810b3fd5bb250a6ec3e87e964777ca935603f3",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "before",
+    "file": "clean.eml",
+    "clients": 2,
+    "trial": 2,
+    "peak_mib": 50.484375,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "ad787991633adb2049fa082dcd810b3fd5bb250a6ec3e87e964777ca935603f3",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "before",
+    "file": "clean.eml",
+    "clients": 2,
+    "trial": 3,
+    "peak_mib": 47.5390625,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "ad787991633adb2049fa082dcd810b3fd5bb250a6ec3e87e964777ca935603f3",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  },
+  {
+    "build": "after",
+    "file": "clean.eml",
+    "clients": 2,
+    "trial": 3,
+    "peak_mib": 40.53125,
+    "events": {
+      "low": "0",
+      "high": "0",
+      "max": "0",
+      "oom": "0",
+      "oom_kill": "0",
+      "oom_group_kill": "0",
+      "sock_throttled": "0"
+    },
+    "reports": [
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "793e19378a3f2399aacd1b08db1b256c82a1ae594d16e59d67b916ddd1e8d491",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      },
+      {
+        "clean": true,
+        "verdict": "clean",
+        "matches": [],
+        "detected_type": "mail",
+        "mime_mismatch": false,
+        "size": 11480704,
+        "blake3": "ad787991633adb2049fa082dcd810b3fd5bb250a6ec3e87e964777ca935603f3",
+        "entropy": 6.05,
+        "signals": {
+          "macros": false,
+          "pdf_js": false,
+          "svg_script": false,
+          "encrypted": false,
+          "polyglot": false,
+          "external_rels": false,
+          "suspicious_lnk": false,
+          "signed": false,
+          "archive_entries": 0
+        }
+      }
+    ]
+  }
+]

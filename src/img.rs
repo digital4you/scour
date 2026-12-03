@@ -3,12 +3,46 @@
 //! extraction (`RT_VERSION` for `VI:` offsets and `RT_ICON` for `.idb` / `IconGroup1` / `IconGroup2`).
 
 use image::imageops::FilterType;
-use image::{GenericImageView, ImageReader, Limits as ImgLimits};
+use image::{ImageDecoder, ImageReader, Limits as ImgLimits};
 use std::io::Cursor;
+use std::sync::{Condvar, Mutex};
 
 /// Cap image dimensions and decode allocation to defeat image decompression bombs.
 const MAX_IMG_DIM: u32 = 16_384;
 const MAX_IMG_ALLOC: u64 = 64 << 20;
+
+/// Admission budget for simultaneously decoded images in one daemon.
+pub(crate) struct ImageBudget {
+    capacity: u64,
+    available: Mutex<u64>,
+    released: Condvar,
+}
+
+impl ImageBudget {
+    pub(crate) fn new(bytes: u64) -> Self {
+        Self { capacity: bytes.max(1), available: Mutex::new(bytes.max(1)), released: Condvar::new() }
+    }
+
+    fn acquire(&self, estimate: u64) -> ImagePermit<'_> {
+        // An individually large decode can run alone without changing its verdict.
+        let bytes = estimate.min(self.capacity);
+        let mut available = self.released.wait_while(self.available.lock().unwrap(), |v| *v < bytes).unwrap();
+        *available -= bytes;
+        ImagePermit { budget: self, bytes }
+    }
+}
+
+struct ImagePermit<'a> {
+    budget: &'a ImageBudget,
+    bytes: u64,
+}
+
+impl Drop for ImagePermit<'_> {
+    fn drop(&mut self) {
+        *self.budget.available.lock().unwrap() += self.bytes;
+        self.budget.released.notify_all();
+    }
+}
 
 /// Compute ClamAV's 64-bit perceptual image fuzzy hash (`fuzzy_img#...`).
 ///
@@ -20,27 +54,42 @@ const MAX_IMG_ALLOC: u64 = 64 << 20;
 /// 5. Take the top-left 8x8 low-frequency block (64 coefficients) and threshold
 ///    each coefficient against the block's median (`val > median`).
 pub fn fuzzy_image_hash(data: &[u8]) -> Option<u64> {
+    fuzzy_image_hash_with_budget(data, None)
+}
+
+pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBudget>) -> Option<u64> {
     let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format().ok()?;
     let mut limits = ImgLimits::default();
     limits.max_image_width = Some(MAX_IMG_DIM);
     limits.max_image_height = Some(MAX_IMG_DIM);
     limits.max_alloc = Some(MAX_IMG_ALLOC);
-    reader.limits(limits);
-    let img = reader.decode().ok()?;
-    let (w, h) = img.dimensions();
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || w > MAX_IMG_DIM || h > MAX_IMG_DIM {
         return None;
     }
 
-    // BT.601 grayscale in f32 with round-half-away-from-zero, matching ClamAV's pipeline
-    let rgb = img.to_rgb8();
-    let mut gray = image::GrayImage::new(w, h);
-    for (p_in, p_out) in rgb.pixels().zip(gray.pixels_mut()) {
-        let luma = (0.299f32 * p_in[0] as f32 + 0.587f32 * p_in[1] as f32 + 0.114f32 * p_in[2] as f32)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        *p_out = image::Luma([luma]);
-    }
+    let pixels = u64::from(w) * u64::from(h);
+    let decoded_bytes = decoder.total_bytes();
+    limits.reserve(decoded_bytes).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let _permit = budget.map(|b| b.acquire(decoded_bytes + 3 * pixels + (1 << 20)));
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let gray = match img {
+        image::DynamicImage::ImageLuma8(gray) => gray,
+        other => {
+            let mut bytes = other.into_rgb8().into_raw();
+            // Compact RGB into the same allocation, retaining the exact BT.601 rounding.
+            for i in 0..pixels as usize {
+                let rgb = &bytes[i * 3..i * 3 + 3];
+                bytes[i] = (0.299f32 * rgb[0] as f32 + 0.587f32 * rgb[1] as f32 + 0.114f32 * rgb[2] as f32)
+                    .round().clamp(0.0, 255.0) as u8;
+            }
+            bytes.truncate(pixels as usize);
+            image::GrayImage::from_raw(w, h, bytes)?
+        }
+    };
 
     // Resize to 32x32 with Lanczos3 (same as ClamAV / imagehash pHash)
     let small = image::imageops::resize(&gray, 32, 32, FilterType::Lanczos3);

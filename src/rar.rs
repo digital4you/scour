@@ -20,12 +20,22 @@ pub fn is_rar(data: &[u8]) -> bool {
 
 /// Extract files and container metadata from a RAR4 or RAR5 archive.
 pub fn extract_rar(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> ArchiveExtract {
+    let mut items = Vec::new();
+    let encrypted_seen = visit_rar(data, max_one, max_total, max_files, |item| {
+        items.push(item);
+        true
+    });
+    ArchiveExtract { items, encrypted_seen }
+}
+
+pub(crate) fn visit_rar(data: &[u8], max_one: usize, max_total: usize, max_files: usize,
+                        mut visit: impl FnMut(ExtractedItem) -> bool) -> bool {
     if data.starts_with(RAR5_MAGIC) {
-        extract_rar5(data, max_one, max_total, max_files.min(MAX_RAR_ENTRIES))
+        extract_rar5(data, max_one, max_total, max_files.min(MAX_RAR_ENTRIES), &mut visit)
     } else if data.starts_with(RAR4_MAGIC) {
-        extract_rar4(data, max_one, max_total, max_files.min(MAX_RAR_ENTRIES))
+        extract_rar4(data, max_one, max_total, max_files.min(MAX_RAR_ENTRIES), &mut visit)
     } else {
-        ArchiveExtract::default()
+        false
     }
 }
 
@@ -252,8 +262,9 @@ fn lz_copy_win(win: &mut Vec<u8>, out: &mut Vec<u8>, dist: usize, len: usize, ma
 // RAR4 (RAR 2.0 & RAR 3.0 — solid & non-solid)
 // ============================================================================
 
-fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> ArchiveExtract {
-    let mut res = ArchiveExtract::default();
+fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize, visit: &mut dyn FnMut(ExtractedItem) -> bool) -> bool {
+    let mut encrypted_seen = false;
+    let mut scanning = true;
     let mut pos = 7usize;
     let mut total = 0usize;
     let mut seen = 0usize;
@@ -275,7 +286,7 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
 
         if btype == 0x73 {
             if (flags & 0x0080) != 0 {
-                res.encrypted_seen = true;
+                encrypted_seen = true;
             }
         } else if btype == 0x74 && hsize >= 32 {
             seen += 1;
@@ -305,7 +316,7 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
                 String::new()
             };
             if is_enc {
-                res.encrypted_seen = true;
+                encrypted_seen = true;
             }
             let data_start = pos + hsize;
             let data_end = (data_start as u64).saturating_add(pack_sz).min(data.len() as u64) as usize;
@@ -316,7 +327,7 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
                 solid.reset();
             }
 
-            let bytes = if is_dir || is_enc || budget == 0 || unp_sz == 0 || unp_sz > budget as u64 {
+            let bytes = if !scanning || is_dir || is_enc || budget == 0 || unp_sz == 0 || unp_sz > budget as u64 {
                 Vec::new()
             } else if method == 0x30 {
                 let v = packed[..packed.len().min(unp_sz as usize)].to_vec();
@@ -336,8 +347,8 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
             };
 
             total += bytes.len();
-            if !is_dir {
-                res.items.push(ExtractedItem {
+            if scanning && !is_dir {
+                scanning = visit(ExtractedItem {
                     name,
                     compressed_size: pack_sz,
                     crc32: Some(fcrc),
@@ -357,7 +368,7 @@ fn extract_rar4(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
         }
         pos += step as usize;
     }
-    res
+    encrypted_seen
 }
 
 /// RAR 3.0 (UnpVer=29) LZSS + Canonical Huffman decompressor (supports solid streams).
@@ -746,8 +757,9 @@ fn read_vint(data: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
-fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> ArchiveExtract {
-    let mut res = ArchiveExtract::default();
+fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize, visit: &mut dyn FnMut(ExtractedItem) -> bool) -> bool {
+    let mut encrypted_seen = false;
+    let mut scanning = true;
     let mut pos = 8usize;
     let mut total = 0usize;
     let mut seen = 0usize;
@@ -775,7 +787,7 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
         };
 
         if htype == 4 {
-            res.encrypted_seen = true;
+            encrypted_seen = true;
             break;
         } else if htype == 5 {
             break;
@@ -815,7 +827,7 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
                 ep = r_end;
             }
             if is_enc {
-                res.encrypted_seen = true;
+                encrypted_seen = true;
             }
 
             let is_dir = (fflags & 0x0001) != 0;
@@ -829,7 +841,7 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
                 solid.reset();
             }
 
-            let bytes = if is_dir || is_enc || budget == 0 || unp_sz == 0 || unp_sz > budget as u64 {
+            let bytes = if !scanning || is_dir || is_enc || budget == 0 || unp_sz == 0 || unp_sz > budget as u64 {
                 Vec::new()
             } else if method == 0 {
                 let v = packed[..packed.len().min(unp_sz as usize)].to_vec();
@@ -845,8 +857,8 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
             };
 
             total += bytes.len();
-            if !is_dir {
-                res.items.push(ExtractedItem {
+            if scanning && !is_dir {
+                scanning = visit(ExtractedItem {
                     name,
                     compressed_size: data_sz,
                     crc32: fcrc,
@@ -864,7 +876,7 @@ fn extract_rar5(data: &[u8], max_one: usize, max_total: usize, max_files: usize)
         }
         pos = next as usize;
     }
-    res
+    encrypted_seen
 }
 
 struct Rar5Filter {

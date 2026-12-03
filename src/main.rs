@@ -37,6 +37,8 @@ USAGE:
       --cache-size N         BLAKE3 result cache entries (default 65536, 0 to disable)
       --stream-max-length N  max upload/stream size in bytes (default 100M)
       --tmpdir DIR           spill directory for uploads > 4 MiB (default OS temp dir)
+      --spill-max N          aggregate bytes in active spill files (default largest input limit × workers)
+      --image-work-memory N  concurrent image decode budget (default 64M; large images run alone)
       --check-interval S     seconds between database reload checks (default 60, 0 to disable)
       --read-timeout S       socket read/write timeout (default 120)
 
@@ -320,6 +322,8 @@ fn run() -> Result<()> {
                 None => fcfg.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)),
             };
             let stream_max = args.take("--stream-max-length").map(|v| config::parse_size(&v)).transpose()?.or(fcfg.stream_max).unwrap_or(100 << 20);
+            let image_work_memory = args.take("--image-work-memory").map(|v| config::parse_size(&v)).transpose()?
+                .or(fcfg.image_work_memory).unwrap_or(64 << 20);
             let tmpdir = args
                 .take("--tmpdir")
                 .map(PathBuf::from)
@@ -346,6 +350,8 @@ fn run() -> Result<()> {
                 .unwrap_or(65_536);
             let mut limits = fcfg.limits;
             args.apply_limits(&mut limits)?;
+            let spill_max = args.take("--spill-max").map(|v| config::parse_size(&v)).transpose()?
+                .or(fcfg.spill_max).unwrap_or_else(|| stream_max.max(limits.max_file_size).saturating_mul(threads.max(1) as u64));
             if !args.0.is_empty() {
                 bail!("unexpected arguments: {:?}", args.0);
             }
@@ -361,6 +367,8 @@ fn run() -> Result<()> {
                 threads,
                 limits,
                 stream_max,
+                spill_max,
+                image_work_memory,
                 tmpdir,
                 check_interval,
                 read_timeout,

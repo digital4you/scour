@@ -73,7 +73,7 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
     limits.max_image_height = Some(MAX_IMG_DIM);
     limits.max_alloc = Some(MAX_IMG_ALLOC);
     reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().ok()?;
+    let mut decoder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.into_decoder().ok())).ok()??;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || w > MAX_IMG_DIM || h > MAX_IMG_DIM {
         return None;
@@ -86,18 +86,25 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
     let decoded_bytes = decoder.total_bytes();
     limits.reserve(decoded_bytes).ok()?;
     let (color, original) = (decoder.color_type(), decoder.original_color_type());
-    let tiff = if is_tiff { direct_tiff(data, color, original, decoded_bytes, &limits) } else { None };
+    let tiff = if is_tiff {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| direct_tiff(data, color, original, decoded_bytes, &limits))).ok()?
+    } else {
+        None
+    };
     if tiff.is_none() {
         decoder.set_limits(limits).ok()?;
     }
     let _permit = budget.map(|b| b.acquire(decoded_bytes + 3 * pixels + (1 << 20)));
-    let img = match tiff {
+    // Isolate panics in third-party image decoders (`zune-jpeg`, `image-webp`, `png`, `tiff`, etc.)
+    // so an upstream `assert!()` never aborts the scanner daemon; `_permit` drops cleanly on unwind.
+    let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match tiff {
         Some(tiff) => {
             drop(decoder);
-            read_direct_tiff(tiff, color, original, w, h)?
+            read_direct_tiff(tiff, color, original, w, h)
         }
-        None => DynamicImage::from_decoder(decoder).ok()?,
-    };
+        None => DynamicImage::from_decoder(decoder).ok(),
+    }))
+    .ok()??;
     let mat = gray_resize_32(img, Kernels::detect())?.map(|row| row.map(f64::from));
 
     // DCT-II cosine table for N = 32 (only need k in 0..8 for the 8x8 low-freq block), built once

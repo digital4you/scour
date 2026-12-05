@@ -541,6 +541,8 @@ const OBF_HTML_DOC: u64 = 1 << 41;
 const OBF_HTA_APP: u64 = 1 << 42;
 const OBF_PY_DEF: u64 = 1 << 43;
 const OBF_PY_IMPORT: u64 = 1 << 44;
+const OBF_PS_AES: u64 = 1 << 45;
+const OBF_PS_STARTPROC: u64 = 1 << 46;
 
 // Boundary flags for `OBF_PATTERNS`:
 // 0 = substring, 1 = word_start, 2 = word_both, 3 = word_start + not preceded by `.`
@@ -552,6 +554,10 @@ const OBF_PATTERNS: &[(&str, u64, u8)] = &[
     ("wscript.sleep", OBF_WSH_AUX | OBF_WSH_STEALTH, 1),
     ("wscript.arguments", OBF_WSH_AUX, 1),
     ("wscript.scriptfullname", OBF_WSH_AUX, 1),
+    ("wscript.quit", OBF_WSH_AUX, 1),
+    ("wscript.echo", OBF_WSH_AUX, 1),
+    ("wscript.fullname", OBF_WSH_AUX, 1),
+    ("wscript[", OBF_WSH_AUX, 1),
     ("executeglobal", OBF_EXEC_GLOBAL, 2),
     ("execute(", OBF_VBS_EXEC, 3),
     ("on error resume next", OBF_VBS_CTX, 1),
@@ -634,6 +640,12 @@ const OBF_PATTERNS: &[(&str, u64, u8)] = &[
     ("executionpolicy bypass", OBF_PS_BYPASS | OBF_WSH_STEALTH, 0),
     ("-ep bypass", OBF_PS_BYPASS | OBF_WSH_STEALTH, 0),
     ("new-object", OBF_PS_NEWOBJ, 1),
+    ("aesmanaged", OBF_PS_AES, 0),
+    ("rijndaelmanaged", OBF_PS_AES, 0),
+    ("createdecryptor", OBF_PS_AES, 0),
+    ("security.cryptography.aes", OBF_PS_AES, 0),
+    ("start-process", OBF_PS_STARTPROC, 1),
+    ("createnowindow", OBF_PS_HIDDEN, 0),
     // Large benign browser JS bundle markers (guards against IE XHR polyfills in web libraries)
     ("addeventlistener", OBF_DOM_BUNDLE, 1),
     ("queryselectorall", OBF_DOM_BUNDLE, 1),
@@ -657,26 +669,107 @@ fn obf_ac() -> &'static AhoCorasick {
     })
 }
 
+/// Fast text-likeness filter: rejects binary firmware, kernel modules, compressed blobs, and
+/// font streams that ClamAV's 1 KiB `TextClass::Utf16` typing routes to `Kind::Text`.
+/// Accepts ASCII, UTF-8, and UTF-16LE/BE scripts (including scripts with large base64/hex literals).
+pub(super) fn looks_like_text(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut nuls = 0usize;
+    let mut ctrl = 0usize;
+    let mut ascii_print = 0usize;
+    let mut nul_even = 0usize;
+    let mut nul_odd = 0usize;
+    let mut ascii_even = 0usize;
+    let mut ascii_odd = 0usize;
+
+    let mut sample = |chunk: &[u8]| {
+        for (i, &b) in chunk.iter().enumerate() {
+            total += 1;
+            let is_print = (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r');
+            if b == 0 {
+                nuls += 1;
+                if i & 1 == 0 { nul_even += 1; } else { nul_odd += 1; }
+            } else if b < 0x09 || (0x0e..=0x1f).contains(&b) {
+                ctrl += 1;
+            }
+            if is_print {
+                ascii_print += 1;
+                if i & 1 == 0 { ascii_even += 1; } else { ascii_odd += 1; }
+            }
+        }
+    };
+
+    if data.len() <= 2048 {
+        sample(data);
+    } else {
+        for pct in [0usize, 25, 50, 75] {
+            let off = (data.len() - 512) * pct / 100;
+            sample(&data[off..off + 512]);
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    // Genuine UTF-16LE or UTF-16BE text (at least 1/3 of bytes are NULs on one parity and
+    // at least 1/3 are ASCII printable on the opposite parity).
+    if (nul_odd * 3 >= total && ascii_even * 3 >= total)
+        || (nul_even * 3 >= total && ascii_odd * 3 >= total)
+    {
+        return true;
+    }
+    // Genuine ASCII/UTF-8 text (including non-ASCII UTF-8 / Unicode-padded scripts):
+    // < 2% NULs and < 2% non-whitespace control bytes (compressed/binary streams average ~11%).
+    nuls * 50 <= total && ctrl * 50 <= total
+}
+
 /// Detect obfuscated PowerShell loaders/bypasses and WSH (JScript/VBScript) droppers.
-fn inspect_obf_scripts(c: &mut Collector, data: &[u8], d: usize) {
-    let data = &data[..data.len().min(OBF_MAX_SCAN)];
-    if data.len() < 32 {
+/// For padded scripts larger than `OBF_MAX_SCAN` (2 MiB), inspects BOTH head (1 MiB) and
+/// tail (1 MiB) so junk/comment-padding cannot push payloads past the scan cap.
+fn inspect_obf_scripts(c: &mut Collector, full: &[u8], d: usize) {
+    if full.len() < 32 {
         return;
     }
+    let mut slices: [&[u8]; 2] = [&[], &[]];
+    let mut n_slices = 0usize;
+    if full.len() <= OBF_MAX_SCAN {
+        if looks_like_text(full) {
+            slices[0] = full;
+            n_slices = 1;
+        }
+    } else {
+        let half = OBF_MAX_SCAN / 2;
+        if looks_like_text(&full[..half]) {
+            slices[n_slices] = &full[..half];
+            n_slices += 1;
+        }
+        if looks_like_text(&full[full.len() - half..]) {
+            slices[n_slices] = &full[full.len() - half..];
+            n_slices += 1;
+        }
+    }
+    if n_slices == 0 {
+        return;
+    }
+    let windows = &slices[..n_slices];
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut seen = 0u64;
-    for m in obf_ac().find_iter(data) {
-        let (_, bits, mode) = OBF_PATTERNS[m.pattern().as_usize()];
-        if mode >= 1 && m.start() > 0 && ident(data[m.start() - 1]) {
-            continue;
+    for &win in windows {
+        for m in obf_ac().find_iter(win) {
+            let (_, bits, mode) = OBF_PATTERNS[m.pattern().as_usize()];
+            if mode >= 1 && m.start() > 0 && ident(win[m.start() - 1]) {
+                continue;
+            }
+            if mode == 2 && win.get(m.end()).is_some_and(|&b| ident(b)) {
+                continue;
+            }
+            if mode == 3 && m.start() > 0 && win[m.start() - 1] == b'.' {
+                continue;
+            }
+            seen |= bits;
         }
-        if mode == 2 && data.get(m.end()).is_some_and(|&b| ident(b)) {
-            continue;
-        }
-        if mode == 3 && m.start() > 0 && data[m.start() - 1] == b'.' {
-            continue;
-        }
-        seen |= bits;
     }
     if seen == 0 {
         return;
@@ -699,18 +792,28 @@ fn inspect_obf_scripts(c: &mut Collector, data: &[u8], d: usize) {
         c.add_at(Sig::PsAmsiBypass, "Add/Set-MpPreference Defender exclusion or disable", d);
     }
 
-    // Lazily computed secondary obfuscation counters (zero work on clean files)
+    // Lazily computed secondary obfuscation counters across head/tail windows
     let mut b64_cache: Option<bool> = None;
-    let mut has_b64 = |data: &[u8]| -> bool {
-        *b64_cache.get_or_insert_with(|| has_b64_run(data, 400))
+    let mut has_b64 = || -> bool {
+        *b64_cache.get_or_insert_with(|| windows.iter().any(|w| has_b64_run(w, 400)))
     };
+    let any_bt = |lim: usize| windows.iter().any(|w| count_ps_backticks(w, lim) >= lim);
+    let any_cat = |lim: usize| windows.iter().any(|w| count_concat_joins(w, lim) >= lim);
+    let any_chr = |lim: usize| windows.iter().any(|w| count_chr_calls(w, lim) >= lim);
+    let any_hex = |lim: usize| windows.iter().any(|w| count_hex_escapes(w, lim) >= lim);
 
-    // 3. PowerShell base64 + GzipStream/DeflateStream compressed payload loader
+    // 3. PowerShell base64 + GzipStream/DeflateStream or AES/Rijndael encrypted payload loader
     if has(OBF_B64_CALL) && has(OBF_COMPRESS) {
         let ps_ctx = has(OBF_PS_B64_SYNTAX) || has(OBF_PS_NEWOBJ) || has(OBF_PS_EXEC) || has(OBF_PS_BXOR);
-        let load_ctx = has(OBF_MEMSTREAM) || has(OBF_PS_EXEC) || has(OBF_PS_BXOR) || has(OBF_PS_REFLECT) || has_b64(data);
+        let load_ctx = has(OBF_MEMSTREAM) || has(OBF_PS_EXEC) || has(OBF_PS_BXOR) || has(OBF_PS_REFLECT) || has_b64();
         if ps_ctx && load_ctx {
             c.add_at(Sig::PsCompressedLoader, "FromBase64String + GzipStream/DeflateStream payload loader", d);
+        }
+    } else if has(OBF_PS_AES) && has(OBF_B64_CALL) {
+        let ps_ctx = has(OBF_PS_B64_SYNTAX) || has(OBF_PS_NEWOBJ) || has(OBF_PS_EXEC) || has(OBF_PS_STARTPROC) || has(OBF_PS_REFLECT);
+        let load_ctx = has(OBF_PS_EXEC) || has(OBF_PS_REFLECT) || has(OBF_COMPRESS) || has(OBF_MEMSTREAM) || has(OBF_PS_STARTPROC) || has_b64();
+        if ps_ctx && load_ctx {
+            c.add_at(Sig::PsCompressedLoader, "PowerShell AES/Rijndael + FromBase64String encrypted payload loader", d);
         }
     }
 
@@ -718,17 +821,19 @@ fn inspect_obf_scripts(c: &mut Collector, data: &[u8], d: usize) {
     let ps_action = has(OBF_PS_EXEC)
         || has(OBF_PS_DL)
         || (has(OBF_PS_ADDTYPE) && has(OBF_PS_INJECT))
-        || (has(OBF_PS_HIDDEN) && has(OBF_PS_BYPASS));
+        || (has(OBF_PS_HIDDEN) && has(OBF_PS_BYPASS))
+        || (has(OBF_PS_STARTPROC) && has(OBF_PS_HIDDEN));
     if ps_action {
-        let bt = count_ps_backticks(data, 6);
         if has(OBF_PS_BXOR) {
             c.add_at(Sig::PsObfuscatedCradle, "PowerShell execution/download with -bxor obfuscation", d);
-        } else if bt >= 6 {
+        } else if any_bt(6) {
             c.add_at(Sig::PsObfuscatedCradle, "PowerShell execution/download with backtick obfuscation", d);
-        } else if has(OBF_PS_B64_SYNTAX) && has_b64(data) {
+        } else if has(OBF_PS_B64_SYNTAX) && has_b64() {
             c.add_at(Sig::PsObfuscatedCradle, "PowerShell execution/download with embedded base64 payload", d);
         } else if has(OBF_PS_JOIN) && has(OBF_PS_CHAR) && (has(OBF_PS_EXEC) || has(OBF_PS_DL)) {
             c.add_at(Sig::PsObfuscatedCradle, "PowerShell execution/download with -join/[char] reconstruction", d);
+        } else if has(OBF_PS_STARTPROC) && has(OBF_PS_HIDDEN) && has(OBF_PS_DL | OBF_WSH_STEALTH) {
+            c.add_at(Sig::PsObfuscatedCradle, "PowerShell hidden Start-Process download/staging cradle", d);
         }
     }
 
@@ -736,31 +841,37 @@ fn inspect_obf_scripts(c: &mut Collector, data: &[u8], d: usize) {
     let is_python = has(OBF_PY_DEF) && has(OBF_PY_IMPORT);
 
     // 5. WSH (JScript / VBScript) obfuscated execution or dropper
-    if !is_html_doc && has(OBF_WSCRIPT) && has(OBF_CREATEOBJ | OBF_ACTIVEX | OBF_WSH_AUX) {
+    if !is_html_doc && has(OBF_WSCRIPT) {
+        let has_wsh_api = has(OBF_CREATEOBJ | OBF_ACTIVEX | OBF_WSH_AUX);
         let dyn_exec = has(OBF_EXEC_GLOBAL | OBF_VBS_EXEC | OBF_EVAL | OBF_NEW_FUNC);
         let split_obf = has(OBF_SPLIT) && has(OBF_REPLACE | OBF_JOIN | OBF_CHR | OBF_FROM_CC);
         let char_obf = has(OBF_FROM_CC | OBF_STR_REV)
             || (has(OBF_CHAR_CODE_AT) && has(OBF_SPLIT | OBF_JOIN | OBF_FROM_CC))
             || (has(OBF_JS_REV) && has(OBF_JOIN));
         let shell_stealth = has(OBF_SHELL_CMD)
-            && (has(OBF_WSH_STEALTH | OBF_B64_CALL | OBF_SPLIT | OBF_REPLACE | OBF_CHR)
-                || count_concat_joins(data, 8) >= 8);
-        if dyn_exec {
+            && (has(OBF_WSH_STEALTH | OBF_B64_CALL | OBF_SPLIT | OBF_REPLACE | OBF_CHR) || any_cat(8));
+        if has_wsh_api && dyn_exec {
             c.add_at(Sig::WshObfuscatedExec, "WScript + COM object + dynamic Execute/eval/Function", d);
-        } else if split_obf {
+        } else if has_wsh_api && split_obf {
             c.add_at(Sig::WshObfuscatedExec, "WScript + COM object + Split/Replace/Join obfuscation", d);
-        } else if char_obf {
+        } else if has_wsh_api && char_obf {
             c.add_at(Sig::WshObfuscatedExec, "WScript + COM object + char-code/reverse string decoding", d);
-        } else if has(OBF_CHR) && count_chr_calls(data, 10) >= 10 {
+        } else if has_wsh_api && has(OBF_CHR) && any_chr(10) {
             c.add_at(Sig::WshObfuscatedExec, "WScript + COM object + Chr()/ChrW() string construction", d);
-        } else if count_concat_joins(data, 10) >= 10 {
+        } else if has_wsh_api && any_cat(10) {
             c.add_at(Sig::WshObfuscatedExec, "WScript + COM object + heavy string concatenation", d);
-        } else if count_hex_escapes(data, 16) >= 16 {
+        } else if has_wsh_api && any_hex(16) {
             c.add_at(Sig::WshObfuscatedExec, "WScript + COM object + hex/unicode escape obfuscation", d);
-        } else if has_b64(data) {
+        } else if has_wsh_api && has_b64() {
             c.add_at(Sig::WshObfuscatedExec, "WScript + COM object + embedded base64 payload", d);
-        } else if shell_stealth {
+        } else if has_wsh_api && shell_stealth {
             c.add_at(Sig::WshObfuscatedExec, "WScript + COM object + shell/HTTP dropper staging", d);
+        } else if !is_python
+            && ((has(OBF_CHAR_CODE_AT) && has(OBF_SPLIT) && has(OBF_JOIN))
+                || (has(OBF_FROM_CC) && dyn_exec)
+                || (any_hex(24) && (has(OBF_SPLIT | OBF_JOIN | OBF_CHAR_CODE_AT | OBF_FROM_CC) || dyn_exec)))
+        {
+            c.add_at(Sig::WshObfuscatedExec, "WScript script with heavy JS char-code/escape obfuscation", d);
         }
     }
 
@@ -769,20 +880,20 @@ fn inspect_obf_scripts(c: &mut Collector, data: &[u8], d: usize) {
         if has(OBF_EXEC_GLOBAL) {
             let obf = has(OBF_CREATEOBJ | OBF_STR_REV)
                 || (has(OBF_SPLIT) && has(OBF_REPLACE))
-                || (has(OBF_CHR) && count_chr_calls(data, 8) >= 8)
-                || count_concat_joins(data, 8) >= 8
-                || has_b64(data);
+                || (has(OBF_CHR) && any_chr(8))
+                || any_cat(8)
+                || has_b64();
             if obf {
                 c.add_at(Sig::VbsExecuteObf, "VBScript ExecuteGlobal over obfuscated/reconstructed payload", d);
             }
         } else if has(OBF_VBS_CTX | OBF_CREATEOBJ)
-            && (has(OBF_VBS_EXEC) || has_vbs_execute_stmt(data))
+            && (has(OBF_VBS_EXEC) || windows.iter().any(|w| has_vbs_execute_stmt(w)))
         {
             let obf = has(OBF_STR_REV)
                 || (has(OBF_SPLIT) && has(OBF_REPLACE))
-                || (has(OBF_CHR) && count_chr_calls(data, 10) >= 10)
-                || count_concat_joins(data, 10) >= 10
-                || has_b64(data);
+                || (has(OBF_CHR) && any_chr(10))
+                || any_cat(10)
+                || has_b64();
             if obf {
                 c.add_at(Sig::VbsExecuteObf, "VBScript Execute over obfuscated/reconstructed payload", d);
             }
@@ -791,11 +902,11 @@ fn inspect_obf_scripts(c: &mut Collector, data: &[u8], d: usize) {
 
     // 7. JScript ActiveXObject combined with heavy obfuscation (excluding clean browser DOM/HTML docs)
     if has(OBF_ACTIVEX) && !has(OBF_DOM_BUNDLE) && !is_html_doc {
-        let js_obf = (has(OBF_FROM_CC) && (has(OBF_EVAL | OBF_NEW_FUNC | OBF_SPLIT | OBF_CHAR_CODE_AT) || has_b64(data)))
-            || (has(OBF_CHAR_CODE_AT) && has(OBF_SPLIT | OBF_JOIN) && (has(OBF_EVAL | OBF_NEW_FUNC | OBF_FROM_CC | OBF_JS_REV) || count_hex_escapes(data, 16) >= 16 || count_concat_joins(data, 12) >= 12 || has_b64(data)))
-            || (has(OBF_NEW_FUNC) && (has(OBF_SPLIT | OBF_FROM_CC | OBF_CHAR_CODE_AT) || count_hex_escapes(data, 16) >= 16 || count_concat_joins(data, 12) >= 12))
-            || (count_hex_escapes(data, 16) >= 16 && has(OBF_EVAL | OBF_NEW_FUNC | OBF_SPLIT | OBF_FROM_CC | OBF_CHAR_CODE_AT | OBF_SHELL_CMD))
-            || (count_concat_joins(data, 14) >= 14 && has(OBF_EVAL | OBF_NEW_FUNC | OBF_SHELL_CMD));
+        let js_obf = (has(OBF_FROM_CC) && (has(OBF_EVAL | OBF_NEW_FUNC | OBF_SPLIT | OBF_CHAR_CODE_AT) || has_b64()))
+            || (has(OBF_CHAR_CODE_AT) && has(OBF_SPLIT | OBF_JOIN) && (has(OBF_EVAL | OBF_NEW_FUNC | OBF_FROM_CC | OBF_JS_REV) || any_hex(16) || any_cat(12) || has_b64()))
+            || (has(OBF_NEW_FUNC) && (has(OBF_SPLIT | OBF_FROM_CC | OBF_CHAR_CODE_AT) || any_hex(16) || any_cat(12)))
+            || (any_hex(16) && has(OBF_EVAL | OBF_NEW_FUNC | OBF_SPLIT | OBF_FROM_CC | OBF_CHAR_CODE_AT | OBF_SHELL_CMD))
+            || (any_cat(14) && has(OBF_EVAL | OBF_NEW_FUNC | OBF_SHELL_CMD));
         if js_obf {
             c.add_at(Sig::JsObfuscatedActiveX, "JScript ActiveXObject combined with heavy string/char obfuscation", d);
         }

@@ -1,6 +1,6 @@
 [package]
 name = "scour"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 default-run = "scour"
@@ -46,7 +46,7 @@ libc = "0.2.191"
 [profile.release]
 lto = "thin"
 codegen-units = 4
-panic = "abort"
+panic = "unwind"
 
 [profile.fuzz]
 inherits = "release"

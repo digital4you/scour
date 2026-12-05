@@ -267,7 +267,11 @@ fn check_shell_lines(data: &[u8]) -> (Option<&'static str>, Option<&'static str>
                     || memchr::memmem::find(&low, b"sh -i").is_some()
                     || memchr::memmem::find(&low, b"0>&1").is_some()
                     || memchr::memmem::find(&low, b"0<&").is_some()
-                    || memchr::memmem::find(&low, b"<>/dev/tcp/").is_some())
+                    || (memchr::memmem::find(&low, b"<>/dev/tcp/").is_some()
+                        && (memchr::memmem::find(&low, b"sh <&").is_some()
+                            || memchr::memmem::find(&low, b"2>&1").is_some()
+                            || memchr::memmem::find(&low, b"cat <&").is_some()
+                            || memchr::memmem::find(&low, b"while read").is_some())))
             {
                 rev_shell = Some("interactive shell redirected to /dev/tcp");
             } else if memchr::memmem::find(&low, b"mkfifo ").is_some()
@@ -398,7 +402,7 @@ fn check_php_webshell(data: &[u8]) -> Option<&'static str> {
 
 pub(super) fn inspect(c: &mut Collector, data: &[u8], d: usize) {
     let data = &data[..data.len().min(MAX_SCAN)];
-    if data.len() < 16 {
+    if data.len() < 16 || !super::script::looks_like_text(data) {
         return;
     }
     let mut seen = 0u32;
@@ -501,13 +505,34 @@ pub(super) fn inspect(c: &mut Collector, data: &[u8], d: usize) {
     if seen & PY_DECODE != 0 && !is_markup {
         let low = data.to_ascii_lowercase();
         let has_exec = seen & PY_EXEC != 0 || memchr::memmem::find(&low, b"importlib").is_some();
-        let nested_dec = (memchr::memmem::find(&low, b"zlib.decompress(").is_some()
-            || memchr::memmem::find(&low, b"lzma.decompress(").is_some()
-            || memchr::memmem::find(&low, b"marshal.loads(").is_some())
-            && (memchr::memmem::find(&low, b"b64decode(").is_some()
-                || (memchr::memmem::find(&low, b"marshal").is_some() && memchr::memmem::find(&low, b"zlib").is_some() && memchr::memmem::find(&low, b"base64").is_some()));
+        // Collect positions of Python decode/decompress calls so unrelated mentions hundreds of KiB
+        // apart in release notes/changelogs (e.g. Python's own NEWS/HISTORY) do not combine.
+        let mut comp_pos = Vec::new();
+        for pat in [b"zlib.decompress(".as_slice(), b"lzma.decompress(".as_slice(), b"marshal.loads(".as_slice()] {
+            comp_pos.extend(memchr::memmem::find_iter(&low, pat).take(32));
+        }
+        let mut b64_pos = Vec::new();
+        for pat in [b"b64decode(".as_slice(), b"b85decode(".as_slice(), b"b32decode(".as_slice(), b"b16decode(".as_slice(), b"codecs.decode(".as_slice()] {
+            b64_pos.extend(memchr::memmem::find_iter(&low, pat).take(32));
+        }
+        let mut exec_pos = Vec::new();
+        if has_exec {
+            for pat in [b"exec(".as_slice(), b"eval(".as_slice(), b"compile(".as_slice(), b"importlib".as_slice()] {
+                exec_pos.extend(memchr::memmem::find_iter(&low, pat).take(32));
+            }
+        }
+        let nested_dec = comp_pos.iter().any(|&a| b64_pos.iter().any(|&b| a.abs_diff(b) <= 2048))
+            || (!comp_pos.is_empty()
+                && memchr::memmem::find(&low, b"marshal").is_some()
+                && memchr::memmem::find(&low, b"zlib").is_some()
+                && memchr::memmem::find(&low, b"base64").is_some()
+                && data.len() <= 131_072);
+        let exec_near_dec = exec_pos.iter().any(|&e| {
+            comp_pos.iter().any(|&a| e.abs_diff(a) <= 2048)
+                || b64_pos.iter().any(|&b| e.abs_diff(b) <= 2048)
+        });
         let run = longest_b64_or_hex(data);
-        if (has_exec && (nested_dec || run >= 400)) || (nested_dec && run >= 400) {
+        if (exec_near_dec && ((nested_dec && run >= 80) || run >= 400)) || (nested_dec && run >= 400) {
             c.add_at(
                 Sig::PyObfuscatedExec,
                 &format!("Python obfuscated bytecode/payload execution ({run}-char encoded run)"),

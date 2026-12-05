@@ -534,25 +534,54 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
         }
     }
     let scan_db = if served == Served::Delta { delta.as_deref().unwrap_or(&db) } else { &db };
-    let mut scanner = Scanner::new(scan_db, limits);
-    scanner.image_budget = Some(&sh.image_budget);
-    if let Some(u) = url_db.as_deref() {
-        scanner.check_urls(u, url_policy);
-        scanner.set_url_heuristics(sh.cfg.url_heuristics);
-    }
-    if let Some(s) = sim_db.as_deref() {
-        scanner.check_similarity(s, sim);
-    }
-    let (mut rep, findings) = if detailed_mail { scanner.scan_email_report(slice) } else { (scanner.scan_report(slice, allmatch), Vec::new()) };
-    if let Some(r) = scanner.take_sim_report() {
-        crate::sim::apply_alerts(&r, &mut rep.matches, allmatch || detailed_mail);
-        rep.similarity = Some(r);
-    }
+    let scan_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut scanner = Scanner::new(scan_db, limits);
+        scanner.image_budget = Some(&sh.image_budget);
+        if let Some(u) = url_db.as_deref() {
+            scanner.check_urls(u, url_policy);
+            scanner.set_url_heuristics(sh.cfg.url_heuristics);
+        }
+        if let Some(s) = sim_db.as_deref() {
+            scanner.check_similarity(s, sim);
+        }
+        let (mut rep, findings) = if detailed_mail {
+            scanner.scan_email_report(slice)
+        } else {
+            (scanner.scan_report(slice, allmatch), Vec::new())
+        };
+        if let Some(r) = scanner.take_sim_report() {
+            crate::sim::apply_alerts(&r, &mut rep.matches, allmatch || detailed_mail);
+            rep.similarity = Some(r);
+        }
+        (rep, findings)
+    }));
+    let (rep, findings, panicked) = match scan_res {
+        Ok((rep, findings)) => (rep, findings, false),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("(non-string panic)");
+            log(&format!("isolated panic during scan of {hex_hash} ({} bytes): {msg}", slice.len()));
+            let rep = ScanReport {
+                matches: Vec::new(),
+                detected_type: "binary",
+                entropy: 0.0,
+                signals: crate::engine::ScanSignals::default(),
+                urls: None,
+                similarity: None,
+                phishing: Vec::new(),
+                heuristics: None,
+            };
+            (rep, Vec::new(), true)
+        }
+    };
     sh.scans.fetch_add(1, Ordering::Relaxed);
     if !rep.matches.is_empty() {
         sh.found.fetch_add(1, Ordering::Relaxed);
     }
-    if cacheable {
+    if cacheable && !panicked {
         sh.cache.insert_for_policy(db_gen, allmatch, policy, url_key, slice.len() as u64, h, CachedResult::Report(rep.clone()));
     }
     (rep, hex_hash, served, findings)

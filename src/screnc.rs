@@ -52,7 +52,7 @@ static DECODE: [[u8; 3]; 128] = [
 ];
 
 /// One decoded block.
-pub(crate) struct Block {
+pub struct Block {
     /// The length field as read (eight bytes, fewer when the input ends inside it).
     pub field: Vec<u8>,
     /// The decoded data.
@@ -88,7 +88,7 @@ fn b64(c: u8, k: usize) -> i64 {
 /// the byte after it, counted once and given no position; other bytes outside the substituted set
 /// are copied.
 /// After the data, twelve bytes (checksum and `^#~@`) are skipped whatever they are.
-pub(crate) fn decode(b: &[u8], i: usize) -> Block {
+pub fn decode(b: &[u8], i: usize) -> Block {
     let mut j = i;
     let mut field = Vec::with_capacity(8);
     while field.len() < 8 && j < b.len() {

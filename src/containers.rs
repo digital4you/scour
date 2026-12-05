@@ -99,19 +99,23 @@ pub(crate) fn visit_7z(data: &[u8], max_one: usize, max_total: usize, max_files:
     if !valid_7z_start_header(data) {
         return false;
     }
-    let mut reader = match sevenz_rust2::ArchiveReader::new(Cursor::new(data), sevenz_rust2::Password::empty()) {
-        Ok(r) => r,
-        Err(_) => {
+    let mut reader = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sevenz_rust2::ArchiveReader::new(Cursor::new(data), sevenz_rust2::Password::empty())
+    })) {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => {
             // Valid 7z header + CRC that fails to open with empty password => encrypted header
             return true;
         }
+        Err(_) => return false,
     };
     let mut total = 0usize;
     let mut files = 0usize;
     let mut scanning = true;
     let mut encrypted_seen = false;
     let limit_files = max_files.min(MAX_ITEMS);
-    let _ = reader.for_each_entries(|entry, r| {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reader.for_each_entries(|entry, r| {
         if files >= limit_files || total >= max_total || (!scanning && !finish_metadata) {
             // Ok(false) only stops the current solid block in sevenz-rust2.
             return Err(sevenz_rust2::Error::Other("visit complete".into()));
@@ -152,20 +156,25 @@ pub(crate) fn visit_7z(data: &[u8], max_one: usize, max_total: usize, max_files:
             _ => {}
         }
         Ok(true)
-    });
+        });
+    }));
     encrypted_seen
 }
 
 /// Decompress a Zstandard (`.zst`) stream under strict output cap.
 pub fn extract_zstd(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(Cursor::new(data)).ok()?;
-    let mut out = Vec::new();
-    let mut limited = dec.by_ref().take(max_out as u64 + 1);
-    let _ = limited.read_to_end(&mut out);
-    if out.is_empty() || out.len() > max_out {
-        return None;
-    }
-    Some(out)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(Cursor::new(data)).ok()?;
+        let mut out = Vec::new();
+        let mut limited = dec.by_ref().take(max_out as u64 + 1);
+        let _ = limited.read_to_end(&mut out);
+        if out.is_empty() || out.len() > max_out {
+            return None;
+        }
+        Some(out)
+    }))
+    .ok()
+    .flatten()
 }
 
 /// Detect an ISO-9660 / Joliet disc image (`CD001` at sector 16 / offset `0x8001`).
@@ -472,8 +481,30 @@ pub fn extract_onenote_files(data: &[u8], max_one: usize, max_total: usize) -> V
     out
 }
 
+/// Lightweight plausibility check for a ZIP Local File Header (`PK\x03\x04`) at `off`.
+fn zip_lfh_plausible(data: &[u8], off: usize) -> bool {
+    let Some(hdr) = data.get(off..off.saturating_add(30)) else { return false };
+    if &hdr[..4] != b"PK\x03\x04" {
+        return false;
+    }
+    let ver = u16::from_le_bytes([hdr[4], hdr[5]]) & 0x00FF;
+    let method = u16::from_le_bytes([hdr[8], hdr[9]]);
+    let name_len = u16::from_le_bytes([hdr[26], hdr[27]]) as usize;
+    let extra_len = u16::from_le_bytes([hdr[28], hdr[29]]) as usize;
+    if ver > 63 || !matches!(method, 0 | 8 | 12) || name_len == 0 || name_len > 512 {
+        return false;
+    }
+    let Some(name_bytes) = data.get(off + 30..off + 30 + name_len) else { return false };
+    if !name_bytes.iter().all(|&b| b >= 0x20 && b != 0x7f) {
+        return false;
+    }
+    off.saturating_add(30).saturating_add(name_len).saturating_add(extra_len) < data.len()
+}
+
 /// Detect a trailing ZIP archive appended to another file (SFX `.exe` or JPEG/PNG/PDF+ZIP polyglot).
 /// Returns the slice starting at the embedded ZIP (ready for `zip::ZipArchive::new`) if valid.
+/// When multiple ZIPs are concatenated after a non-ZIP prefix, starts at the earliest plausible
+/// Local File Header so both the trailing Central Directory and earlier LFHs are scanned.
 pub fn find_trailing_zip(data: &[u8]) -> Option<&[u8]> {
     if data.len() < 30 || data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") {
         return None;
@@ -496,10 +527,90 @@ pub fn find_trailing_zip(data: &[u8]) -> Option<&[u8]> {
     }
     let zip_base = actual_cd.checked_sub(cd_off)?;
     if zip_base > 0 && data.get(zip_base..zip_base + 4) == Some(b"PK\x03\x04") {
-        Some(&data[zip_base..])
+        // If another plausible ZIP LFH precedes `zip_base` (e.g. prefix + evil.zip + decoy.zip),
+        // return from that earliest LFH so `visit_zip_orphan_lfh` inspects it too.
+        let mut start = zip_base;
+        let mut pos = 1usize;
+        while pos + 30 <= zip_base {
+            let Some(rel) = memchr::memmem::find(&data[pos..zip_base], b"PK\x03\x04") else { break };
+            let cand = pos + rel;
+            if zip_lfh_plausible(data, cand) {
+                start = cand;
+                break;
+            }
+            pos = cand + 4;
+        }
+        Some(&data[start..])
     } else {
         None
     }
+}
+
+/// Detect an archive (ZIP, GZIP, BZIP2, XZ) embedded after a short prefix (1..=512 bytes),
+/// such as Linux `makeself` shell SFX scripts (`#!/bin/sh ...` + `.tar.gz`), `PK\x07\x08` + stream,
+/// or prefix + EOCD-less ZIPs (closes parser-evasion gaps vs `7z`/`unzip`).
+/// Picks the earliest matching archive header in `1..512` so a trailing decoy ZIP does not mask
+/// an earlier embedded GZIP/BZIP2/XZ stream.
+pub(crate) fn find_embedded_prefix_archive(data: &[u8]) -> Option<(crate::filetype::Archive, &[u8])> {
+    if data.len() < 24 {
+        return None;
+    }
+    let head_end = data.len().min(512);
+    let head = &data[1..head_end];
+    let mut best: Option<(usize, crate::filetype::Archive)> = None;
+    let mut consider = |off: usize, arc: crate::filetype::Archive| {
+        if best.is_none_or(|(b, _)| off < b) {
+            best = Some((off, arc));
+        }
+    };
+    // 1. Plausible ZIP Local File Header (covers EOCD-less / truncated-CD ZIPs after a prefix)
+    let mut pos = 0usize;
+    while pos + 4 <= head.len() {
+        let Some(rel) = memchr::memmem::find(&head[pos..], b"PK\x03\x04") else { break };
+        let off = 1 + pos + rel;
+        if zip_lfh_plausible(data, off) {
+            consider(off, crate::filetype::Archive::Zip);
+            break;
+        }
+        pos += rel + 4;
+    }
+    // 2. Exact 10-byte BZip2 stream header (`BZh[1-9]1AY&SY`)
+    let mut pos = 0usize;
+    while pos + 10 <= head.len() {
+        let Some(rel) = memchr::memmem::find(&head[pos..], b"BZh") else { break };
+        let off = 1 + pos + rel;
+        if let Some(hdr) = data.get(off..off + 10)
+            && (b'1'..=b'9').contains(&hdr[3])
+            && &hdr[4..10] == b"1AY&SY"
+        {
+            consider(off, crate::filetype::Archive::Bzip2);
+            break;
+        }
+        pos += rel + 3;
+    }
+    // 3. Exact 6-byte XZ magic (`\xfd7zXZ\x00`)
+    if let Some(rel) = memchr::memmem::find(head, b"\xfd7zXZ\x00") {
+        let off = 1 + rel;
+        if data.len() >= off + 12 {
+            consider(off, crate::filetype::Archive::Xz);
+        }
+    }
+    // 4. GZIP stream header (`\x1f\x8b\x08` + valid flags/xfl)
+    let mut pos = 0usize;
+    while pos + 3 <= head.len() {
+        let Some(rel) = memchr::memmem::find(&head[pos..], b"\x1f\x8b\x08") else { break };
+        let off = 1 + pos + rel;
+        if let Some(hdr) = data.get(off..off + 10)
+            && hdr[3] <= 0x1f
+            && matches!(hdr[8], 0 | 2 | 4)
+            && data.len() >= off + 18
+        {
+            consider(off, crate::filetype::Archive::Gzip);
+            break;
+        }
+        pos += rel + 3;
+    }
+    best.map(|(off, arc)| (arc, &data[off..]))
 }
 
 /// Extract trailing PE overlay (bytes after the last PE section, where SFX/NSIS/PyInstaller/AutoIt live).
@@ -758,69 +869,104 @@ pub fn extract_deobfuscated_blobs(data: &[u8], max_one: usize, max_total: usize)
         }
     }
 
-    // Limit heavy text-unfolding passes to 1 MiB and genuine text/script buffers (never binary
+    // Limit heavy text-unfolding passes to genuine text/script buffers (never binary
     // blobs/disk images whose prefix happens to look ASCII, e.g. DMG with an ASCII prefix).
-    let tcap = scan.len().min(1 << 20);
-    let tscan = &scan[..tcap];
-    if crate::dmg::is_dmg(data) || !is_script_text(tscan) {
+    // For heavily padded scripts (> 2 MiB), inspect BOTH head (first 1 MiB) and tail (last 1 MiB)
+    // so comment/junk-padding at the start cannot hide the payload at the end.
+    if crate::dmg::is_dmg(data) {
         return out;
     }
-
-    // 3. PowerShell backtick deobfuscation (e.g. `I`n`v`o`k`e-E`x`p`r`e`s`s`i`o`n`)
-    // Only trigger when >= 6 backticks appear directly before ASCII letters inside identifiers
-    // alongside basic PowerShell punctuation (`$` or `(` or `-`).
-    if memchr::memchr(b'`', tscan).is_some()
-        && (memchr::memchr(b'$', tscan).is_some() || memchr::memchr(b'(', tscan).is_some())
-    {
-        let mut bt_letters = 0usize;
-        for w in tscan.windows(3) {
-            if w[1] == b'`' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphabetic() {
-                bt_letters += 1;
-                if bt_letters >= 6 {
-                    break;
-                }
-            }
+    let mut windows: Vec<&[u8]> = Vec::with_capacity(2);
+    windows.push(&scan[..scan.len().min(1 << 20)]);
+    if data.len() > (2 << 20) {
+        windows.push(&data[data.len() - (1 << 20)..]);
+    }
+    for tscan in windows {
+        if !is_script_text(tscan) {
+            continue;
         }
-        if bt_letters >= 6 {
-            let mut unfolded = Vec::with_capacity(tscan.len().min(max_one));
-            let mut i = 0;
-            while i < tscan.len() && unfolded.len() < max_one {
-                if tscan[i] == b'`' && i + 1 < tscan.len() && tscan[i + 1].is_ascii_alphabetic() {
-                    // Preserve standard PS escapes only when not glued inside an identifier
-                    let glued = i > 0 && tscan[i - 1].is_ascii_alphanumeric();
-                    let std_esc = matches!(tscan[i + 1], b'n' | b'r' | b't' | b'0' | b'a' | b'b' | b'f' | b'v');
-                    if glued || !std_esc {
+        // If this is a tail window past 4 MiB, also extract FromBase64String / -enc from the tail.
+        if tscan.as_ptr() != scan.as_ptr() {
+            for marker in [&b"frombase64string("[..], &b"atob("[..], &b"base64_decode("[..]] {
+                let mut pos = 0usize;
+                while pos < tscan.len() && out.len() < 24 && total < max_total {
+                    let Some(rel) = find_ci(&tscan[pos..], marker) else { break };
+                    let mut i = pos + rel + marker.len();
+                    pos = i;
+                    while i < tscan.len() && (tscan[i].is_ascii_whitespace() || tscan[i] == b'(') {
                         i += 1;
+                    }
+                    let Some(&q) = tscan.get(i) else { break };
+                    if q != b'"' && q != b'\'' {
                         continue;
                     }
+                    i += 1;
+                    let Some(end_rel) = memchr::memchr(q, &tscan[i..]) else { break };
+                    let seg = &tscan[i..i + end_rel];
+                    pos = i + end_rel + 1;
+                    if seg.len() >= 24 {
+                        emit_decoded_b64(&mut out, &mut total, max_one, max_total, seg, true, marker == b"frombase64string(");
+                    }
                 }
-                unfolded.push(tscan[i]);
-                i += 1;
             }
-            push_blob(&mut out, &mut total, max_one, max_total, unfolded);
         }
-    }
 
-    // 4. JS/VBS literal string concatenation folding (`"WSc"+"ript"` / `'WSc'+'ript'` / `"WSc"&"ript"`)
-    if let Some(folded) = fold_string_concats(tscan, max_one.min(512 << 10)) {
-        push_blob(&mut out, &mut total, max_one, max_total, folded);
-    }
+        // 3. PowerShell backtick deobfuscation (e.g. `I`n`v`o`k`e-E`x`p`r`e`s`s`i`o`n`)
+        // Only trigger when >= 6 backticks appear directly before ASCII letters inside identifiers
+        // alongside basic PowerShell punctuation (`$` or `(` or `-`).
+        if memchr::memchr(b'`', tscan).is_some()
+            && (memchr::memchr(b'$', tscan).is_some() || memchr::memchr(b'(', tscan).is_some())
+        {
+            let mut bt_letters = 0usize;
+            for w in tscan.windows(3) {
+                if w[1] == b'`' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphabetic() {
+                    bt_letters += 1;
+                    if bt_letters >= 6 {
+                        break;
+                    }
+                }
+            }
+            if bt_letters >= 6 {
+                let mut unfolded = Vec::with_capacity(tscan.len().min(max_one));
+                let mut i = 0;
+                while i < tscan.len() && unfolded.len() < max_one {
+                    if tscan[i] == b'`' && i + 1 < tscan.len() && tscan[i + 1].is_ascii_alphabetic() {
+                        // Preserve standard PS escapes only when not glued inside an identifier
+                        let glued = i > 0 && tscan[i - 1].is_ascii_alphanumeric();
+                        let std_esc = matches!(tscan[i + 1], b'n' | b'r' | b't' | b'0' | b'a' | b'b' | b'f' | b'v');
+                        if glued || !std_esc {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    unfolded.push(tscan[i]);
+                    i += 1;
+                }
+                push_blob(&mut out, &mut total, max_one, max_total, unfolded);
+            }
+        }
 
-    // 5. `String.fromCharCode(n, n, ...)` and VBScript `Chr(n)`/`ChrW(n)` decoding
-    if find_ci(tscan, b"fromcharcode(").is_some()
-        && let Some(decoded) = decode_from_char_code(tscan, max_one.min(256 << 10))
-    {
-        push_blob(&mut out, &mut total, max_one, max_total, decoded);
-    }
-    if (find_ci(tscan, b"chr(").is_some() || find_ci(tscan, b"chrw(").is_some())
-        && let Some(decoded) = decode_vb_chr_runs(tscan, max_one.min(256 << 10))
-    {
-        push_blob(&mut out, &mut total, max_one, max_total, decoded);
-    }
+        // 4. JS/VBS literal string concatenation folding (`"WSc"+"ript"` / `'WSc'+'ript'` / `"WSc"&"ript"`)
+        if let Some(folded) = fold_string_concats(tscan, max_one.min(512 << 10)) {
+            push_blob(&mut out, &mut total, max_one, max_total, folded);
+        }
 
-    // 6. JS `\xHH` / `\u00HH` escape decoding when >= 16 escapes occur
-    if let Some(unescaped) = decode_js_hex_escapes(tscan, max_one.min(256 << 10)) {
-        push_blob(&mut out, &mut total, max_one, max_total, unescaped);
+        // 5. `String.fromCharCode(n, n, ...)` and VBScript `Chr(n)`/`ChrW(n)` decoding
+        if find_ci(tscan, b"fromcharcode(").is_some()
+            && let Some(decoded) = decode_from_char_code(tscan, max_one.min(256 << 10))
+        {
+            push_blob(&mut out, &mut total, max_one, max_total, decoded);
+        }
+        if (find_ci(tscan, b"chr(").is_some() || find_ci(tscan, b"chrw(").is_some())
+            && let Some(decoded) = decode_vb_chr_runs(tscan, max_one.min(256 << 10))
+        {
+            push_blob(&mut out, &mut total, max_one, max_total, decoded);
+        }
+
+        // 6. JS `\xHH` / `\u00HH` escape decoding when >= 16 escapes occur
+        if let Some(unescaped) = decode_js_hex_escapes(tscan, max_one.min(256 << 10)) {
+            push_blob(&mut out, &mut total, max_one, max_total, unescaped);
+        }
     }
 
     out
@@ -1512,6 +1658,119 @@ pub fn extract_binhex(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
     let data_start = meta_off + 10;
     let slice = exp.get(data_start..data_start.checked_add(dlen)?)?;
     (!slice.is_empty() && slice.len() <= max_out).then(|| slice.to_vec())
+}
+
+/// Read the filename stored in a ZIP Local File Header (`PK\x03\x04`) at byte offset `off`.
+pub(crate) fn zip_lfh_name(data: &[u8], off: usize) -> Option<&str> {
+    let hdr = data.get(off..off.checked_add(30)?)?;
+    if &hdr[..4] != b"PK\x03\x04" {
+        return None;
+    }
+    let name_len = u16::from_le_bytes([hdr[26], hdr[27]]) as usize;
+    let raw = data.get(off + 30..off + 30 + name_len)?;
+    std::str::from_utf8(raw).ok()
+}
+
+/// Fallback scanner for ZIP Local File Headers (`PK\x03\x04`) that are not covered by any
+/// Central Directory entry's byte range `covered` (catches truncated/corrupt EOCD ZIPs and
+/// hidden orphaned-LFH evasion payloads).
+pub(crate) fn visit_zip_orphan_lfh(
+    data: &[u8],
+    covered: &[(usize, usize)],
+    max_one: usize,
+    max_total: usize,
+    max_files: usize,
+    mut visit: impl FnMut(&str, &[u8]) -> bool,
+) {
+    let mut total = 0usize;
+    let mut count = 0usize;
+    let limit_files = max_files.min(MAX_ITEMS);
+    let mut pos = 0usize;
+    while pos + 30 <= data.len() && count < limit_files && total < max_total {
+        let Some(rel) = memchr::memmem::find(&data[pos..], b"PK\x03\x04") else { break };
+        let off = pos + rel;
+        pos = off + 4;
+        if covered.iter().any(|&(s, e)| off >= s && off < e) {
+            continue;
+        }
+        if off + 30 > data.len() {
+            break;
+        }
+        let flags = u16::from_le_bytes([data[off + 6], data[off + 7]]);
+        let method = u16::from_le_bytes([data[off + 8], data[off + 9]]);
+        let comp_sz = u32::from_le_bytes([data[off + 18], data[off + 19], data[off + 20], data[off + 21]]) as usize;
+        let uncomp_sz = u32::from_le_bytes([data[off + 22], data[off + 23], data[off + 24], data[off + 25]]) as usize;
+        let name_len = u16::from_le_bytes([data[off + 26], data[off + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([data[off + 28], data[off + 29]]) as usize;
+        let Some(dstart) = off.checked_add(30).and_then(|x| x.checked_add(name_len)).and_then(|x| x.checked_add(extra_len)) else {
+            continue;
+        };
+        if dstart >= data.len() || (flags & 1) != 0 {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&data[off + 30..off + 30 + name_len]).into_owned();
+        if name.ends_with('/') {
+            continue;
+        }
+        let budget = max_one.min(max_total.saturating_sub(total));
+        if budget == 0 {
+            break;
+        }
+        let has_dd = (flags & 8) != 0 && comp_sz == 0;
+        let has_valid_comp = !has_dd && comp_sz > 0 && dstart.saturating_add(comp_sz) <= data.len();
+        let stream_slice = &data[dstart..data.len().min(dstart.saturating_add(budget.min(16 << 20)))];
+        let cslice = if has_valid_comp {
+            &data[dstart..dstart + comp_sz]
+        } else if matches!(method, 8 | 12) {
+            // Deflate and BZip2 are self-delimiting: handle both data descriptors and
+            // corrupted/tampered `comp_sz` headers (evasion gap caught by diff-fuzzing vs 7z).
+            stream_slice
+        } else {
+            continue;
+        };
+        if method == 0 && uncomp_sz > budget {
+            continue;
+        }
+        let try_deflate = |src: &[u8]| -> Option<Vec<u8>> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut dec = Vec::new();
+                let mut r = flate2::read::DeflateDecoder::new(src).take(budget as u64 + 1);
+                if r.read_to_end(&mut dec).is_ok() && !dec.is_empty() && dec.len() <= budget {
+                    Some(dec)
+                } else {
+                    None
+                }
+            }))
+            .ok()
+            .flatten()
+        };
+        let out: Option<Vec<u8>> = match method {
+            0 if has_valid_comp && cslice.len() <= budget => Some(cslice.to_vec()),
+            8 => try_deflate(cslice).or_else(|| if has_valid_comp { try_deflate(stream_slice) } else { None }),
+            12 => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut dec = Vec::new();
+                let mut r = crate::unpack::Bz2Reader::new(cslice).take(budget as u64 + 1);
+                if r.read_to_end(&mut dec).is_ok() && !dec.is_empty() && dec.len() <= budget {
+                    Some(dec)
+                } else {
+                    None
+                }
+            }))
+            .ok()
+            .flatten(),
+            _ => None,
+        };
+        if let Some(bytes) = out {
+            total += bytes.len();
+            count += 1;
+            if has_valid_comp {
+                pos = (dstart + comp_sz).max(pos);
+            }
+            if !visit(&name, &bytes) {
+                break;
+            }
+        }
+    }
 }
 
 /// Extract BZip2-compressed (method 12) entries directly from ZIP local file headers (`PK\x03\x04`)

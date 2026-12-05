@@ -40,6 +40,8 @@ pub struct Limits {
     pub max_scan_size: u64,
     pub max_recursion: u32,
     pub max_files: u32,
+    /// Per-scan wall-clock budget in milliseconds (0 = unlimited).
+    pub max_scan_ms: u64,
     pub alert_encrypted: bool,
     pub alert_exceeds_max: bool,
     pub alert_macros: bool,
@@ -69,6 +71,7 @@ impl Default for Limits {
             max_scan_size: 400 << 20,
             max_recursion: 17,
             max_files: 10_000,
+            max_scan_ms: 0,
             alert_encrypted: false,
             alert_exceeds_max: false,
             alert_macros: false,
@@ -138,6 +141,8 @@ pub struct Scanner<'a> {
     sim: Option<crate::sim::Matcher<'a>>,
     heur: Option<crate::heur::Collector>,
     heur_report: Option<crate::heur::Report>,
+    deadline: Option<std::time::Instant>,
+    timed_out: bool,
 }
 
 struct Obj<'b> {
@@ -486,6 +491,8 @@ impl<'a> Scanner<'a> {
             sim: None,
             heur: (limits.file_heuristics != Policy::Off).then(|| crate::heur::Collector::new(limits.file_heuristics)),
             heur_report: None,
+            deadline: None,
+            timed_out: false,
         }
     }
 
@@ -591,12 +598,36 @@ impl<'a> Scanner<'a> {
         std::mem::take(&mut self.phishing)
     }
 
+    fn arm_deadline(&mut self) {
+        self.timed_out = false;
+        self.deadline = (self.limits.max_scan_ms > 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(self.limits.max_scan_ms));
+    }
+
+    #[inline]
+    fn check_deadline(&mut self) -> bool {
+        if self.timed_out {
+            return true;
+        }
+        if let Some(dl) = self.deadline
+            && std::time::Instant::now() >= dl
+        {
+            self.timed_out = true;
+            if self.limits.alert_exceeds_max {
+                self.record_heuristic("Heuristics.Limits.Exceeded.MaxScanTime");
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn scan(&mut self, data: &[u8]) -> Option<String> {
         self.reporting = false;
         self.allmatch = false;
         self.matches.clear();
         self.signals = ScanSignals::default();
         self.phishing.clear();
+        self.arm_deadline();
         self.scan_obj(data, 0, CONT_NONE);
         self.finish_phishing();
         self.finish_urls();
@@ -610,6 +641,7 @@ impl<'a> Scanner<'a> {
         self.matches.clear();
         self.signals = ScanSignals::default();
         self.phishing.clear();
+        self.arm_deadline();
         self.scan_obj(data, 0, CONT_NONE);
         self.finish_phishing();
         self.finish_urls();
@@ -625,6 +657,7 @@ impl<'a> Scanner<'a> {
         let top_kind = filetype::detect_with(data, self.db.file_types());
         self.top_type = filetype::detected_label(data, top_kind);
         self.phishing.clear();
+        self.arm_deadline();
         self.scan_obj(data, 0, CONT_NONE);
         self.finish_phishing();
         self.finish_urls();
@@ -669,7 +702,7 @@ impl<'a> Scanner<'a> {
 
     #[inline]
     fn done(&self) -> bool {
-        !self.allmatch && !self.matches.is_empty()
+        self.timed_out || (!self.allmatch && !self.matches.is_empty())
     }
 
     /// Whether the object's MD5, SHA-1 or SHA-256 is on the allow-list (`.fp` / `.sfp`), sized or `*`.
@@ -715,6 +748,9 @@ impl<'a> Scanner<'a> {
         if self.done() { return; }
         if data.len() as u64 > self.limits.max_file_size {
             if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize"); }
+            return;
+        }
+        if self.check_deadline() {
             return;
         }
         if self.scanned_files >= self.limits.max_files {
@@ -1006,14 +1042,23 @@ impl<'a> Scanner<'a> {
                 self.scan_dmg(data, depth);
             }
 
-            // Polyglot / SFX trailing ZIP detection (e.g. JPEG/PNG/PDF/PE with appended ZIP!)
-            if !self.done() && filetype::archive(data).is_none() {
+            // Polyglot / SFX trailing ZIP detection (e.g. JPEG/PNG/PDF/PE/XZ with appended ZIP!)
+            let outer_arc = filetype::archive(data);
+            let mut found_trailing_zip = false;
+            if !self.done() && !matches!(outer_arc, Some(Archive::Zip | Archive::Tar)) {
                 if let Some(trailing_zip) = crate::containers::find_trailing_zip(data) {
+                    found_trailing_zip = true;
                     self.signals.is_polyglot = true;
                     if kind != Kind::Pe && self.limits.alert_polyglot && self.record_heuristic("Heuristics.Policy.Polyglot") {
                         return;
                     }
                     self.scan_archive(Archive::Zip, trailing_zip, depth);
+                }
+            }
+            // Short-prefix embedded archives (e.g. Linux `makeself` shell SFX + .tar.gz, or prefix + EOCD-less ZIP)
+            if !self.done() && outer_arc.is_none() && !found_trailing_zip {
+                if let Some((emb_arc, emb_slice)) = crate::containers::find_embedded_prefix_archive(data) {
+                    self.scan_archive(emb_arc, emb_slice, depth);
                 }
             }
 
@@ -1103,6 +1148,9 @@ impl<'a> Scanner<'a> {
             if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize"); }
             return;
         }
+        if self.check_deadline() {
+            return;
+        }
         if self.scanned_files >= self.limits.max_files {
             if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxFiles"); }
             return;
@@ -1150,12 +1198,39 @@ impl<'a> Scanner<'a> {
             Archive::Gzip => {
                 let lim = self.room();
                 let mut out = Vec::new();
-                let _ = flate2::read::MultiGzDecoder::new(data).take(lim.saturating_add(1)).read_to_end(&mut out);
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    flate2::read::MultiGzDecoder::new(data).take(lim.saturating_add(1)).read_to_end(&mut out).is_ok()
+                }))
+                .unwrap_or(false);
                 if out.len() as u64 > lim {
                     if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize"); }
                     return;
                 }
                 if !out.is_empty() { self.scan_obj(&out, depth + 1, CONT_OTHER); }
+                // If an earlier GZIP member was truncated/corrupted, recover any subsequent valid
+                // GZIP member (`\x1f\x8b\x08`) concatenated after it (evasion guard vs `7z`).
+                if !ok && !self.done() && data.len() > 20 {
+                    let mut pos = 10usize;
+                    let mut tried = 0usize;
+                    while pos + 18 <= data.len() && tried < 8 && !self.done() {
+                        let Some(rel) = memchr::memmem::find(&data[pos..], b"\x1f\x8b\x08") else { break };
+                        let off = pos + rel;
+                        pos = off + 3;
+                        if data[off + 3] <= 0x1f {
+                            tried += 1;
+                            let rlim = self.room();
+                            let mut sub = Vec::new();
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = flate2::read::MultiGzDecoder::new(&data[off..])
+                                    .take(rlim.saturating_add(1))
+                                    .read_to_end(&mut sub);
+                            }));
+                            if !sub.is_empty() && sub.len() as u64 <= rlim {
+                                self.scan_obj(&sub, depth + 1, CONT_OTHER);
+                            }
+                        }
+                    }
+                }
             }
             Archive::Bzip2 => {
                 let lim = self.room();
@@ -1190,7 +1265,11 @@ impl<'a> Scanner<'a> {
                 // and stopped right behind its footer.)
                 loop {
                     let start = cur.position() as usize;
-                    let _ = lzma_rs::xz_decompress(&mut cur, &mut lw);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = lzma_rs::xz_decompress(&mut cur, &mut lw);
+                    })).is_err() {
+                        break;
+                    }
                     if lw.exceeded { break; }
                     let mut pos = (cur.position() as usize).min(data.len());
                     while data.get(pos) == Some(&0) { pos += 1; }
@@ -1402,11 +1481,31 @@ impl<'a> Scanner<'a> {
                     !self.done() && self.scanned_files < self.limits.max_files
                 });
                 if self.done() { return; }
-                // Support both standard ZIPs and single-segment split ZIPs (`PK\x07\x08PK\x03\x04` where CD offsets are from 0)
-                let Some(mut z) = zip::ZipArchive::new(std::io::Cursor::new(data))
-                    .ok()
-                    .or_else(|| data.get(4..).and_then(|d| zip::ZipArchive::new(std::io::Cursor::new(d)).ok()))
-                else {
+                // Support both standard ZIPs and single-segment split ZIPs (`PK\x07\x08PK\x03\x04` where CD offsets are from 0).
+                // Isolate panics in the third-party `zip` crate; if the Central Directory / EOCD is missing or
+                // corrupt, fall back to scanning Local File Headers (`PK\x03\x04`) directly so evasion ZIPs cannot bypass scanning.
+                let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Ok(z) = zip::ZipArchive::new(std::io::Cursor::new(data)) {
+                        Some((z, 0usize))
+                    } else if let Some(d) = data.get(4..)
+                        && let Ok(z) = zip::ZipArchive::new(std::io::Cursor::new(d))
+                    {
+                        Some((z, 4usize))
+                    } else {
+                        None
+                    }
+                }))
+                .ok()
+                .flatten();
+                let Some((mut z, zip_base)) = opened else {
+                    let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+                    crate::containers::visit_zip_orphan_lfh(data, &[], max_one, max_tot, rem_files, |name, bytes| {
+                        self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                        if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                        self.heur_member(depth + 1, name, CONT_ZIP);
+                        self.scan_obj(bytes, depth + 1, CONT_ZIP);
+                        !self.done() && self.scanned_files < self.limits.max_files
+                    });
                     return;
                 };
                 // OOXML as ClamAV types it: by the first entry whose name starts with `word/`, `xl/` or
@@ -1444,92 +1543,152 @@ impl<'a> Scanner<'a> {
                 }
                 let mut cdb_hits = Vec::new();
                 let mut file_pos = 0u32;
+                let mut covered: Vec<(usize, usize)> = Vec::with_capacity(z.len().min(1024));
+                struct ZipMeta {
+                    hstart: usize,
+                    dend: usize,
+                    is_dir: bool,
+                    name: String,
+                    comp_size: u64,
+                    size: u64,
+                    encrypted: bool,
+                    crc32: u32,
+                    size_over_lim: bool,
+                    read_ok: bool,
+                    buf: Vec<u8>,
+                }
                 for i in 0..z.len() {
                     if self.done() || self.scanned_files >= self.limits.max_files { break; }
                     let lim = self.room();
-                    let mut buf = Vec::new();
-                    let mut is_rels = false;
-                    let mut need_raw = false;
-                    {
+                    let meta = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<ZipMeta> {
                         if let Ok(mut f) = z.by_index(i) {
-                            if f.is_dir() { continue; }
-                            file_pos += 1;
-                            self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
-                            let entry_name = f.name().map(|c| c.into_owned()).unwrap_or_default();
-                            if let Some(h) = self.heur.as_mut() {
-                                h.member(depth + 1, &entry_name, CONT_ZIP);
-                                if f.encrypted() { h.encrypted(depth); }
-                            }
-                            is_rels = entry_name.ends_with(".rels");
-                            if entry_name.to_ascii_lowercase().ends_with("vbaproject.bin") {
-                                self.signals.has_macros = true;
-                                if self.limits.alert_macros && self.record_heuristic("Heuristics.Policy.Macros") { return; }
-                            }
-                            if self.db.has_cdbs() {
-                                cdb_hits.clear();
-                                self.db.match_cdb(CONT_ZIP, data.len() as u64, &entry_name, f.compressed_size(), f.size(), f.encrypted(), file_pos, Some(f.crc32()), &mut cdb_hits);
-                                for noff in &cdb_hits {
-                                    if self.record_heuristic(self.db.name(*noff)) { return; }
+                            let hstart = zip_base.saturating_add(f.header_start() as usize);
+                            let dstart = f.data_start().unwrap_or(f.header_start());
+                            let dend = zip_base.saturating_add(dstart.saturating_add(f.compressed_size()) as usize).max(hstart + 4);
+                            let is_dir = f.is_dir();
+                            let name = f.name().map(|c| c.into_owned()).unwrap_or_default();
+                            let comp_size = f.compressed_size();
+                            let size = f.size();
+                            let encrypted = f.encrypted();
+                            let crc32 = f.crc32();
+                            let mut buf = Vec::new();
+                            let mut size_over_lim = false;
+                            let mut read_ok = false;
+                            if !is_dir && !encrypted {
+                                if size > lim {
+                                    size_over_lim = true;
+                                } else {
+                                    buf.reserve((size as usize).min(MAX_ZIP_RESERVE));
+                                    if (&mut f).take(lim.saturating_add(1)).read_to_end(&mut buf).is_ok() {
+                                        if buf.len() as u64 > lim {
+                                            size_over_lim = true;
+                                            buf.clear();
+                                        } else {
+                                            read_ok = true;
+                                        }
+                                    }
                                 }
                             }
-                            if f.encrypted() {
-                                self.signals.is_encrypted = true;
-                                if self.limits.alert_encrypted && self.record_heuristic("Heuristics.Encrypted.Zip") { return; }
-                                continue;
-                            }
-                            if f.size() > lim {
-                                if self.limits.alert_exceeds_max && self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize") { return; }
-                                continue;
-                            }
-                            buf.reserve((f.size() as usize).min(MAX_ZIP_RESERVE));
-                            if (&mut f).take(lim.saturating_add(1)).read_to_end(&mut buf).is_err() { continue; }
-                            if buf.len() as u64 > lim {
-                                if self.limits.alert_exceeds_max && self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize") { return; }
-                                continue;
-                            }
-                        } else {
-                            need_raw = true;
+                            return Some(ZipMeta {
+                                hstart, dend, is_dir, name, comp_size, size, encrypted, crc32,
+                                size_over_lim, read_ok, buf,
+                            });
                         }
-                    }
-                    if need_raw {
                         // Pure-Rust fallback for ZIP method 12 (BZip2) using `unpack::Bz2Reader` (catches `clam.bz2.zip`!)
-                        let Ok(mut raw) = z.by_index_raw(i) else { continue };
-                        if raw.is_dir() { continue; }
-                        file_pos += 1;
-                        self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
-                        let entry_name = raw.name().map(|c| c.into_owned()).unwrap_or_default();
-                        if let Some(h) = self.heur.as_mut() {
-                            h.member(depth + 1, &entry_name, CONT_ZIP);
-                            if raw.encrypted() { h.encrypted(depth); }
-                        }
-                        if self.db.has_cdbs() {
-                            cdb_hits.clear();
-                            self.db.match_cdb(CONT_ZIP, data.len() as u64, &entry_name, raw.compressed_size(), raw.size(), raw.encrypted(), file_pos, Some(raw.crc32()), &mut cdb_hits);
-                            for noff in &cdb_hits {
-                                if self.record_heuristic(self.db.name(*noff)) { return; }
-                            }
-                        }
-                        if raw.encrypted() {
-                            self.signals.is_encrypted = true;
-                            if self.limits.alert_encrypted && self.record_heuristic("Heuristics.Encrypted.Zip") { return; }
-                            continue;
-                        }
-                        if raw.compression() == zip::CompressionMethod::BZIP2 && raw.size() <= lim {
+                        let mut raw = z.by_index_raw(i).ok()?;
+                        let hstart = zip_base.saturating_add(raw.header_start() as usize);
+                        let dstart = raw.data_start().unwrap_or(raw.header_start());
+                        let dend = zip_base.saturating_add(dstart.saturating_add(raw.compressed_size()) as usize).max(hstart + 4);
+                        let is_dir = raw.is_dir();
+                        let name = raw.name().map(|c| c.into_owned()).unwrap_or_default();
+                        let comp_size = raw.compressed_size();
+                        let size = raw.size();
+                        let encrypted = raw.encrypted();
+                        let crc32 = raw.crc32();
+                        let mut buf = Vec::new();
+                        let mut read_ok = false;
+                        if !is_dir && !encrypted && raw.compression() == zip::CompressionMethod::BZIP2 && size <= lim {
                             let mut comp = Vec::new();
                             if (&mut raw).take(lim.saturating_add(1)).read_to_end(&mut comp).is_ok() {
-                                let _ = crate::unpack::Bz2Reader::new(comp.as_slice()).take(lim.saturating_add(1)).read_to_end(&mut buf);
-                                if buf.len() as u64 > lim { continue; }
+                                let _ = crate::unpack::Bz2Reader::new(comp.as_slice())
+                                    .take(lim.saturating_add(1))
+                                    .read_to_end(&mut buf);
+                                if buf.len() as u64 <= lim {
+                                    read_ok = true;
+                                } else {
+                                    buf.clear();
+                                }
                             }
-                        } else {
-                            continue;
+                        }
+                        Some(ZipMeta {
+                            hstart, dend, is_dir, name, comp_size, size, encrypted, crc32,
+                            size_over_lim: false, read_ok, buf,
+                        })
+                    }))
+                    .ok()
+                    .flatten();
+                    let Some(m) = meta else { continue };
+                    covered.push((m.hstart, m.dend));
+                    if m.is_dir { continue; }
+                    file_pos += 1;
+                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                    let mut cd_lfh_mismatch: Option<String> = None;
+                    if let Some(lfh_name) = crate::containers::zip_lfh_name(data, m.hstart) {
+                        let norm = |s: &str| s.replace('\\', "/");
+                        if !lfh_name.is_empty() && norm(lfh_name) != norm(&m.name) {
+                            cd_lfh_mismatch = Some(lfh_name.to_string());
                         }
                     }
-                    if is_rels && memchr::memmem::find(&buf, b"TargetMode=\"External\"").is_some() {
+                    if let Some(h) = self.heur.as_mut() {
+                        h.member(depth + 1, &m.name, CONT_ZIP);
+                        if let Some(ref lfh_n) = cd_lfh_mismatch {
+                            h.zip_name_mismatch(depth, &m.name, lfh_n);
+                        }
+                        if m.encrypted { h.encrypted(depth); }
+                    }
+                    let is_rels = m.name.ends_with(".rels");
+                    if m.name.to_ascii_lowercase().ends_with("vbaproject.bin") {
+                        self.signals.has_macros = true;
+                        if self.limits.alert_macros && self.record_heuristic("Heuristics.Policy.Macros") { return; }
+                    }
+                    if self.db.has_cdbs() {
+                        cdb_hits.clear();
+                        self.db.match_cdb(CONT_ZIP, data.len() as u64, &m.name, m.comp_size, m.size, m.encrypted, file_pos, Some(m.crc32), &mut cdb_hits);
+                        if let Some(ref lfh_n) = cd_lfh_mismatch {
+                            self.db.match_cdb(CONT_ZIP, data.len() as u64, lfh_n, m.comp_size, m.size, m.encrypted, file_pos, Some(m.crc32), &mut cdb_hits);
+                        }
+                        for noff in &cdb_hits {
+                            if self.record_heuristic(self.db.name(*noff)) { return; }
+                        }
+                    }
+                    if m.encrypted {
+                        self.signals.is_encrypted = true;
+                        if self.limits.alert_encrypted && self.record_heuristic("Heuristics.Encrypted.Zip") { return; }
+                        continue;
+                    }
+                    if m.size_over_lim {
+                        if self.limits.alert_exceeds_max && self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize") { return; }
+                        continue;
+                    }
+                    if !m.read_ok { continue; }
+                    if is_rels && memchr::memmem::find(&m.buf, b"TargetMode=\"External\"").is_some() {
                         self.signals.has_external_rels = true;
                     }
-                    if !buf.is_empty() {
-                        self.scan_obj(&buf, depth + 1, cont);
+                    if !m.buf.is_empty() {
+                        self.scan_obj(&m.buf, depth + 1, cont);
                     }
+                }
+                // Scan any orphaned `PK\x03\x04` Local File Headers omitted from the Central Directory (parser-evasion guard)
+                if !self.done() && self.scanned_files < self.limits.max_files {
+                    let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+                    let max_tot_rem = self.room().min(usize::MAX as u64) as usize;
+                    crate::containers::visit_zip_orphan_lfh(data, &covered, max_one, max_tot_rem, rem_files, |name, bytes| {
+                        self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                        if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                        self.heur_member(depth + 1, name, CONT_ZIP);
+                        self.scan_obj(bytes, depth + 1, CONT_ZIP);
+                        !self.done() && self.scanned_files < self.limits.max_files
+                    });
                 }
             }
         }

@@ -68,6 +68,8 @@ max_file_size = "100M"
 max_scan_size = "400M"
 max_recursion = 17
 max_files = 10000
+# Per-scan wall-clock budget in milliseconds (0 = unlimited; e.g. 30000 for 30s per upload).
+# max_scan_time_ms = 30000
 # Ignore file and PE section hash signatures without a file size. Detection
 # trade: most files then skip MD5/SHA-256 hashing, but files that only those
 # signatures detect are missed. Startup logs how many signatures it disables.

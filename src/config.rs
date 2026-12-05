@@ -36,6 +36,7 @@
 //!   max_scan_size = "400M"
 //!   max_recursion = 17
 //!   max_files = 10000
+//!   max_scan_time_ms = 30000      # per-scan wall-clock budget in ms (0 = unlimited)
 //!   skip_unsized_hashes = false   # ignore hash signatures without a file size (fewer detections, less CPU)
 //!
 //!   [alerts]
@@ -182,6 +183,7 @@ pub fn load_config(path: &Path) -> Result<FileConfig> {
             ("" | "limits", "max_scan_size") => cfg.limits.max_scan_size = parse_size(val)?,
             ("" | "limits", "max_recursion") => cfg.limits.max_recursion = val.parse().context("bad max_recursion")?,
             ("" | "limits", "max_files") => cfg.limits.max_files = val.parse().context("bad max_files")?,
+            ("" | "limits", "max_scan_time_ms" | "max_scan_ms") => cfg.limits.max_scan_ms = val.parse().context("bad max_scan_time_ms")?,
             ("" | "limits", "skip_unsized_hashes") => cfg.limits.skip_unsized_hashes = parse_bool(val)?,
 
             ("alerts", "encrypted") | ("", "alert_encrypted") => cfg.limits.alert_encrypted = parse_bool(val)?,

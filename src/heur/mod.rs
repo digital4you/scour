@@ -27,6 +27,7 @@ use crate::filetype::Kind;
 use crate::url::extract::Policy;
 use anyhow::{bail, Result};
 
+mod apk;
 mod elf;
 mod jar;
 mod lnk;
@@ -72,6 +73,7 @@ pub enum Family {
     Elf,
     MachO,
     Jar,
+    Apk,
     Pdf,
     Script,
     Unix,
@@ -91,6 +93,7 @@ impl Family {
             Family::Elf => "Elf",
             Family::MachO => "MachO",
             Family::Jar => "Jar",
+            Family::Apk => "Apk",
             Family::Pdf => "Pdf",
             Family::Script => "Script",
             Family::Unix => "Unix",
@@ -163,6 +166,7 @@ signals! {
     MailPasswordArchive => "mail-password-archive", Container, 7, "PasswordProtectedArchive", "a mail carries an encrypted archive and its text gives a password next to a short token";
     ContainerLnkExe => "container-lnk-exe", Container, 5, "ShortcutWithExecutable", "a disk image or archive holds a shortcut together with an executable or DLL";
     ImageLnk => "image-lnk", Container, 3, "ShortcutInDiskImage", "a disk image (ISO 9660) holds a shortcut";
+    ZipTamperedHeaders => "zip-tampered-headers", Container, 10, "ZipHeaderMismatch", "a ZIP entry's Central Directory filename disagrees with its Local File Header filename (evasion tampering)";
     PeEpOutside => "pe-ep-outside", Pe, 4, "EntryOutsideSections", "the PE entry point lies outside every section";
     PeEpLast => "pe-ep-last-section", Pe, 2, "EntryInLastSection", "the PE entry point lies in the last of several sections";
     PePacker => "pe-packer-section", Pe, 3, "PackerSection", "a PE section has the name of a known packer or protector (UPX0, .aspack, .MPRESS1, .themida, .vmp0, ...)";
@@ -220,6 +224,9 @@ signals! {
     JarExecShell => "jar-exec-shell", Jar, 6, "ExecShell", "a Java archive (.jar) uses ProcessBuilder/Runtime.exec together with a system shell";
     JarEmbeddedExec => "jar-embedded-exec", Jar, 6, "EmbeddedExecutable", "a Java archive (.jar) bundles an executable or script and uses ProcessBuilder/Runtime.exec";
     JarNetExec => "jar-net-exec", Jar, 5, "NetworkExec", "a Java archive (.jar) combines ProcessBuilder/Runtime.exec with network access and shell/crypto/dynamic class loading";
+    JarDropperRat => "jar-dropper-rat", Jar, 10, "DropperRat", "a single Java class combines temp-file staging, network access, process execution, and obfuscation/screen capture";
+    ApkDynamicLoader => "apk-dynamic-loader", Apk, 10, "DynamicDexLoader", "an Android APK combines dynamic/in-memory DEX loading + crypto with high-risk permissions or embedded code assets";
+    ApkSpywareRat => "apk-spyware-rat", Apk, 10, "SpywareRat", "an Android APK combines Accessibility/DeviceAdmin/SMS/MediaProjection abuse with persistence and exfiltration";
     MachoStealer => "macho-credential-stealer", MachO, 10, "CredentialStealer", "a Mach-O binary combines macOS Keychain/dscl access with exfiltration, osascript or launchctl persistence";
 }
 
@@ -322,6 +329,8 @@ struct Acc {
     xl: office::Workbook,
     /// Java archive (.jar) facts.
     jar: jar::JarAcc,
+    /// Android package (.apk) facts.
+    apk: apk::ApkAcc,
 }
 
 struct Frame {
@@ -409,6 +418,7 @@ impl Collector {
         vba::finish(self, &acc.vba, idx);
         office::finish_workbook(self, &acc.xl, idx);
         jar::finish(self, &acc.jar, idx);
+        apk::finish(self, &acc.apk, idx);
         if let (Some(l), Some(e)) = (&acc.lnk_member, &acc.exe_member) {
             self.add_at(Sig::ContainerLnkExe, &format!("{l} + {e}"), idx);
         }
@@ -454,6 +464,7 @@ impl Collector {
             }
             if container == crate::db::CONT_ZIP {
                 jar::note_member(&mut a.jar, name);
+                apk::note_member(&mut a.apk, name);
             }
         }
     }
@@ -502,6 +513,17 @@ impl Collector {
         }
         if !name.is_empty() && office::ooxml_part(self, data, name, d) {
             return;
+        }
+        if d > 0 && container == crate::db::CONT_ZIP {
+            if name == "AndroidManifest.xml" {
+                if let Some(a) = self.acc(d - 1) {
+                    apk::inspect_manifest(&mut a.apk, data);
+                }
+            } else if data.starts_with(b"dex\n") && name.ends_with(".dex") {
+                if let Some(a) = self.acc(d - 1) {
+                    apk::inspect_dex(&mut a.apk, data);
+                }
+            }
         }
         if d > 0 {
             let is_lnk = crate::containers::is_lnk(data);
@@ -561,6 +583,24 @@ impl Collector {
     pub fn encrypted(&mut self, depth: u32) {
         if let Some(a) = self.acc(depth as usize) {
             a.encrypted = true;
+        }
+    }
+
+    /// A ZIP entry whose Central Directory filename disagrees with its Local File Header filename.
+    /// Flags high-risk parser-differential tampering when either side names an executable/script
+    /// or uses path traversal.
+    pub fn zip_name_mismatch(&mut self, depth: u32, cd_name: &str, lfh_name: &str) {
+        let d = depth as usize;
+        if d > MAX_DEPTH {
+            return;
+        }
+        names::check(self, lfh_name, d + 1);
+        let risky = names::is_exec_name(cd_name)
+            || names::is_exec_name(lfh_name)
+            || cd_name.contains("..")
+            || lfh_name.contains("..");
+        if risky {
+            self.add_at(Sig::ZipTamperedHeaders, &format!("CD={cd_name} vs LFH={lfh_name}"), d);
         }
     }
 
@@ -683,6 +723,11 @@ pub fn fuzz(data: &[u8]) {
     c.visit(data, Kind::MachO, 1, crate::db::CONT_ZIP);
     c.member(1, "Main.class", crate::db::CONT_ZIP);
     c.visit(data, Kind::Java, 1, crate::db::CONT_ZIP);
+    c.member(1, "AndroidManifest.xml", crate::db::CONT_ZIP);
+    c.visit(data, Kind::Any, 1, crate::db::CONT_ZIP);
+    c.member(1, "classes.dex", crate::db::CONT_ZIP);
+    c.visit(data, Kind::Any, 1, crate::db::CONT_ZIP);
+    c.zip_name_mismatch(0, "invoice.pdf", "invoice.exe");
     c.visit(data, Kind::Mail, 1, crate::db::CONT_ZIP);
     c.lnk(&crate::containers::extract_lnk_info(data, 64 << 10), 1);
     c.pdf(&pdf::PdfActions::scan(data), 1);

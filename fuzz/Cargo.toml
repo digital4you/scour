@@ -113,3 +113,52 @@ path = "fuzz_targets/fuzz_agent_db.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_dmg_hfs"
+path = "fuzz_targets/fuzz_dmg_hfs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_chm_lzh"
+path = "fuzz_targets/fuzz_chm_lzh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_heur"
+path = "fuzz_targets/fuzz_heur.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_url"
+path = "fuzz_targets/fuzz_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sim"
+path = "fuzz_targets/fuzz_sim.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_scripts"
+path = "fuzz_targets/fuzz_scripts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ar_rpm_lz4"
+path = "fuzz_targets/fuzz_ar_rpm_lz4.rs"
+test = false
+doc = false
+bench = false

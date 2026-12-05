@@ -25,7 +25,7 @@ pub mod pattern;
 pub mod pdf;
 pub mod rar;
 pub mod sandbox;
-pub(crate) mod screnc;
+pub mod screnc;
 pub mod server;
 pub mod sim;
 pub mod unpack;
@@ -134,6 +134,7 @@ pub mod fuzzing {
             max_scan_size: 8 << 20,
             max_recursion: 8,
             max_files: 64,
+            max_scan_ms: 0,
             alert_encrypted: true,
             alert_exceeds_max: true,
             alert_macros: true,

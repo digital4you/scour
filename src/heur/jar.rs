@@ -16,18 +16,24 @@ const DYNLOAD: u32 = 1 << 4;
 const CRYPTO: u32 = 1 << 5;
 const MINER: u32 = 1 << 6;
 const STEAL_CTX: u32 = 1 << 7;
+const TMP_STAGE: u32 = 1 << 8;
+const SCREEN_SPY: u32 = 1 << 9;
+const URL_API: u32 = 1 << 10;
 
 const JAR_MARKERS: &[(&str, u32)] = &[
     ("java/lang/ProcessBuilder", EXEC),
     ("java/lang/Runtime", EXEC),
     ("powershell", WIN_SHELL), ("cmd.exe", WIN_SHELL), ("wscript", WIN_SHELL), ("mshta", WIN_SHELL),
     ("java/net/HttpURLConnection", NET), ("java/net/Socket", NET),
+    ("java/net/URL", URL_API),
     ("discord.com/api/webhooks/", WEBHOOK), ("api.telegram.org/bot", WEBHOOK),
     ("java/net/URLClassLoader", DYNLOAD), ("defineClass", DYNLOAD),
-    ("javax/crypto/Cipher", CRYPTO), ("java/util/Base64", CRYPTO),
+    ("javax/crypto/Cipher", CRYPTO), ("java/util/Base64", CRYPTO), ("java/util/zip/GZIPInputStream", CRYPTO),
     ("stratum+tcp://", MINER), ("stratum+ssl://", MINER), ("xmrig", MINER),
     ("Login Data", STEAL_CTX), ("Local State", STEAL_CTX), ("launcher_accounts.json", STEAL_CTX),
     ("appdata", STEAL_CTX),
+    ("java.io.tmpdir", TMP_STAGE),
+    ("createScreenCapture", SCREEN_SPY),
 ];
 
 fn jar_ac() -> &'static AhoCorasick {
@@ -52,6 +58,8 @@ pub(super) struct JarAcc {
     pub class_exec_shell: Option<&'static str>,
     /// Single-class co-occurrence of exec + network + (crypto or dynamic loader or stealer paths)
     pub class_net_exec_obf: bool,
+    /// Single-class RAT/dropper: (exec + tmpdir + network + crypto/loader/stealer) OR (screen capture + Robot + network)
+    pub class_dropper_rat: Option<&'static str>,
 }
 
 pub(super) fn note_member(acc: &mut JarAcc, name: &str) {
@@ -98,8 +106,16 @@ pub(super) fn inspect_class(acc: &mut JarAcc, data: &[u8]) {
         acc.class_exec_shell = shell_hit;
     }
     // Single class combining exec + network + (crypto/Base64/dynamic loader/stealer paths)
-    if local & EXEC != 0 && local & NET != 0 && local & (CRYPTO | DYNLOAD | STEAL_CTX | WIN_SHELL) != 0 {
+    let has_net = local & NET != 0 || (local & URL_API != 0 && (memchr::memmem::find(scan, b"openStream").is_some() || memchr::memmem::find(scan, b"openConnection").is_some()));
+    if local & EXEC != 0 && has_net && local & (CRYPTO | DYNLOAD | STEAL_CTX | WIN_SHELL) != 0 {
         acc.class_net_exec_obf = true;
+    }
+    if acc.class_dropper_rat.is_none() {
+        if local & EXEC != 0 && local & TMP_STAGE != 0 && has_net && local & (CRYPTO | DYNLOAD | STEAL_CTX) != 0 {
+            acc.class_dropper_rat = Some("single .class stages payload in java.io.tmpdir with network + crypto/loader + exec");
+        } else if local & SCREEN_SPY != 0 && has_net && memchr::memmem::find(scan, b"java/awt/Robot").is_some() {
+            acc.class_dropper_rat = Some("single .class combines java/awt/Robot.createScreenCapture with network exfiltration");
+        }
     }
 }
 
@@ -123,5 +139,8 @@ pub(super) fn finish(c: &mut Collector, acc: &JarAcc, depth: usize) {
     }
     if acc.class_net_exec_obf {
         c.add_at(Sig::JarNetExec, "single .class combines ProcessBuilder/Runtime.exec + network + crypto/loader/shell", depth);
+    }
+    if let Some(detail) = acc.class_dropper_rat {
+        c.add_at(Sig::JarDropperRat, detail, depth);
     }
 }

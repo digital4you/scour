@@ -207,7 +207,7 @@ USAGE:
       --policy-strict        enable strict policy alerts (macros, PDF JS, .lnk, polyglot)
 
 LIMITS & POLICY ALERTS (scan and serve):
-  --max-file-size N   --max-scan-size N   --max-recursion N   --max-files N
+  --max-file-size N   --max-scan-size N   --max-recursion N   --max-files N   --max-scan-time MS
   --alert-encrypted   --alert-exceeds-max --alert-macros      --alert-pdf-js
   --alert-svg-script  --alert-polyglot    --alert-lnk
   --phishing MODE     phishing links in mail (.pdb/.wdb, Heuristics.Phishing.Email.*):
@@ -261,6 +261,7 @@ impl Args {
         if let Some(v) = self.take("--max-scan-size") { l.max_scan_size = config::parse_size(&v)?; }
         if let Some(v) = self.take("--max-recursion") { l.max_recursion = v.parse()?; }
         if let Some(v) = self.take("--max-files") { l.max_files = v.parse()?; }
+        if let Some(v) = self.take("--max-scan-time") { l.max_scan_ms = v.parse().context("bad --max-scan-time")?; }
         if self.has("--alert-encrypted") { l.alert_encrypted = true; }
         if self.has("--alert-exceeds-max") { l.alert_exceeds_max = true; }
         if self.has("--alert-macros") { l.alert_macros = true; }

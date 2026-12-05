@@ -1381,3 +1381,184 @@ fn test_fuzz_regression_malformed_jpeg_sampling_factors() {
     assert_eq!(crate::img::fuzzy_image_hash(&jpg), None);
     crate::fuzzing::fuzz_all_parsers(&jpg);
 }
+
+#[test]
+fn test_zip_evasion_orphan_lfh_and_name_mismatch() {
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!("scour_zip_evasion_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let payload = b"ZIP_EVASION_SECRET_PAYLOAD_99999";
+    std::fs::write(dir.join("sig.ndb"), format!("Test.ZipEvasion:0:*:{}\n", crate::cvd::hex(payload))).unwrap();
+    let db_path = dir.join("evasion.scdb");
+    crate::compile::compile(std::slice::from_ref(&dir), &db_path).unwrap();
+    let db = crate::db::Db::open(&db_path).unwrap();
+    let lim = Limits { file_heuristics: crate::url::extract::Policy::Alert, ..Limits::default() };
+
+    // Build a minimal valid stored ZIP containing `readme.txt`
+    let mut base_zip = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut base_zip));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zw.start_file("readme.txt", opts).unwrap();
+        zw.write_all(b"harmless text").unwrap();
+        zw.finish().unwrap();
+    }
+
+    // Helper: craft a raw stored Local File Header (`PK\x03\x04`)
+    let make_lfh = |name: &[u8], body: &[u8]| -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"PK\x03\x04");
+        v.extend_from_slice(&20u16.to_le_bytes()); // version
+        v.extend_from_slice(&0u16.to_le_bytes());  // flags
+        v.extend_from_slice(&0u16.to_le_bytes());  // method = stored
+        v.extend_from_slice(&0u32.to_le_bytes());  // mod time/date
+        v.extend_from_slice(&0u32.to_le_bytes());  // crc32
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes()); // comp_size
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes()); // uncomp_size
+        v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());  // extra len
+        v.extend_from_slice(name);
+        v.extend_from_slice(body);
+        v
+    };
+
+    // 1. Orphaned LFH appended BEFORE the Central Directory? Even simpler: corrupt-EOCD ZIP
+    // (valid LFH with payload, EOCD truncated so zip::ZipArchive fails) -> LFH fallback must still detect!
+    let corrupt_eocd = make_lfh(b"hidden.bin", payload);
+    assert_eq!(
+        Scanner::new(&db, &lim).scan(&corrupt_eocd),
+        Some("Test.ZipEvasion".into()),
+        "corrupt-EOCD ZIP must still be scanned via LFH fallback"
+    );
+
+    // 2. Valid ZIP + orphaned unreferenced LFH appended after EOCD (hidden from CD!)
+    let mut orphan_zip = base_zip.clone();
+    orphan_zip.extend_from_slice(&make_lfh(b"orphan.bin", payload));
+    assert_eq!(
+        Scanner::new(&db, &lim).scan(&orphan_zip),
+        Some("Test.ZipEvasion".into()),
+        "unreferenced orphan LFH in valid ZIP must be scanned"
+    );
+
+    // 3. Central Directory vs Local File Header filename mismatch (`invoice.pdf` in CD vs `invoice.exe` in LFH)
+    let mut mismatch_zip = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut mismatch_zip));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zw.start_file("invoice.pdf", opts).unwrap();
+        zw.write_all(b"benign bytes").unwrap();
+        zw.finish().unwrap();
+    }
+    // Tamper ONLY the Local File Header's filename from `invoice.pdf` -> `invoice.exe` (same length = 11!)
+    assert_eq!(&mismatch_zip[30..41], b"invoice.pdf");
+    mismatch_zip[30..41].copy_from_slice(b"invoice.exe");
+    let rep = Scanner::new(&db, &lim).scan_report(&mismatch_zip, true);
+    let h = rep.heuristics.expect("heuristics report");
+    assert!(
+        h.suspicious() && h.hits.iter().any(|x| x.sig == crate::heur::Sig::ZipTamperedHeaders),
+        "expected ZipTamperedHeaders on CD/LFH mismatch, got score {} ({:?})",
+        h.score,
+        h.hits
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_apk_dex_padded_script_and_dos_limits() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!("scour_hardened_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("empty.ndb"), "").unwrap();
+    let db_path = dir.join("empty.scdb");
+    crate::compile::compile(std::slice::from_ref(&dir), &db_path).unwrap();
+    let db = crate::db::Db::open(&db_path).unwrap();
+
+    // 1. Synthetic Android APK with binary UTF-16LE AndroidManifest.xml + classes.dex
+    let mut apk = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut apk));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let mut axml = vec![0x03, 0x00, 0x08, 0x00, 0, 0, 0, 0];
+        for s in ["android.permission.BIND_ACCESSIBILITY_SERVICE", "android.permission.READ_SMS", "android.permission.RECEIVE_BOOT_COMPLETED"] {
+            for b in s.as_bytes() {
+                axml.push(*b);
+                axml.push(0);
+            }
+            axml.extend_from_slice(&[0, 0]);
+        }
+        zw.start_file("AndroidManifest.xml", opts).unwrap();
+        zw.write_all(&axml).unwrap();
+        let mut dex = vec![0u8; 128];
+        dex[..8].copy_from_slice(b"dex\n035\0");
+        dex.extend_from_slice(b"Ldalvik/system/InMemoryDexClassLoader;\0Ljavax/crypto/Cipher;\0Ljava/net/HttpURLConnection;\0");
+        zw.start_file("classes.dex", opts).unwrap();
+        zw.write_all(&dex).unwrap();
+        zw.finish().unwrap();
+    }
+    let lim_heur = Limits { file_heuristics: crate::url::extract::Policy::Alert, ..Limits::default() };
+    let rep = Scanner::new(&db, &lim_heur).scan_report(&apk, true);
+    let h = rep.heuristics.expect("apk heuristics");
+    assert!(h.suspicious(), "expected APK suspicious, got score {}", h.score);
+    assert!(h.hits.iter().any(|x| x.sig == crate::heur::Sig::ApkDynamicLoader));
+    assert!(h.hits.iter().any(|x| x.sig == crate::heur::Sig::ApkSpywareRat));
+
+    // 2. 2.5 MiB comment-padded JS dropper (payload only in tail past 2 MiB!)
+    let mut padded_js = vec![b' '; (2 << 20) + (512 << 10)];
+    for chunk in padded_js.chunks_mut(64) {
+        chunk[0] = b'/';
+        chunk[1] = b'/';
+        chunk[63] = b'\n';
+    }
+    padded_js.extend_from_slice(b"\nvar w = WScript.CreateObject('WSc'+'ript.Sh'+'ell'); var s = 'a,b'.split(',').join(''); var c = s.charCodeAt(0);\n");
+    let rep = Scanner::new(&db, &lim_heur).scan_report(&padded_js, true);
+    assert!(rep.heuristics.as_ref().is_some_and(|h| h.suspicious()), "expected 2.5 MiB tail-padded JS dropper to be detected");
+
+    // 3. PowerShell AES + FromBase64String encrypted loader
+    let ps_aes = b"$a = New-Object Security.Cryptography.AesManaged; $d = $a.CreateDecryptor(); $b = [Convert]::FromBase64String($x); IEX ([Text.Encoding]::UTF8.GetString($d.TransformFinalBlock($b,0,$b.Length)))";
+    let rep = Scanner::new(&db, &lim_heur).scan_report(ps_aes, true);
+    assert!(rep.heuristics.as_ref().is_some_and(|h| h.suspicious()), "expected PS AES loader to be detected");
+
+    // 4. Decompression bomb exceeding max_file_size triggers MaxFileSize cleanly & fast
+    let mut gz_bomb = GzEncoder::new(Vec::new(), Compression::best());
+    let zeros = vec![0u8; 64 << 10];
+    for _ in 0..32 {
+        gz_bomb.write_all(&zeros).unwrap(); // 2 MiB uncompressed -> ~2 KiB gzip!
+    }
+    let gz_bytes = gz_bomb.finish().unwrap();
+    assert!(gz_bytes.len() < 8192);
+    let lim_bomb = Limits { max_file_size: 256 << 10, alert_exceeds_max: true, ..Limits::default() };
+    assert_eq!(
+        Scanner::new(&db, &lim_bomb).scan(&gz_bytes),
+        Some("Heuristics.Limits.Exceeded.MaxFileSize".into())
+    );
+
+    // 5. Clean-corpus FP regressions (from 207k /usr audit):
+    //    - binary blob with accidental `iex` + backticks must NOT hit ps-obfuscated-cradle
+    //    - release notes mentioning exec(), zlib.decompress(), b64decode() far apart must NOT hit py-obfuscated-exec
+    //    - bash TCP client using `exec 3<>/dev/tcp/...` without shell redirect must NOT hit unix-reverse-shell
+    let mut bin_blob = vec![0x01u8, 0x02, 0x03, 0x04, 0x80, 0x90, 0xff, 0x10].repeat(512);
+    bin_blob.extend_from_slice(b" iex a`b c`d e`f g`h i`j k`l m`n ");
+    let rep = Scanner::new(&db, &lim_heur).scan_report(&bin_blob, true);
+    assert!(!rep.heuristics.as_ref().is_some_and(|h| h.suspicious()), "binary blob must not trigger script heuristics");
+
+    let mut changelog = Vec::new();
+    changelog.extend_from_slice(b"What's New in Python 3.14\n- Fixed exec() scoping in gh-12345.\n");
+    changelog.resize(20_000, b' ');
+    changelog.extend_from_slice(b"\n- Fixed zlib.decompress() buffer sizing.\n");
+    changelog.resize(40_000, b' ');
+    changelog.extend_from_slice(b"\n- Improved base64.b64decode() speed.\n");
+    let rep = Scanner::new(&db, &lim_heur).scan_report(&changelog, true);
+    assert!(!rep.heuristics.as_ref().is_some_and(|h| h.suspicious()), "Python release notes must not trigger py-obfuscated-exec");
+
+    let wg_client = b"#!/bin/bash\nexec 3<>/dev/tcp/demo.wireguard.com/42912\nwg pubkey <<<\"$k\" >&3\nIFS=: read -r st pk port ip <&3\n";
+    let rep = Scanner::new(&db, &lim_heur).scan_report(wg_client, true);
+    assert!(!rep.heuristics.as_ref().is_some_and(|h| h.suspicious()), "plain /dev/tcp client must not trigger unix-reverse-shell");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

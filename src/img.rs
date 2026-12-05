@@ -3,7 +3,7 @@
 //! extraction (`RT_VERSION` for `VI:` offsets and `RT_ICON` for `.idb` / `IconGroup1` / `IconGroup2`).
 
 use image::imageops::FilterType;
-use image::{ImageDecoder, ImageReader, Limits as ImgLimits};
+use image::{ColorType, DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, Limits as ImgLimits};
 use std::io::Cursor;
 use std::sync::{Condvar, Mutex};
 
@@ -49,16 +49,25 @@ impl Drop for ImagePermit<'_> {
 /// Pipeline (matching ClamAV `libclamav_rust/src/fuzzy_hash.rs`):
 /// 1. Decode image (PNG, JPEG, GIF, BMP, TIFF, WebP) with strict DoS limits.
 /// 2. Convert to BT.601 grayscale (`0.299*R + 0.587*G + 0.114*B`).
-/// 3. Resize to 32x32 using Lanczos3 (`resize_exact(32, 32, FilterType::Lanczos3)`).
+/// 3. Resize to 32x32 using Lanczos3 (`resize_exact(32, 32, FilterType::Lanczos3)`); steps 2 and 3
+///    are done by `gray_resize_32`, bit-identical to `image`'s conversion and resize.
 /// 4. Compute 2D Type-II DCT on the 32x32 matrix.
 /// 5. Take the top-left 8x8 low-frequency block (64 coefficients) and threshold
 ///    each coefficient against the block's median (`val > median`).
 pub fn fuzzy_image_hash(data: &[u8]) -> Option<u64> {
-    fuzzy_image_hash_with_budget(data, None)
+    fuzzy_image_hash_with_budget(data, None, 0)
 }
 
-pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBudget>) -> Option<u64> {
+/// `max_pixels` (0 = no cap) skips images with more pixels before anything is decoded.
+/// Kept out of line so the hash's code does not depend on how the scan path is inlined.
+#[inline(never)]
+pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBudget>, max_pixels: u64) -> Option<u64> {
     let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format().ok()?;
+    let format = reader.format();
+    if format == Some(ImageFormat::Jpeg) && !jpeg_safe_for_zune(data) {
+        return None;
+    }
+    let is_tiff = format == Some(ImageFormat::Tiff);
     let mut limits = ImgLimits::default();
     limits.max_image_width = Some(MAX_IMG_DIM);
     limits.max_image_height = Some(MAX_IMG_DIM);
@@ -71,42 +80,37 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
     }
 
     let pixels = u64::from(w) * u64::from(h);
+    if max_pixels != 0 && pixels > max_pixels {
+        return None;
+    }
     let decoded_bytes = decoder.total_bytes();
     limits.reserve(decoded_bytes).ok()?;
-    decoder.set_limits(limits).ok()?;
+    let (color, original) = (decoder.color_type(), decoder.original_color_type());
+    let tiff = if is_tiff { direct_tiff(data, color, original, decoded_bytes, &limits) } else { None };
+    if tiff.is_none() {
+        decoder.set_limits(limits).ok()?;
+    }
     let _permit = budget.map(|b| b.acquire(decoded_bytes + 3 * pixels + (1 << 20)));
-    let img = image::DynamicImage::from_decoder(decoder).ok()?;
-    let gray = match img {
-        image::DynamicImage::ImageLuma8(gray) => gray,
-        other => {
-            let mut bytes = other.into_rgb8().into_raw();
-            // Compact RGB into the same allocation, retaining the exact BT.601 rounding.
-            for i in 0..pixels as usize {
-                let rgb = &bytes[i * 3..i * 3 + 3];
-                bytes[i] = (0.299f32 * rgb[0] as f32 + 0.587f32 * rgb[1] as f32 + 0.114f32 * rgb[2] as f32)
-                    .round().clamp(0.0, 255.0) as u8;
-            }
-            bytes.truncate(pixels as usize);
-            image::GrayImage::from_raw(w, h, bytes)?
+    let img = match tiff {
+        Some(tiff) => {
+            drop(decoder);
+            read_direct_tiff(tiff, color, original, w, h)?
         }
+        None => DynamicImage::from_decoder(decoder).ok()?,
     };
+    let mat = gray_resize_32(img, Kernels::detect())?.map(|row| row.map(f64::from));
 
-    // Resize to 32x32 with Lanczos3 (same as ClamAV / imagehash pHash)
-    let small = image::imageops::resize(&gray, 32, 32, FilterType::Lanczos3);
-    let mut mat = [[0.0f64; 32]; 32];
-    for y in 0..32 {
-        for x in 0..32 {
-            mat[y][x] = small.get_pixel(x as u32, y as u32)[0] as f64;
+    // DCT-II cosine table for N = 32 (only need k in 0..8 for the 8x8 low-freq block), built once
+    static COS_TAB: std::sync::OnceLock<[[f64; 32]; 8]> = std::sync::OnceLock::new();
+    let cos_tab = COS_TAB.get_or_init(|| {
+        let mut cos_tab = [[0.0f64; 32]; 8];
+        for k in 0..8 {
+            for n in 0..32 {
+                cos_tab[k][n] = (std::f64::consts::PI * (n as f64 + 0.5) * (k as f64) / 32.0).cos();
+            }
         }
-    }
-
-    // Precompute DCT-II cosine table for N = 32 (only need k in 0..8 for the 8x8 low-freq block)
-    let mut cos_tab = [[0.0f64; 32]; 8];
-    for k in 0..8 {
-        for n in 0..32 {
-            cos_tab[k][n] = (std::f64::consts::PI * (n as f64 + 0.5) * (k as f64) / 32.0).cos();
-        }
-    }
+        cos_tab
+    });
 
     // Row-wise 1D DCT-II (only columns 0..8 needed)
     let mut tmp = [[0.0f64; 8]; 32];
@@ -144,6 +148,461 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
         }
     }
     Some(hash)
+}
+
+/// Guard against an upstream panic in `zune-jpeg 0.5.15` (`upsample_hv_avx2` asserts
+/// `input.len() * 2 <= scratch_space.len()`, while `finish_progressive_decoding` and
+/// `finish_baseline_decoding` size `scratch_space` from `components[0].width_stride`).
+/// Rejects malformed JPEGs whose later components have larger or non-halving sampling
+/// factors than component 0, which cannot occur in valid YCbCr/RGB/CMYK JPEGs.
+fn jpeg_safe_for_zune(data: &[u8]) -> bool {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return true;
+    }
+    let mut i = 2usize;
+    while i + 1 < data.len() {
+        while i < data.len() && data[i] != 0xFF {
+            i += 1;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let m = data[i];
+        i += 1;
+        if m == 0x00 || m == 0x01 || m == 0xD8 || (0xD0..=0xD7).contains(&m) {
+            continue;
+        }
+        if m == 0xD9 || m == 0xDA {
+            break;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && seg_len >= 8 {
+            let nf = data[i + 7] as usize;
+            if nf == 0 || 8 + nf * 3 > seg_len {
+                return false;
+            }
+            let f0 = data[i + 9];
+            let (h0, v0) = (f0 >> 4, f0 & 0x0F);
+            if h0 == 0 || v0 == 0 {
+                return false;
+            }
+            for k in 1..nf {
+                let fk = data[i + 8 + k * 3 + 1];
+                let (hk, vk) = (fk >> 4, fk & 0x0F);
+                if hk == 0 || vk == 0 || hk > h0 || vk > v0 {
+                    return false;
+                }
+                if (hk != h0 && hk * 2 > h0) || (vk != v0 && vk * 2 > v0) {
+                    return false;
+                }
+            }
+        }
+        i += seg_len;
+    }
+    true
+}
+
+/// Decoded pixels and how one pixel becomes its gray value: what the hash computed before as
+/// `DynamicImage::into_rgb8` followed by BT.601 `(0.299 * R + 0.587 * G + 0.114 * B).round()`
+/// (a `Luma8` image was used as it is). Read one row at a time, so no RGB or gray copy of the
+/// whole image is made.
+enum GraySrc<'a> {
+    L8(&'a [u8]),
+    Rgb8(&'a [u8]),
+    /// `into_rgb8` drops alpha.
+    Rgba8(&'a [u8]),
+    /// `into_rgb8` maps each 16-bit sample to `(c + 128) / 257`.
+    Rgb16(&'a [u16]),
+    Rgba16(&'a [u16]),
+    /// Luma with or without alpha: gray value per luma value from [`luma8_gray`] / [`luma16_gray`].
+    Lut8 { px: &'a [u8], channels: usize, lut: &'static [u8; 256] },
+    Lut16 { px: &'a [u16], channels: usize, lut: &'static [u8; 65536] },
+}
+
+/// Gray value of each 8-bit luma value of a `LumaA8` image, taken from `image`'s own
+/// `into_rgb8` (which drops alpha and converts luma through `f32`) so it cannot drift from it.
+fn luma8_gray() -> &'static [u8; 256] {
+    static LUT: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let src = ImageBuffer::from_fn(256, 1, |x, _| image::LumaA([x as u8, u8::MAX]));
+        let rgb = DynamicImage::ImageLumaA8(src).into_rgb8().into_raw();
+        std::array::from_fn(|i| bt601(f32::from(rgb[i * 3]), f32::from(rgb[i * 3 + 1]), f32::from(rgb[i * 3 + 2])) as u8)
+    })
+}
+
+/// [`luma8_gray`] for 16-bit luma: `Luma16`, and `LumaA16`, whose alpha `into_rgb8` drops.
+fn luma16_gray() -> &'static [u8; 65536] {
+    static LUT: std::sync::OnceLock<Box<[u8; 65536]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let src = ImageBuffer::from_fn(256, 256, |x, y| image::Luma([(y * 256 + x) as u16]));
+        let rgb = DynamicImage::ImageLuma16(src).into_rgb8().into_raw();
+        let mut lut = Box::new([0u8; 65536]);
+        for (v, p) in lut.iter_mut().zip(rgb.chunks_exact(3)) {
+            *v = bt601(f32::from(p[0]), f32::from(p[1]), f32::from(p[2])) as u8;
+        }
+        lut
+    })
+}
+
+/// `x.round()` (half away from zero) for `0 <= x < 2^23`, without a libm call: adding and
+/// subtracting 2^23 rounds to the nearest integer with ties to even (exact in this range, which
+/// also makes `x - r` exact), and a tie that went down to the even neighbour is moved up.
+#[inline(always)]
+fn round_nonneg(x: f32) -> f32 {
+    const TWO23: f32 = 8_388_608.0;
+    let r = (x + TWO23) - TWO23;
+    r + if x - r == 0.5 { 1.0 } else { 0.0 }
+}
+
+/// BT.601 gray value of 8-bit R, G, B (given as `f32`): the same products and sums in the same
+/// order as before, then `round().clamp(0.0, 255.0)` (the sum is never negative).
+#[inline(always)]
+fn bt601(r: f32, g: f32, b: f32) -> f32 {
+    round_nonneg(0.299f32 * r + 0.587f32 * g + 0.114f32 * b).min(255.0)
+}
+
+/// `image`'s `FromPrimitive<u16> for u8`, as used by `into_rgb8` for 16-bit RGB(A).
+#[inline(always)]
+fn u16_to_u8(c: u16) -> f32 {
+    ((u32::from(c) + 128) / 257) as f32
+}
+
+/// Gray values (as `f32`) of source row `y`.
+#[inline(always)]
+fn gray_row_impl(src: &GraySrc<'_>, y: usize, out: &mut [f32]) {
+    let w = out.len();
+    match *src {
+        GraySrc::L8(px) => {
+            for (o, &v) in out.iter_mut().zip(&px[y * w..(y + 1) * w]) {
+                *o = f32::from(v);
+            }
+        }
+        GraySrc::Rgb8(px) => {
+            for (o, p) in out.iter_mut().zip(px[y * w * 3..(y + 1) * w * 3].chunks_exact(3)) {
+                *o = bt601(f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
+            }
+        }
+        GraySrc::Rgba8(px) => {
+            for (o, p) in out.iter_mut().zip(px[y * w * 4..(y + 1) * w * 4].chunks_exact(4)) {
+                *o = bt601(f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
+            }
+        }
+        GraySrc::Rgb16(px) => {
+            for (o, p) in out.iter_mut().zip(px[y * w * 3..(y + 1) * w * 3].chunks_exact(3)) {
+                *o = bt601(u16_to_u8(p[0]), u16_to_u8(p[1]), u16_to_u8(p[2]));
+            }
+        }
+        GraySrc::Rgba16(px) => {
+            for (o, p) in out.iter_mut().zip(px[y * w * 4..(y + 1) * w * 4].chunks_exact(4)) {
+                *o = bt601(u16_to_u8(p[0]), u16_to_u8(p[1]), u16_to_u8(p[2]));
+            }
+        }
+        GraySrc::Lut8 { px, channels, lut } => {
+            for (o, p) in out.iter_mut().zip(px[y * w * channels..(y + 1) * w * channels].chunks_exact(channels)) {
+                *o = f32::from(lut[usize::from(p[0])]);
+            }
+        }
+        GraySrc::Lut16 { px, channels, lut } => {
+            for (o, p) in out.iter_mut().zip(px[y * w * channels..(y + 1) * w * channels].chunks_exact(channels)) {
+                *o = f32::from(lut[usize::from(p[0])]);
+            }
+        }
+    }
+}
+
+/// `acc[i] += src[i] * w`: one multiply and one add per element, in this order, as in `image`'s
+/// resampling loops (`t += pixel * weight`). Elements are independent, so vectorising across
+/// them does not change any result (no fused multiply-add: Rust never contracts, and no
+/// variant below enables FMA).
+#[inline(always)]
+fn axpy_impl(acc: &mut [f32], src: &[f32], w: f32) {
+    for (a, &s) in acc.iter_mut().zip(src) {
+        *a += s * w;
+    }
+}
+
+/// The two hot loops, compiled once per instruction set level from the same source. Each
+/// variant is a separate out-of-line function called through a pointer, so its code does not
+/// depend on where or how the hash is called. The variants differ only in vector width and
+/// instruction selection; every element gets the same IEEE single-precision operations.
+#[derive(Clone, Copy)]
+struct Kernels {
+    gray_row: fn(&GraySrc<'_>, usize, &mut [f32]),
+    axpy: fn(&mut [f32], &[f32], f32),
+}
+
+#[inline(never)]
+fn gray_row_base(src: &GraySrc<'_>, y: usize, out: &mut [f32]) {
+    gray_row_impl(src, y, out)
+}
+
+#[inline(never)]
+fn axpy_base(acc: &mut [f32], src: &[f32], w: f32) {
+    axpy_impl(acc, src, w)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{axpy_impl, gray_row_impl, GraySrc};
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn gray_row_avx2(src: &GraySrc<'_>, y: usize, out: &mut [f32]) {
+        gray_row_impl(src, y, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn axpy_avx2(acc: &mut [f32], src: &[f32], w: f32) {
+        axpy_impl(acc, src, w)
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn gray_row_sse41(src: &GraySrc<'_>, y: usize, out: &mut [f32]) {
+        gray_row_impl(src, y, out)
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn axpy_sse41(acc: &mut [f32], src: &[f32], w: f32) {
+        axpy_impl(acc, src, w)
+    }
+}
+
+impl Kernels {
+    fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: each variant is selected only on a CPU with the features it was built for.
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return Self { gray_row: |s, y, o| unsafe { x86::gray_row_avx2(s, y, o) }, axpy: |a, s, w| unsafe { x86::axpy_avx2(a, s, w) } };
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                return Self { gray_row: |s, y, o| unsafe { x86::gray_row_sse41(s, y, o) }, axpy: |a, s, w| unsafe { x86::axpy_sse41(a, s, w) } };
+            }
+        }
+        Self { gray_row: gray_row_base, axpy: axpy_base }
+    }
+}
+
+/// Window and normalised weights of each of the 32 outputs of a Lanczos3 resampling of `len`
+/// inputs. Adapted from `image` 0.25 `imageops::sample` (`lanczos3_kernel`, and the window and
+/// weight computation of `vertical_sample` / `horizontal_sample`; MIT/Apache-2.0), with the same
+/// `f32` operations in the same order.
+struct Taps {
+    left: [usize; 32],
+    /// Weights of output `o` are `weights[start[o]..start[o + 1]]`, for inputs `left[o]..`.
+    start: [usize; 33],
+    weights: Vec<f32>,
+}
+
+impl Taps {
+    fn new(len: usize) -> Self {
+        fn sinc(t: f32) -> f32 {
+            let a = t * std::f32::consts::PI;
+            if t == 0.0 { 1.0 } else { a.sin() / a }
+        }
+        fn lanczos3(x: f32) -> f32 {
+            if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+        }
+        let (mut left, mut start, mut weights) = ([0usize; 32], [0usize; 33], Vec::new());
+        let ratio = len as f32 / 32.0;
+        let sratio = if ratio < 1.0 { 1.0 } else { ratio };
+        let src_support = 3.0 * sratio;
+        let last = len as i64 - 1;
+        for o in 0..32 {
+            let input = (o as f32 + 0.5) * ratio;
+            let l = ((input - src_support).floor() as i64).clamp(0, last);
+            let r = ((input + src_support).ceil() as i64).clamp(l + 1, last + 1);
+            let input = input - 0.5;
+            let mut sum = 0.0;
+            for i in l..r {
+                let w = lanczos3((i as f32 - input) / sratio);
+                weights.push(w);
+                sum += w;
+            }
+            for w in &mut weights[start[o]..] {
+                *w /= sum;
+            }
+            left[o] = l as usize;
+            start[o + 1] = weights.len();
+        }
+        Self { left, start, weights }
+    }
+
+    /// Weight of input `i` for output `o`, if `i` is in that output's window.
+    fn weight(&self, o: usize, i: usize) -> Option<f32> {
+        i.checked_sub(self.left[o]).and_then(|k| self.weights[self.start[o]..self.start[o + 1]].get(k).copied())
+    }
+}
+
+/// Gray 32x32 thumbnail, bit for bit what the hash computed before as BT.601 gray conversion
+/// (see [`GraySrc`]) followed by `image::imageops::resize(&gray, 32, 32, FilterType::Lanczos3)`:
+/// a vertical pass into `f32` rows, a horizontal pass, then `clamp(0, 255)` and rounding.
+/// Every output value gets the same `f32` operations in the same order as in `image`; only
+/// the loop order differs (each source row is converted once and added to every output row
+/// whose window contains it, in increasing row order, so each sum still runs over its inputs in
+/// increasing order), and independent values are computed side by side.
+#[inline(never)]
+fn gray_resize_32(img: DynamicImage, k: Kernels) -> Option<[[u8; 32]; 32]> {
+    // Float images (TIFF only) still go through `into_rgb8`.
+    let img = match img {
+        DynamicImage::ImageLuma8(_)
+        | DynamicImage::ImageLumaA8(_)
+        | DynamicImage::ImageRgb8(_)
+        | DynamicImage::ImageRgba8(_)
+        | DynamicImage::ImageLuma16(_)
+        | DynamicImage::ImageLumaA16(_)
+        | DynamicImage::ImageRgb16(_)
+        | DynamicImage::ImageRgba16(_) => img,
+        other => DynamicImage::ImageRgb8(other.into_rgb8()),
+    };
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let src = match &img {
+        DynamicImage::ImageLuma8(b) => GraySrc::L8(b.as_raw()),
+        DynamicImage::ImageLumaA8(b) => GraySrc::Lut8 { px: b.as_raw(), channels: 2, lut: luma8_gray() },
+        DynamicImage::ImageRgb8(b) => GraySrc::Rgb8(b.as_raw()),
+        DynamicImage::ImageRgba8(b) => GraySrc::Rgba8(b.as_raw()),
+        DynamicImage::ImageLuma16(b) => GraySrc::Lut16 { px: b.as_raw(), channels: 1, lut: luma16_gray() },
+        DynamicImage::ImageLumaA16(b) => GraySrc::Lut16 { px: b.as_raw(), channels: 2, lut: luma16_gray() },
+        DynamicImage::ImageRgb16(b) => GraySrc::Rgb16(b.as_raw()),
+        DynamicImage::ImageRgba16(b) => GraySrc::Rgba16(b.as_raw()),
+        _ => return None,
+    };
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut out = [[0u8; 32]; 32];
+    let mut row = vec![0f32; w];
+    if (w, h) == (32, 32) {
+        // `resize` returns a copy of an image that already has the target size.
+        for (y, o) in out.iter_mut().enumerate() {
+            (k.gray_row)(&src, y, &mut row);
+            for (o, &v) in o.iter_mut().zip(&row) {
+                *o = v as u8;
+            }
+        }
+        return Some(out);
+    }
+
+    // Vertical pass: `rows[o]` accumulates output row `o` (starting from 0.0 like `image`).
+    let vt = Taps::new(h);
+    let mut rows = vec![0f32; 32 * w];
+    for y in 0..h {
+        if !(0..32).any(|o| vt.weight(o, y).is_some()) {
+            continue;
+        }
+        (k.gray_row)(&src, y, &mut row);
+        for (o, acc) in rows.chunks_exact_mut(w).enumerate() {
+            if let Some(wt) = vt.weight(o, y) {
+                (k.axpy)(acc, &row, wt);
+            }
+        }
+    }
+    drop(row);
+    drop(img);
+
+    // Horizontal pass over the transposed rows, so the 32 values of one column are adjacent.
+    let mut cols = vec![0f32; 32 * w];
+    for (o, acc) in rows.chunks_exact(w).enumerate() {
+        for (x, &v) in acc.iter().enumerate() {
+            cols[x * 32 + o] = v;
+        }
+    }
+    drop(rows);
+    let ht = if w == h { vt } else { Taps::new(w) };
+    for ox in 0..32 {
+        let mut t = [0f32; 32];
+        let ws = &ht.weights[ht.start[ox]..ht.start[ox + 1]];
+        for (i, &wt) in ws.iter().enumerate() {
+            let x = ht.left[ox] + i;
+            (k.axpy)(&mut t, &cols[x * 32..x * 32 + 32], wt);
+        }
+        // `image`: `FloatNearest(clamp(t, 0.0, 255.0))` cast to `u8`, i.e. `t.round()`.
+        for (o, &v) in out.iter_mut().zip(&t) {
+            o[ox] = round_nonneg(v.clamp(0.0, 255.0)) as u8;
+        }
+    }
+    Some(out)
+}
+
+type TiffDecoder<'a> = tiff::decoder::Decoder<Cursor<&'a [u8]>>;
+
+/// `image` decodes a TIFF into a buffer of its own and then copies or converts it into the
+/// output, so a TIFF needed about twice the memory of the other formats and failed
+/// `MAX_IMG_ALLOC` at half their size (no hash for a 4000x3000 RGB TIFF). For interleaved TIFFs
+/// that `image` copies verbatim (8/16-bit gray, gray+alpha, RGB, RGBA, 32-bit float RGB/RGBA) or
+/// converts from CMYK, decode with the same `tiff` routine into one buffer that becomes the
+/// output, under the limits the other formats get: that buffer counts against `MAX_IMG_ALLOC`
+/// and the rest goes to the decoder's working buffers. Bilevel and planar TIFFs keep the `image`
+/// path (`None`).
+fn direct_tiff<'a>(data: &'a [u8], color: ColorType, original: ExtendedColorType, out_bytes: u64, limits: &ImgLimits) -> Option<TiffDecoder<'a>> {
+    let cmyk = matches!(original, ExtendedColorType::Cmyk8 | ExtendedColorType::Cmyk16);
+    if !cmyk && ExtendedColorType::from(color) != original {
+        return None;
+    }
+    let mut dec = tiff::decoder::Decoder::new(Cursor::new(data)).ok()?;
+    let layout = dec.image_buffer_layout().ok()?;
+    if layout.planes != 1 {
+        return None;
+    }
+    // `out_bytes` is already reserved; CMYK needs a fourth sample per pixel on top.
+    let extra = (layout.complete_len as u64).checked_sub(out_bytes)?;
+    let spare = usize::try_from(limits.max_alloc?.checked_sub(extra)?).ok()?;
+    let mut tiff_limits = tiff::decoder::Limits::default();
+    tiff_limits.decoding_buffer_size = layout.complete_len;
+    tiff_limits.intermediate_buffer_size = spare;
+    tiff_limits.ifd_value_size = spare;
+    Some(dec.with_limits(tiff_limits))
+}
+
+fn read_direct_tiff(mut dec: TiffDecoder<'_>, color: ColorType, original: ExtendedColorType, w: u32, h: u32) -> Option<DynamicImage> {
+    use tiff::decoder::DecodingResult as R;
+    let mut buf = R::U8(Vec::new());
+    dec.read_image_to_buffer(&mut buf).ok()?;
+    Some(match (original, color, buf) {
+        // CMYK to RGB in place, with `image`'s float formula and truncation.
+        (ExtendedColorType::Cmyk8, ColorType::Rgb8, R::U8(mut v)) => {
+            for i in 0..v.len() / 4 {
+                let [c, m, y, k]: [f32; 4] = std::array::from_fn(|j| f32::from(v[i * 4 + j]));
+                let kf = 1. - k / 255.;
+                v[i * 3] = ((255. - c) * kf) as u8;
+                v[i * 3 + 1] = ((255. - m) * kf) as u8;
+                v[i * 3 + 2] = ((255. - y) * kf) as u8;
+            }
+            v.truncate(v.len() / 4 * 3);
+            DynamicImage::ImageRgb8(ImageBuffer::from_raw(w, h, v)?)
+        }
+        (ExtendedColorType::Cmyk16, ColorType::Rgb16, R::U16(mut v)) => {
+            for i in 0..v.len() / 4 {
+                let [c, m, y, k]: [f32; 4] = std::array::from_fn(|j| f32::from(v[i * 4 + j]));
+                let kf = 1. - k / 65535.;
+                v[i * 3] = ((65535. - c) * kf) as u16;
+                v[i * 3 + 1] = ((65535. - m) * kf) as u16;
+                v[i * 3 + 2] = ((65535. - y) * kf) as u16;
+            }
+            v.truncate(v.len() / 4 * 3);
+            DynamicImage::ImageRgb16(ImageBuffer::from_raw(w, h, v)?)
+        }
+        (ExtendedColorType::Cmyk8 | ExtendedColorType::Cmyk16, _, _) => return None,
+        (_, ColorType::L8, R::U8(v)) => DynamicImage::ImageLuma8(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::La8, R::U8(v)) => DynamicImage::ImageLumaA8(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::Rgb8, R::U8(v)) => DynamicImage::ImageRgb8(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::Rgba8, R::U8(v)) => DynamicImage::ImageRgba8(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::L16, R::U16(v)) => DynamicImage::ImageLuma16(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::La16, R::U16(v)) => DynamicImage::ImageLumaA16(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::Rgb16, R::U16(v)) => DynamicImage::ImageRgb16(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::Rgba16, R::U16(v)) => DynamicImage::ImageRgba16(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::Rgb32F, R::F32(v)) => DynamicImage::ImageRgb32F(ImageBuffer::from_raw(w, h, v)?),
+        (_, ColorType::Rgba32F, R::F32(v)) => DynamicImage::ImageRgba32F(ImageBuffer::from_raw(w, h, v)?),
+        _ => return None,
+    })
 }
 
 // ---------- PE .rsrc Resource Parsing (RT_VERSION for VI: & RT_ICON for .idb) ----------

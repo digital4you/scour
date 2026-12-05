@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: scour File-Upload Security & Malware Scanning API
-  version: 0.2.1
+  version: 0.3.0
   description: |
     Fast, low-memory, Linux Landlock-sandboxed HTTP/1.1 API for scanning uploaded files
     against ClamAV® signatures, YARA rules, threat-intel hash feeds, and deep content-policy signals.
@@ -130,6 +130,9 @@ components:
           description: 64-char hex BLAKE3 digest of scanned payload
         cached:
           type: boolean
+        delta_scan:
+          type: boolean
+          description: Present (true) only when the result was clean under the previous signature database and was answered by a scan with the delta database alone (`scour serve --delta-cache`)
         scan_ms:
           type: number
           format: float
@@ -183,6 +186,12 @@ components:
           type: integer
         cache_misses:
           type: integer
+        cache_delta_hits:
+          type: integer
+          description: Only with `delta_cache` on. Cached clean results answered by a delta scan after a reload
+        delta_loaded:
+          type: boolean
+          description: Only with `delta_cache` on. Whether a delta database from the previous database is loaded
         memstats:
           type: string
 

@@ -15,6 +15,7 @@ use crate::db::Db;
 use crate::engine::{AttachmentFinding, Limits, ScanReport, Scanner};
 use crate::http::HttpConn;
 use crate::sandbox::{self, SandboxMode};
+use crate::url::extract::Policy;
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use std::fs::File;
@@ -64,6 +65,15 @@ fn install_signals_and_harden() {
 
 pub struct Config {
     pub db_path: PathBuf,
+    pub url_db_path: Option<PathBuf>,
+    /// What URLs found in scanned files do while a URL database is loaded.
+    pub url_policy: Policy,
+    /// What suspicious URLs (heuristic score at or above the threshold) do; independent of
+    /// `url_policy`, which must not be off for URLs to be taken at all.
+    pub url_heuristics: Policy,
+    pub sim_db_path: Option<PathBuf>,
+    /// Similarity matches (policy and thresholds) while a similarity database is loaded.
+    pub sim: crate::sim::MatchOptions,
     pub http: Option<String>,
     pub http_socket: Option<PathBuf>,
     pub socket_mode: Option<u32>,
@@ -80,13 +90,29 @@ pub struct Config {
     pub check_interval: Duration,
     pub read_timeout: Duration,
     pub cache_size: usize,
+    /// Keep clean all-match results across a reload that comes with a delta database
+    /// (`DB.delta`) and answer them by a scan with the delta alone.
+    pub delta_cache: bool,
+}
+
+/// How a scan result was obtained.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Served {
+    Scan,
+    Cache,
+    /// A scan with the delta database of a result that was clean under the previous database.
+    Delta,
 }
 
 pub(crate) struct Shared {
     pub spill: SpillBudget,
     image_budget: crate::img::ImageBudget,
     pub cfg: Config,
-    pub db: RwLock<(u64, Arc<Db>)>,
+    /// Generation, database, and the delta database from the previous generation's (with
+    /// `delta_cache`; the `CachedResult::Revalidate` entries of this generation need it).
+    pub db: RwLock<(u64, Arc<Db>, Option<Arc<Db>>)>,
+    pub url_db: crate::url::UrlDbSlot,
+    pub sim_db: crate::sim::SimDbSlot,
     pub cache: ResultCache,
     pub shutdown: AtomicBool,
     pub scans: AtomicU64,
@@ -149,6 +175,12 @@ fn log(msg: &str) {
     eprintln!("scour: {msg}");
 }
 
+fn log_hash_policy(db: &Db, limits: &Limits) {
+    if limits.skip_unsized_hashes {
+        log(&format!("skip_unsized_hashes: {} hash signatures without a file size disabled", db.unsized_hash_sigs()));
+    }
+}
+
 pub(crate) fn db_version(db: &Db) -> (String, String) {
     let mut best = ("0".to_string(), String::new());
     for line in db.meta().lines() {
@@ -162,26 +194,58 @@ pub(crate) fn db_version(db: &Db) -> (String, String) {
 
 impl Shared {
     pub(crate) fn current(&self) -> (u64, Arc<Db>) {
-        self.db.read().unwrap().clone()
+        let g = self.db.read().unwrap();
+        (g.0, g.1.clone())
     }
 
     pub(crate) fn reload(&self, force: bool) -> Result<bool> {
         let md = std::fs::metadata(&self.cfg.db_path)?;
         let id = crate::db::metadata_file_id(&md);
-        if !force && self.current().1.file_id == id {
+        let (_, old) = self.current();
+        if !force && old.file_id == id {
             return Ok(false);
         }
         let t = Instant::now();
         let new = Arc::new(Db::open(&self.cfg.db_path)?);
         let (v, _) = db_version(&new);
-        {
+        let delta = if self.cfg.delta_cache { self.open_delta(&old, &new) } else { None };
+        let kept = {
             let mut g = self.db.write().unwrap();
             let next_gen = g.0 + 1;
-            *g = (next_gen, new);
-        }
-        self.cache.clear();
+            // the delta leads from `old`: only if no other reload came in between
+            let delta = delta.filter(|_| Arc::ptr_eq(&g.1, &old));
+            let kept = match &delta {
+                Some(_) => Some(self.cache.carry_clean(g.0, next_gen)),
+                None => {
+                    self.cache.clear();
+                    None
+                }
+            };
+            *g = (next_gen, new, delta);
+            kept
+        };
         log(&format!("database reloaded (version {v}) in {:?}", t.elapsed()));
+        if let Some(n) = kept {
+            log(&format!("delta cache: {n} clean all-match results kept, answered by scans with the delta database"));
+        }
+        log_hash_policy(&self.current().1, &self.cfg.limits);
         Ok(true)
+    }
+
+    /// The delta database `DB.delta` from `old` to `new`, if there is a valid one.
+    fn open_delta(&self, old: &Db, new: &Db) -> Option<Arc<Db>> {
+        let path = crate::delta::delta_path(&self.cfg.db_path);
+        if !path.exists() {
+            log(&format!("delta cache: no delta database {}; result cache cleared", path.display()));
+            return None;
+        }
+        match Db::open_delta(&path, old, new) {
+            Ok(d) => Some(Arc::new(d)),
+            Err(e) => {
+                log(&format!("delta cache: {} not used ({e:#}); result cache cleared", path.display()));
+                None
+            }
+        }
     }
 
     fn cleanup_sockets(&self) {
@@ -437,37 +501,61 @@ pub fn tempfile(dir: &Path) -> Result<File> {
     bail!("could not create temp file")
 }
 
-pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, limits: &Limits, attachment_details: bool) -> (ScanReport, String, bool, Vec<AttachmentFinding>) {
-    let (db_gen, db) = sh.current();
+pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, limits: &Limits, attachment_details: bool, url_policy: Policy, sim: crate::sim::MatchOptions) -> (ScanReport, String, Served, Vec<AttachmentFinding>) {
+    let (db_gen, db, delta) = sh.db.read().unwrap().clone();
+    let url_db = if url_policy == Policy::Off { None } else { sh.url_db.current() };
+    let sim_db = if sim.policy == Policy::Off { None } else { sh.sim_db.current() };
+    // URL and similarity settings in one cache key (load ids stay far below 2^24).
+    let url_key = url_db.as_ref().map_or(0, |d| d.load_id << 2 | url_policy as u64) ^ sim_db.as_ref().map_or(0, |d| sim.key(d.load_id) << 26);
     // Numeric scan limits are immutable for the lifetime of this daemon/cache.
-    let policy = limits.alert_encrypted as u8
-        | (limits.alert_macros as u8) << 1 | (limits.alert_pdf_js as u8) << 2
-        | (limits.alert_svg_script as u8) << 3 | (limits.alert_polyglot as u8) << 4
-        | (limits.alert_lnk as u8) << 5 | (limits.alert_exceeds_max as u8) << 6;
+    let policy = limits.alert_encrypted as u16
+        | (limits.alert_macros as u16) << 1 | (limits.alert_pdf_js as u16) << 2
+        | (limits.alert_svg_script as u16) << 3 | (limits.alert_polyglot as u16) << 4
+        | (limits.alert_lnk as u16) << 5 | (limits.alert_exceeds_max as u16) << 6
+        | (limits.phishing as u16) << 7 | (limits.phishing_opts.ssl as u16) << 9 | (limits.phishing_opts.cloak as u16) << 10
+        | (limits.file_heuristics as u16) << 11;
     let h = ResultCache::hash_data(slice);
     let hex_hash = crate::cvd::hex(&h);
-    let detailed_mail = attachment_details && crate::filetype::detect(slice) == crate::filetype::Kind::Mail;
+    let detailed_mail = attachment_details && crate::filetype::detect_with(slice, db.file_types()) == crate::filetype::Kind::Mail;
     let cacheable = sh.cache.is_enabled() && !detailed_mail;
+    let mut served = Served::Scan;
     if cacheable {
-        if let Some(CachedResult::Report(rep)) = sh.cache.get_for_policy(db_gen, allmatch, policy, slice.len() as u64, h) {
-            sh.scans.fetch_add(1, Ordering::Relaxed);
-            if !rep.matches.is_empty() {
-                sh.found.fetch_add(1, Ordering::Relaxed);
+        match sh.cache.get_for_policy(db_gen, allmatch, policy, url_key, slice.len() as u64, h) {
+            Some(CachedResult::Report(rep)) => {
+                sh.scans.fetch_add(1, Ordering::Relaxed);
+                if !rep.matches.is_empty() {
+                    sh.found.fetch_add(1, Ordering::Relaxed);
+                }
+                return (rep, hex_hash, Served::Cache, Vec::new());
             }
-            return (rep, hex_hash, true, Vec::new());
+            // clean under the previous database: the signatures the update added decide
+            Some(CachedResult::Revalidate) if delta.is_some() => served = Served::Delta,
+            _ => {}
         }
     }
-    let mut scanner = Scanner::new(&db, limits);
+    let scan_db = if served == Served::Delta { delta.as_deref().unwrap_or(&db) } else { &db };
+    let mut scanner = Scanner::new(scan_db, limits);
     scanner.image_budget = Some(&sh.image_budget);
-    let (rep, findings) = if detailed_mail { scanner.scan_email_report(slice) } else { (scanner.scan_report(slice, allmatch), Vec::new()) };
+    if let Some(u) = url_db.as_deref() {
+        scanner.check_urls(u, url_policy);
+        scanner.set_url_heuristics(sh.cfg.url_heuristics);
+    }
+    if let Some(s) = sim_db.as_deref() {
+        scanner.check_similarity(s, sim);
+    }
+    let (mut rep, findings) = if detailed_mail { scanner.scan_email_report(slice) } else { (scanner.scan_report(slice, allmatch), Vec::new()) };
+    if let Some(r) = scanner.take_sim_report() {
+        crate::sim::apply_alerts(&r, &mut rep.matches, allmatch || detailed_mail);
+        rep.similarity = Some(r);
+    }
     sh.scans.fetch_add(1, Ordering::Relaxed);
     if !rep.matches.is_empty() {
         sh.found.fetch_add(1, Ordering::Relaxed);
     }
     if cacheable {
-        sh.cache.insert_for_policy(db_gen, allmatch, policy, slice.len() as u64, h, CachedResult::Report(rep.clone()));
+        sh.cache.insert_for_policy(db_gen, allmatch, policy, url_key, slice.len() as u64, h, CachedResult::Report(rep.clone()));
     }
-    (rep, hex_hash, false, findings)
+    (rep, hex_hash, served, findings)
 }
 
 fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
@@ -479,7 +567,20 @@ fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
         }
         return Vec::new();
     }
-    scan_slice_with_limits(sh, data.as_slice(), allmatch, &sh.cfg.limits, false).0.matches
+    // clamd replies carry only a verdict: URLs are checked only when findings alert.
+    let url_policy = match (sh.cfg.url_policy, sh.cfg.url_heuristics) {
+        (Policy::Alert, _) => Policy::Alert,
+        (Policy::Report, Policy::Alert) => Policy::Report,
+        _ => Policy::Off,
+    };
+    // Likewise similarity matches: only when they alert.
+    let sim = crate::sim::MatchOptions { policy: if sh.cfg.sim.policy == Policy::Alert { Policy::Alert } else { Policy::Off }, ..sh.cfg.sim };
+    // And the file heuristics.
+    let mut limits = sh.cfg.limits.clone();
+    if limits.file_heuristics != Policy::Alert {
+        limits.file_heuristics = Policy::Off;
+    }
+    scan_slice_with_limits(sh, data.as_slice(), allmatch, &limits, false, url_policy, sim).0.matches
 }
 
 /// Read one clamd-compat command without read-ahead buffering so `FILDES` SCM_RIGHTS
@@ -638,6 +739,22 @@ fn handle_clamd(mut stream: ClamdConn, sh: &Shared) -> Result<()> {
     }
 }
 
+/// Reload the URL database on its own; a failure keeps the previous one in service.
+fn reload_url_db(sh: &Shared, force: bool) {
+    let t = Instant::now();
+    match sh.url_db.reload(force) {
+        Ok(true) => log(&format!("URL database reloaded ({}) in {:?}", sh.url_db.summary(), t.elapsed())),
+        Ok(false) => {}
+        Err(e) => log(&format!("URL database reload failed, keeping the previous one: {e:#}")),
+    }
+    let t = Instant::now();
+    match sh.sim_db.reload(force) {
+        Ok(true) => log(&format!("similarity database reloaded ({}) in {:?}", sh.sim_db.describe(&sh.cfg.sim), t.elapsed())),
+        Ok(false) => {}
+        Err(e) => log(&format!("similarity database reload failed, keeping the previous one: {e:#}")),
+    }
+}
+
 #[cfg(unix)]
 fn bind_unix_socket(p: &Path, mode: Option<u32>, label: &str) -> Result<UnixListener> {
     if p.exists() {
@@ -661,6 +778,55 @@ pub fn serve(cfg: Config) -> Result<()> {
     let db = Arc::new(Db::open(&cfg.db_path)?);
     let (v, d) = db_version(&db);
     log(&format!("database {} loaded (version {v}, {d}); cache={} entries", cfg.db_path.display(), cfg.cache_size));
+    if cfg.delta_cache {
+        log(&format!("delta cache: on (clean all-match results survive a reload with a valid {})", crate::delta::delta_path(&cfg.db_path).display()));
+    }
+    log_hash_policy(&db, &cfg.limits);
+    log(&match (cfg.limits.phishing, db.phish().map(|p| p.counts())) {
+        (Policy::Off, _) => "phishing link check of mail: off".to_string(),
+        (_, None) => "phishing link check of mail: no protected domains in the database (.pdb)".to_string(),
+        (pol, Some((protected, allowed))) => format!(
+            "phishing link check of mail: {} ({protected} protected domain entries, {allowed} allowed links; ssl={}, cloak={})",
+            pol.name(), cfg.limits.phishing_opts.ssl, cfg.limits.phishing_opts.cloak
+        ),
+    });
+    let url_db = crate::url::UrlDbSlot::open(cfg.url_db_path.clone())?;
+    // With the policy off the database is not even loaded.
+    let sim_db = crate::sim::SimDbSlot::open(cfg.sim_db_path.clone().filter(|_| cfg.sim.policy != Policy::Off))?;
+    if let Some(p) = &cfg.sim_db_path {
+        if cfg.sim.policy != Policy::Off {
+            log(&format!("similarity database {} loaded ({})", p.display(), sim_db.describe(&cfg.sim)));
+        }
+        log(&format!("similarity matches of scanned files: {} ({})", cfg.sim.policy.name(), match cfg.sim.policy {
+            Policy::Off => "not checked, database not loaded",
+            Policy::Report => "in /scan JSON, verdict unchanged; clamd unaffected",
+            Policy::Alert => "count as detections, also over clamd",
+        }));
+    }
+    if let Some(p) = &cfg.url_db_path {
+        log(&format!("URL database {} loaded ({})", p.display(), url_db.summary()));
+        log(&match cfg.url_policy {
+            Policy::Off => "URL checks of scanned files: off (url_policy)".to_string(),
+            Policy::Report => "URL checks of scanned files: report (listed URLs in /scan JSON, verdict unchanged unless alert_url=1 or policy=strict; clamd unaffected)".to_string(),
+            Policy::Alert => "URL checks of scanned files: alert (listed URLs count as detections, also over clamd)".to_string(),
+        });
+        if cfg.url_policy != Policy::Off {
+            log(&match cfg.url_heuristics {
+                Policy::Off => "URL heuristics for scanned files: off (url_heuristics)".to_string(),
+                Policy::Report => format!("URL heuristics for scanned files: report (suspicious URLs, score >= {}, in /scan JSON; never a detection)", crate::url::heur::THRESHOLD),
+                Policy::Alert => format!("URL heuristics for scanned files: alert (suspicious URLs, score >= {}, count as detections, also over clamd)", crate::url::heur::THRESHOLD),
+            });
+            if url_db.current().is_some_and(|d| !d.heur.has_popular()) {
+                log(&format!("URL heuristics: {}", crate::url::NO_POPULAR));
+            }
+        }
+    }
+
+    log(&match cfg.limits.file_heuristics {
+        Policy::Off => "File heuristics: off (file_heuristics)".to_string(),
+        Policy::Report => format!("File heuristics: report (score and signals in /scan JSON, suspicious at score >= {}; verdict unchanged unless alert_heur=1 or policy=strict; clamd unaffected)", crate::heur::THRESHOLD),
+        Policy::Alert => format!("File heuristics: alert (Suspicious.* names at score >= {} count as detections, also over clamd)", crate::heur::THRESHOLD),
+    });
 
     // Bind ALL listeners BEFORE applying Landlock (so Landlock can block all future bind/connect!)
     let http_tcp = if let Some(addr) = cfg.http.clone() {
@@ -709,6 +875,15 @@ pub fn serve(cfg: Config) -> Result<()> {
     // Because scour serve never reads arbitrary host paths, FS restriction is ALWAYS active under Landlock.
     let db_dir = cfg.db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let mut ro_paths: Vec<&Path> = vec![db_dir, cfg.db_path.as_path()];
+    // The URL database is replaced by rename, so its directory must stay readable too.
+    if let Some(p) = &cfg.url_db_path {
+        ro_paths.push(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")));
+        ro_paths.push(p.as_path());
+    }
+    if let Some(p) = &cfg.sim_db_path {
+        ro_paths.push(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")));
+        ro_paths.push(p.as_path());
+    }
     ro_paths.dedup();
     let rw_tmp: Vec<&Path> = vec![cfg.tmpdir.as_path()];
     let mut sock_dirs_owned: Vec<PathBuf> = Vec::new();
@@ -738,7 +913,9 @@ pub fn serve(cfg: Config) -> Result<()> {
         spill: SpillBudget::new(cfg.spill_max),
         image_budget: crate::img::ImageBudget::new(cfg.image_work_memory),
         cfg,
-        db: RwLock::new((1, db)),
+        db: RwLock::new((1, db, None)),
+        url_db,
+        sim_db,
         cache,
         shutdown: AtomicBool::new(false),
         scans: AtomicU64::new(0),
@@ -785,12 +962,14 @@ pub fn serve(cfg: Config) -> Result<()> {
                     if let Err(e) = sh.reload(true) {
                         log(&format!("SIGHUP reload failed: {e:#}"));
                     }
+                    reload_url_db(&sh, true);
                     last_check = Instant::now();
                 } else if !sh.cfg.check_interval.is_zero() && last_check.elapsed() >= sh.cfg.check_interval {
                     last_check = Instant::now();
                     if let Err(e) = sh.reload(false) {
                         log(&format!("database check failed: {e:#}"));
                     }
+                    reload_url_db(&sh, false);
                 }
             }
         });

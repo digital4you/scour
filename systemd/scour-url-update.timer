@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the Scour URL blocklist every 5 minutes
+
+[Timer]
+OnBootSec=2min
+# Counted from the end of the previous run, so runs never overlap.
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30s
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -1,6 +1,6 @@
 [package]
 name = "scour"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 default-run = "scour"
@@ -18,11 +18,12 @@ endpoint = ["dep:ureq", "dep:notify"]
 
 [dependencies]
 aes = "0.8.4"
+aho-corasick = "1.1.5"
 anyhow = "1.0.105"
 blake3 = "1.8.7"
-bzip2-rs = "0.1.2"
 fancy-regex = "0.19.2"
 flate2 = "1.1.11"
+idna = "1.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 lzma-rs = "0.3.0"
 md-5 = "0.11.0"
@@ -34,6 +35,8 @@ ruzstd = "0.9.1"
 sevenz-rust2 = { version = "0.20", default-features = false }
 sha1 = "0.11.0"
 sha2 = "0.11.2"
+# Same version and features as `image` uses; decodes TIFFs without `image`'s second full-size buffer.
+tiff = { version = "0.11.3", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"], optional = true }
 zip = { version = "9.8.2", default-features = false, features = ["deflate", "deflate64"] }
 

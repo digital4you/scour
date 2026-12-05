@@ -6,6 +6,8 @@
 use crate::db::*;
 use crate::filetype::{self, Archive, ExeInfo, Kind};
 use crate::pattern::{self, is_word, Matcher, EV, LOWER};
+use crate::url::extract::{Collector, Policy, UrlReport};
+use aho_corasick::packed;
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use sha2::Sha256;
@@ -15,6 +17,22 @@ use std::io::Read;
 
 const VERIFY_BUDGET: u32 = 20_000;
 const MAX_ZIP_RESERVE: usize = 1 << 20;
+/// ClamAV's default normalisation limits (MaxHTMLNormalize, MaxHTMLNoTags, MaxScriptNormalize).
+const HTML_NORMALIZE_MAX: usize = 40 << 20;
+const HTML_NOTAGS_MAX: usize = 8 << 20;
+const TEXT_NORMALIZE_MAX: usize = 20 << 20;
+
+/// With `SCOUR_TRACE` set in the environment, one line per scanned object on stderr:
+/// `TRACE obj|part|member depth=D kind=K size=N sha256=H` (`part` for disk image partitions,
+/// which are scanned raw; `member` for the other objects a disk image yields, before they are
+/// scanned), to compare what the unpackers produce with other tools. Never the content.
+fn trace(what: &str, kind: Kind, data: &[u8], depth: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("SCOUR_TRACE").is_some()) {
+        let hex: String = crate::digests::md5_sha256(data).1.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("TRACE {what} depth={depth} kind={kind:?} size={} sha256={hex}", data.len());
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -29,6 +47,19 @@ pub struct Limits {
     pub alert_svg_script: bool,
     pub alert_polyglot: bool,
     pub alert_lnk: bool,
+    /// Ignore file and PE section hash signatures with an unknown size (`*`), so whole-object
+    /// hashing runs only for sizes that some hash signature names. Trades those detections for CPU.
+    pub skip_unsized_hashes: bool,
+    /// Skip the fuzzy image hash for images with more pixels than this (0 = no cap).
+    pub max_image_pixels: u64,
+    /// Phishing link check of mail (`.pdb` / `.wdb`, see `url::phish`): alert by default, as in ClamAV.
+    pub phishing: Policy,
+    /// Optional phishing checks for every link (ClamAV `--alert-phishing-ssl` / `-cloak`).
+    pub phishing_opts: crate::url::phish::Options,
+    /// File heuristics (`heur`): off here (nothing computed), report (the result is taken with
+    /// [`Scanner::take_heur_report`]) or alert (the indicator name is added like a heuristic
+    /// detection); `scan` and `serve` default to report.
+    pub file_heuristics: Policy,
 }
 
 impl Default for Limits {
@@ -45,6 +76,11 @@ impl Default for Limits {
             alert_svg_script: false,
             alert_polyglot: false,
             alert_lnk: false,
+            skip_unsized_hashes: false,
+            max_image_pixels: 0,
+            phishing: Policy::Alert,
+            phishing_opts: crate::url::phish::Options::default(),
+            file_heuristics: Policy::Off,
         }
     }
 }
@@ -68,6 +104,14 @@ pub struct ScanReport {
     pub detected_type: &'static str,
     pub entropy: f32,
     pub signals: ScanSignals,
+    /// URL check result, when a URL database is loaded (see [`Scanner::check_urls`]).
+    pub urls: Option<UrlReport>,
+    /// Similarity check result, set by the caller from [`Scanner::take_sim_report`].
+    pub similarity: Option<crate::sim::SimReport>,
+    /// Phishing links found in mail (see [`Limits::phishing`]).
+    pub phishing: Vec<crate::url::phish::Finding>,
+    /// File heuristics result (see [`Limits::file_heuristics`]).
+    pub heuristics: Option<crate::heur::Report>,
 }
 
 pub struct AttachmentFinding {
@@ -88,11 +132,19 @@ pub struct Scanner<'a> {
     attachment_findings: Option<Vec<AttachmentFinding>>,
     signals: ScanSignals,
     top_type: &'static str,
+    urls: Option<Collector<'a>>,
+    url_report: Option<UrlReport>,
+    phishing: Vec<crate::url::phish::Finding>,
+    sim: Option<crate::sim::Matcher<'a>>,
+    heur: Option<crate::heur::Collector>,
+    heur_report: Option<crate::heur::Report>,
 }
 
 struct Obj<'b> {
     data: &'b [u8],
     kind: Kind,
+    /// for HTML: the type the raw data is scanned as first (`filetype::detect_type`)
+    raw_as: Option<Kind>,
     exe: Option<ExeInfo>,
     container: u32,
     hashes: [Option<Vec<u8>>; 3],
@@ -107,6 +159,7 @@ impl<'b> Obj<'b> {
         Obj {
             data,
             kind,
+            raw_as: None,
             exe,
             container,
             hashes: [None, None, None],
@@ -137,6 +190,274 @@ impl<'b> Obj<'b> {
     }
 }
 
+/// C `isspace` in the C locale.
+fn is_c_space(c: u8) -> bool {
+    c == b' ' || (b'\t'..=b'\r').contains(&c)
+}
+
+/// Read a number from the byte-compare window `w` in `radix` 10 or 16: leading white space, then
+/// either a sign or (radix 16, when `prefix` allows it) a `0x`/`0X` before a hex digit, then
+/// digits up to the first other byte. Returns the value (`None` when it does not fit an i64) and
+/// the bytes used, 0 when there are no digits (the value is then 0).
+fn bc_strtol(w: &[u8], radix: u32, prefix: bool) -> (Option<i64>, usize) {
+    let mut i = w.iter().take_while(|&&c| is_c_space(c)).count();
+    let sign = w.get(i).copied().filter(|&c| c == b'-' || c == b'+');
+    if sign.is_some() { i += 1; }
+    let neg = sign == Some(b'-');
+    if radix == 16 && prefix && sign.is_none() && w.get(i) == Some(&b'0') && matches!(w.get(i + 1), Some(b'x' | b'X')) && w.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        i += 2;
+    }
+    let digits = w[i..].iter().take_while(|&&c| (c as char).is_digit(radix)).count();
+    if digits == 0 { return (Some(0), 0); }
+    let mut mag: Option<u64> = Some(0);
+    for &c in &w[i..i + digits] {
+        mag = mag.and_then(|m| m.checked_mul(radix as u64)).and_then(|m| m.checked_add((c as char).to_digit(radix).unwrap_or(0) as u64));
+    }
+    let v = mag.and_then(|m| if neg { 0i64.checked_sub_unsigned(m) } else { i64::try_from(m).ok() });
+    (v, i + digits)
+}
+
+/// A big-endian text number in the window, read from its start by `bc_strtol`; with `exact`
+/// the window must not start with white space and the number must use all of it.
+fn bc_text_value(w: &[u8], radix: u32, exact: bool) -> Option<i64> {
+    if exact && w.first().is_some_and(|&c| is_c_space(c)) { return None; }
+    let (v, used) = bc_strtol(w, radix, true);
+    if exact && used != w.len() { return None; }
+    v
+}
+
+/// A little-endian hexadecimal text number in the window. Without `exact`, leading white space
+/// and a `0x` are skipped (with `exact` leading white space fails). The rest is cut into byte
+/// pairs, a lone first digit when its length is odd (read as `0` and the digit), up to the first
+/// pair holding a byte other than a hex digit or `x`; the pairs in reverse order are read as one
+/// big-endian hex number, which may start with `0x` only when no pair was left out. With `exact`
+/// that number must use every byte taken from the window.
+fn bc_le_hex_value(w: &[u8], exact: bool) -> Option<i64> {
+    let mut s = 0;
+    if exact {
+        if w.first().is_some_and(|&c| is_c_space(c)) { return None; }
+    } else {
+        s = w.iter().take_while(|&&c| is_c_space(c)).count();
+        if w.get(s) == Some(&b'0') && matches!(w.get(s + 1), Some(b'x' | b'X')) { s += 2; }
+    }
+    let rest = &w[s..];
+    let odd = rest.len() % 2;
+    let ok = |c: u8| c.is_ascii_hexdigit() || c == b'x' || c == b'X';
+    let mut pairs: Vec<[u8; 2]> = Vec::with_capacity(rest.len() / 2 + 1);
+    let mut whole = odd == 0 || ok(rest[0]);
+    if whole {
+        if odd == 1 { pairs.push([b'0', rest[0]]); }
+        for p in rest[odd..].chunks_exact(2) {
+            if !ok(p[0]) || !ok(p[1]) { whole = false; break; }
+            pairs.push([p[0], p[1]]);
+        }
+    }
+    let text: Vec<u8> = pairs.iter().rev().flatten().copied().collect();
+    let (v, used) = bc_strtol(&text, 16, whole);
+    if exact && used + odd != text.len() { return None; }
+    v
+}
+
+/// The value of the byte-compare field `w` (exactly `bc.byte_len` bytes of the buffer), or
+/// `None` when it cannot be read as the record's numeric type. Hexadecimal, automatic and
+/// binary fields need an endianness letter; decimal ones are big endian.
+fn bytecmp_value(bc: &ByteCmpRec, w: &[u8]) -> Option<i64> {
+    let exact = bc.flags & BC_EXACT != 0;
+    let little = bc.flags & BC_LITTLE != 0;
+    if bc.kind != BC_DEC && bc.flags & (BC_LITTLE | BC_BIG) == 0 { return None; }
+    match bc.kind {
+        BC_DEC => bc_text_value(w, 10, exact),
+        BC_HEX if little => bc_le_hex_value(w, exact),
+        BC_HEX => bc_text_value(w, 16, exact),
+        BC_AUTO => {
+            // at least 3 bytes after leading white space; hexadecimal when they start with 0x
+            let s = w.iter().take_while(|&&c| is_c_space(c)).count();
+            if w.len() - s < 3 { return None; }
+            let hex = w[s] == b'0' && matches!(w[s + 1], b'x' | b'X');
+            match (hex, little) {
+                (true, true) => bc_le_hex_value(w, exact),
+                (true, false) => bc_text_value(w, 16, exact),
+                (false, true) => None,
+                (false, false) => bc_text_value(w, 10, exact),
+            }
+        }
+        BC_BIN if w.len() <= 8 => {
+            let mut v = [0u8; 8];
+            Some(if little {
+                v[..w.len()].copy_from_slice(w);
+                u64::from_le_bytes(v) as i64
+            } else {
+                v[8 - w.len()..].copy_from_slice(w);
+                u64::from_be_bytes(v) as i64
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate the byte-compare record `bc` against `buf`, its trigger matched at `start`: the
+/// field is `bc.byte_len` bytes at `start + bc.rel_off`, all inside the buffer and not starting
+/// at offset 0, and its value must pass every comparison.
+fn bytecmp_matches(bc: &ByteCmpRec, buf: &[u8], start: usize) -> bool {
+    let Some(pos) = i64::try_from(start).ok().and_then(|s| s.checked_add(bc.rel_off)) else { return false };
+    let Ok(pos) = usize::try_from(pos) else { return false };
+    let Ok(len) = usize::try_from(bc.byte_len) else { return false };
+    if pos == 0 { return false; }
+    let Some(w) = pos.checked_add(len).and_then(|end| buf.get(pos..end)) else { return false };
+    let Some(v) = bytecmp_value(bc, w) else { return false };
+    bc.comps[..(bc.ncomps as usize).min(2)].iter().all(|&(op, c)| match op {
+        b'<' => v < c,
+        b'>' => v > c,
+        _ => v == c,
+    })
+}
+
+/// Run the integer test program `code` (see `IT_NUM`) on `buf`: whether it leaves one value,
+/// defined and non-zero. A malformed program (unknown operation, missing operand, too deep a
+/// stack, truncated value) fails. Arithmetic wraps; the YARA translation only writes programs
+/// whose values stay far inside the 64-bit range.
+fn int_test(code: &[u8], buf: &[u8]) -> bool {
+    let mut st = [None::<i64>; IT_STACK];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while let Some(&op) = code.get(i) {
+        i += 1;
+        let v = match op {
+            IT_NUM => {
+                let Some(b) = code.get(i..i + 8) else { return false };
+                i += 8;
+                Some(rd64(b, 0) as i64)
+            }
+            IT_SIZE => i64::try_from(buf.len()).ok(),
+            IT_READ => {
+                let (Some(&spec), Some(off)) = (code.get(i), n.checked_sub(1).map(|k| st[k])) else { return false };
+                i += 1;
+                n -= 1;
+                let w = usize::from(spec & 7);
+                if !matches!(w, 1 | 2 | 4) { return false; }
+                let bytes = off.and_then(|o| usize::try_from(o).ok()).and_then(|o| buf.get(o..o.checked_add(w)?));
+                bytes.map(|b| {
+                    let mut v = [0u8; 8];
+                    let mut u = if spec & IT_BE != 0 {
+                        v[8 - w..].copy_from_slice(b);
+                        u64::from_be_bytes(v)
+                    } else {
+                        v[..w].copy_from_slice(b);
+                        u64::from_le_bytes(v)
+                    };
+                    let bits = 8 * w as u32;
+                    if spec & IT_SIGNED != 0 && u >> (bits - 1) & 1 == 1 {
+                        u |= u64::MAX << bits;
+                    }
+                    u as i64
+                })
+            }
+            IT_NEG | IT_NOT => {
+                let Some(k) = n.checked_sub(1) else { return false };
+                n = k;
+                st[k].map(|a| if op == IT_NEG { a.wrapping_neg() } else { !a })
+            }
+            IT_PE_PROP => {
+                let Some(&prop) = code.get(i) else { return false };
+                i += 1;
+                crate::sim::imphash::yara_pe_prop(buf, prop)
+            }
+            IT_PE_IMPHASH => {
+                let Some(&neg) = code.get(i) else { return false };
+                let Some(cnt_b) = code.get(i + 1..i + 3) else { return false };
+                let cnt = u16::from_le_bytes([cnt_b[0], cnt_b[1]]) as usize;
+                let Some(bytes_len) = cnt.checked_mul(16) else { return false };
+                let Some(table) = code.get(i + 3..i + 3 + bytes_len) else { return false };
+                i += 3 + bytes_len;
+                crate::sim::imphash::yara_pe_imphash(buf).map(|h| {
+                    let hit = table.chunks_exact(16).any(|x| x == h);
+                    i64::from(if neg != 0 { !hit } else { hit })
+                })
+            }
+            IT_PE_IMPORTS => {
+                let Some(&dlen) = code.get(i) else { return false };
+                let dlen = dlen as usize;
+                let Some(dll) = code.get(i + 1..i + 1 + dlen) else { return false };
+                let Some(&flen) = code.get(i + 1 + dlen) else { return false };
+                let flen = flen as usize;
+                let Some(func) = code.get(i + 2 + dlen..i + 2 + dlen + flen) else { return false };
+                i += 2 + dlen + flen;
+                crate::sim::imphash::yara_pe_imports(buf, dll, func).map(i64::from)
+            }
+            IT_PE_EXPORTS => {
+                let Some(&flen) = code.get(i) else { return false };
+                let flen = flen as usize;
+                let Some(func) = code.get(i + 1..i + 1 + flen) else { return false };
+                i += 1 + flen;
+                crate::sim::imphash::yara_pe_exports(buf, func).map(i64::from)
+            }
+            IT_PE_SEC_IDX => {
+                let Some(&nlen) = code.get(i) else { return false };
+                let nlen = nlen as usize;
+                let Some(name) = code.get(i + 1..i + 1 + nlen) else { return false };
+                i += 1 + nlen;
+                crate::sim::imphash::yara_pe_sec_idx(buf, name)
+            }
+            IT_DOTNET_IS => crate::sim::imphash::yara_dotnet_is(buf).map(i64::from),
+            IT_ELF_PROP => {
+                let Some(&prop) = code.get(i) else { return false };
+                i += 1;
+                crate::sim::imphash::yara_elf_prop(buf, prop)
+            }
+            _ => {
+                let Some(k) = n.checked_sub(2) else { return false };
+                let (a, b) = (st[k], st[k + 1]);
+                n = k;
+                let (Some(a), Some(b)) = (a, b) else {
+                    if !matches!(op, IT_ADD..=IT_XOR | IT_EQ..=IT_GE) { return false; }
+                    st[n] = None;
+                    n += 1;
+                    continue;
+                };
+                Some(match op {
+                    IT_ADD => a.wrapping_add(b),
+                    IT_SUB => a.wrapping_sub(b),
+                    IT_MUL => a.wrapping_mul(b),
+                    IT_AND => a & b,
+                    IT_OR => a | b,
+                    IT_XOR => a ^ b,
+                    IT_EQ => i64::from(a == b),
+                    IT_NE => i64::from(a != b),
+                    IT_LT => i64::from(a < b),
+                    IT_LE => i64::from(a <= b),
+                    IT_GT => i64::from(a > b),
+                    IT_GE => i64::from(a >= b),
+                    _ => return false,
+                })
+            }
+        };
+        if n == IT_STACK { return false; }
+        st[n] = v;
+        n += 1;
+    }
+    n == 1 && st[0].is_some_and(|v| v != 0)
+}
+
+/// Whether `re` matches in `buf` at or after `from` with no word character beside the match
+/// (YARA `fullword`, probed with YARA 4.5): an ASCII letter or digit, for a wide form (`wide`) one
+/// followed by a NUL byte; a character cut off by the edge of the data is none. Each start is
+/// judged by the match found there: the YARA translation loads only expressions that can match
+/// in one way at a start.
+fn yara_fullword_match(re: &regex::bytes::Regex, buf: &[u8], from: usize, wide: bool) -> bool {
+    let word = |i: usize| buf.get(i).is_some_and(u8::is_ascii_alphanumeric) && (!wide || buf.get(i + 1) == Some(&0));
+    let mut at = from;
+    while at <= buf.len() {
+        let Some(m) = re.find_at(buf, at) else { return false };
+        let (s, e) = (m.start(), m.end());
+        let before = if wide { s >= 2 && word(s - 2) } else { s >= 1 && word(s - 1) };
+        if !before && !word(e) {
+            return true;
+        }
+        at = s + 1;
+    }
+    false
+}
+
 fn hash_bytes(algo: u32, data: &[u8]) -> Vec<u8> {
     match algo {
         HA_MD5 => Md5::digest(data).to_vec(),
@@ -159,7 +480,115 @@ impl<'a> Scanner<'a> {
             attachment_findings: None,
             signals: ScanSignals::default(),
             top_type: "binary",
+            urls: None,
+            phishing: Vec::new(),
+            url_report: None,
+            sim: None,
+            heur: (limits.file_heuristics != Policy::Off).then(|| crate::heur::Collector::new(limits.file_heuristics)),
+            heur_report: None,
         }
+    }
+
+    /// File heuristics result of the last `scan` / `scan_all` (`None` when they are off).
+    pub fn take_heur_report(&mut self) -> Option<crate::heur::Report> {
+        self.heur_report.take()
+    }
+
+    /// Score the finished scan. An alert name is added only where it cannot displace a
+    /// signature result: in all-match mode, or when nothing else matched.
+    fn finish_heur(&mut self) {
+        let Some(rep) = self.heur.as_mut().map(crate::heur::Collector::finish) else { return };
+        if rep.policy == Policy::Alert && (self.allmatch || self.matches.is_empty())
+            && let Some(name) = rep.name()
+            && !self.matches.contains(&name)
+        {
+            self.matches.push(name);
+        }
+        self.heur_report = Some(rep);
+    }
+
+    #[inline]
+    fn heur_member(&mut self, depth: u32, name: &str, container: u32) {
+        if let Some(h) = self.heur.as_mut() {
+            h.member(depth, name, container);
+        }
+    }
+
+    #[inline]
+    fn heur_encrypted(&mut self, depth: u32) {
+        if let Some(h) = self.heur.as_mut() {
+            h.encrypted(depth);
+        }
+    }
+
+    /// Compare the scanned file and the PE objects inside it with a similarity database
+    /// (`sim`); the result is taken with [`Scanner::take_sim_report`] after each scan.
+    pub fn check_similarity(&mut self, db: &'a crate::sim::db::SimDb, opts: crate::sim::MatchOptions) {
+        self.sim = (opts.policy != Policy::Off).then(|| crate::sim::Matcher::new(db, opts));
+    }
+
+    pub fn take_sim_report(&mut self) -> Option<crate::sim::SimReport> {
+        self.sim.as_mut().map(crate::sim::Matcher::finish)
+    }
+
+    /// Take URLs from every scanned object and look them up in `db` after each scan
+    /// (`url::extract`). Findings never change signature results; with [`Policy::Alert`] their
+    /// names are added to the matches like heuristic detections.
+    pub fn check_urls(&mut self, db: &'a crate::url::db::UrlDb, policy: Policy) {
+        self.urls = (policy != Policy::Off).then(|| Collector::new(db, policy));
+    }
+
+    /// What suspicious URLs (heuristics) do after [`Scanner::check_urls`]: report (default),
+    /// alert (their names are added like listed names with [`Policy::Alert`]) or off.
+    pub fn set_url_heuristics(&mut self, heuristics: Policy) {
+        if let Some(c) = self.urls.as_mut() {
+            c.set_heuristics(heuristics);
+        }
+    }
+
+    /// URL check result of the last `scan` / `scan_all` (`None` without [`Scanner::check_urls`]).
+    pub fn take_url_report(&mut self) -> Option<UrlReport> {
+        self.url_report.take()
+    }
+
+    /// Look up the URLs of the finished scan. Alert names are added only where they cannot
+    /// displace a signature result: in all-match mode, or when nothing else matched.
+    fn finish_urls(&mut self) {
+        let Some(rep) = self.urls.as_mut().map(Collector::finish) else { return };
+        if self.allmatch || self.matches.is_empty() {
+            for name in rep.alert_names() {
+                if !self.matches.contains(name) {
+                    self.matches.push(name.clone());
+                }
+                if !self.allmatch {
+                    break;
+                }
+            }
+        }
+        self.url_report = Some(rep);
+    }
+
+    /// Phishing link findings of the finished scan: with [`Policy::Alert`], their names are added
+    /// like the URL alerts, all distinct names in all-match mode, else the last one found and only
+    /// when no signature matched (ClamAV's precedence).
+    fn finish_phishing(&mut self) {
+        if self.limits.phishing != Policy::Alert || !(self.allmatch || self.matches.is_empty()) {
+            return;
+        }
+        if self.allmatch {
+            for f in &self.phishing {
+                if !self.matches.iter().any(|m| m == f.name) {
+                    self.matches.push(f.name.to_string());
+                }
+            }
+        } else if let Some(f) = self.phishing.last() {
+            self.matches.push(f.name.to_string());
+        }
+    }
+
+    /// Phishing link findings of the last scan (all of them; see [`Limits::phishing`]).
+    pub fn take_phishing(&mut self) -> Vec<crate::url::phish::Finding> {
+        std::mem::take(&mut self.phishing)
     }
 
     pub fn scan(&mut self, data: &[u8]) -> Option<String> {
@@ -167,7 +596,11 @@ impl<'a> Scanner<'a> {
         self.allmatch = false;
         self.matches.clear();
         self.signals = ScanSignals::default();
+        self.phishing.clear();
         self.scan_obj(data, 0, CONT_NONE);
+        self.finish_phishing();
+        self.finish_urls();
+        self.finish_heur();
         self.matches.pop()
     }
 
@@ -176,7 +609,11 @@ impl<'a> Scanner<'a> {
         self.allmatch = true;
         self.matches.clear();
         self.signals = ScanSignals::default();
+        self.phishing.clear();
         self.scan_obj(data, 0, CONT_NONE);
+        self.finish_phishing();
+        self.finish_urls();
+        self.finish_heur();
         std::mem::take(&mut self.matches)
     }
 
@@ -185,15 +622,23 @@ impl<'a> Scanner<'a> {
         self.allmatch = allmatch;
         self.matches.clear();
         self.signals = ScanSignals::default();
-        let top_kind = filetype::detect(data);
+        let top_kind = filetype::detect_with(data, self.db.file_types());
         self.top_type = filetype::detected_label(data, top_kind);
+        self.phishing.clear();
         self.scan_obj(data, 0, CONT_NONE);
+        self.finish_phishing();
+        self.finish_urls();
+        self.finish_heur();
         let entropy = crate::containers::shannon_entropy(data);
         ScanReport {
             matches: std::mem::take(&mut self.matches),
             detected_type: self.top_type,
             entropy,
             signals: std::mem::take(&mut self.signals),
+            urls: self.url_report.take(),
+            similarity: None,
+            phishing: std::mem::take(&mut self.phishing),
+            heuristics: self.heur_report.take(),
         }
     }
 
@@ -227,6 +672,7 @@ impl<'a> Scanner<'a> {
         !self.allmatch && !self.matches.is_empty()
     }
 
+    /// Whether the object's MD5, SHA-1 or SHA-256 is on the allow-list (`.fp` / `.sfp`), sized or `*`.
     fn is_allowlisted(&self, obj: &mut Obj) -> bool {
         let size = obj.data.len() as u64;
         for algo in [HA_MD5, HA_SHA1, HA_SHA256] {
@@ -239,19 +685,22 @@ impl<'a> Scanner<'a> {
         false
     }
 
-    fn record_hit_name(&mut self, obj: &mut Obj, name: String) -> bool {
-        if self.is_allowlisted(obj) {
-            return true;
-        }
+    /// A file or PE section hash table as the scan settings use it.
+    fn detection_hashes(&self, kind: u32, algo: u32) -> Option<HashTable<'a>> {
+        let t = self.db.hash_table(kind, algo)?;
+        Some(if self.limits.skip_unsized_hashes { t.sized_only() } else { t })
+    }
+
+    fn record_hit_name(&mut self, name: String) -> bool {
         if !self.matches.contains(&name) {
             self.matches.push(name);
         }
         self.done()
     }
 
-    fn record_hit(&mut self, obj: &mut Obj, name_off: u32) -> bool {
+    fn record_hit(&mut self, name_off: u32) -> bool {
         let name = self.db.name(name_off).to_string();
-        self.record_hit_name(obj, name)
+        self.record_hit_name(name)
     }
 
     fn record_heuristic(&mut self, name: &str) -> bool {
@@ -279,7 +728,23 @@ impl<'a> Scanner<'a> {
         self.scanned_files += 1;
         self.scanned_bytes = self.scanned_bytes.saturating_add(data.len() as u64);
 
-        let kind = filetype::detect(data);
+        let (kind, raw_as) = filetype::detect_type(data, self.db.file_types());
+        trace("obj", kind, data, depth);
+        if let Some(u) = self.urls.as_mut() {
+            u.visit(data, kind, depth, container);
+        }
+        if let Some(s) = self.sim.as_mut() {
+            s.visit(data, kind == Kind::Pe, depth);
+        }
+        if let Some(h) = self.heur.as_mut() {
+            h.visit(data, kind, depth, container);
+        }
+        // Mail parts belong to the mail they are in: `url::phish` walks the structure itself.
+        if container != CONT_MAIL && self.limits.phishing != Policy::Off && crate::url::phish::is_mail(kind, data)
+            && let Some(p) = self.db.phish()
+        {
+            p.check_mail(data, self.limits.phishing_opts, &mut self.phishing);
+        }
         let exe = match kind {
             Kind::Pe => filetype::pe_info(data),
             Kind::Elf => filetype::elf_info(data),
@@ -287,35 +752,65 @@ impl<'a> Scanner<'a> {
             _ => None,
         };
         let mut obj = Obj::new(data, kind, exe, container);
-        let size = data.len() as u64;
-
-        // 1. whole-file hashes (skip < 5 bytes matching ClamAV's CL_MIN_FILE_SIZE to avoid bogus 2-byte hash FPs)
-        if size >= 5 {
-            let want_md5 = self.db.hash_table(HK_FILE, HA_MD5).filter(|t| t.wants_size(size));
-            let want_sha1 = self.db.hash_table(HK_FILE, HA_SHA1).filter(|t| t.wants_size(size));
-            let want_sha256 = self.db.hash_table(HK_FILE, HA_SHA256).filter(|t| t.wants_size(size));
-            let needed_cnt = want_md5.is_some() as u8 + want_sha1.is_some() as u8 + want_sha256.is_some() as u8;
-            if needed_cnt >= 2 {
-                let mut h_md5 = want_md5.is_some().then(Md5::new);
-                let mut h_sha1 = want_sha1.is_some().then(Sha1::new);
-                let mut h_sha256 = want_sha256.is_some().then(Sha256::new);
-                for chunk in data.chunks(64 << 10) {
-                    if let Some(h) = &mut h_md5 { h.update(chunk); }
-                    if let Some(h) = &mut h_sha1 { h.update(chunk); }
-                    if let Some(h) = &mut h_sha256 { h.update(chunk); }
-                }
-                if let Some(h) = h_md5 { obj.hashes[HA_MD5 as usize] = Some(h.finalize().to_vec()); }
-                if let Some(h) = h_sha1 { obj.hashes[HA_SHA1 as usize] = Some(h.finalize().to_vec()); }
-                if let Some(h) = h_sha256 { obj.hashes[HA_SHA256 as usize] = Some(h.finalize().to_vec()); }
+        obj.raw_as = raw_as;
+        // ClamAV checks each detection against the allow-list (.fp / .sfp) hashes of the matched
+        // object and of every object containing it, up to the scanned file. Dropping what this
+        // object and its contents added is equivalent: the scan of its siblings goes on.
+        let mark = self.matches.len();
+        let findings_mark = self.attachment_findings.as_ref().map_or(0, Vec::len);
+        self.scan_layer(&mut obj, depth);
+        if self.matches.len() > mark && self.is_allowlisted(&mut obj) {
+            self.matches.truncate(mark);
+            if let Some(findings) = self.attachment_findings.as_mut() {
+                findings.truncate(findings_mark);
             }
-            for (algo, tbl) in [(HA_MD5, want_md5), (HA_SHA1, want_sha1), (HA_SHA256, want_sha256)] {
-                if let Some(t) = tbl {
-                    if let Some(n) = t.lookup(obj.hash(algo), size) {
-                        if self.record_hit(&mut obj, n) { return; }
-                    }
+        }
+    }
+
+    /// Whole-buffer hash signatures (none below 5 bytes, as in ClamAV); true once scanning is done.
+    fn scan_hashes(&mut self, obj: &mut Obj) -> bool {
+    let size = obj.data.len() as u64;
+    if size >= 5 {
+        let want_md5 = self.detection_hashes(HK_FILE, HA_MD5).filter(|t| t.wants_size(size));
+        let want_sha1 = self.detection_hashes(HK_FILE, HA_SHA1).filter(|t| t.wants_size(size));
+        let want_sha256 = self.detection_hashes(HK_FILE, HA_SHA256).filter(|t| t.wants_size(size));
+        if want_md5.is_some() && want_sha256.is_some() {
+            let (md5, sha256) = crate::digests::md5_sha256(obj.data);
+            obj.hashes[HA_MD5 as usize] = Some(md5.to_vec());
+            obj.hashes[HA_SHA256 as usize] = Some(sha256.to_vec());
+        }
+        for (algo, tbl) in [(HA_MD5, want_md5), (HA_SHA1, want_sha1), (HA_SHA256, want_sha256)] {
+            if let Some(t) = tbl {
+                if let Some(n) = t.lookup(obj.hash(algo), size) {
+                    if self.record_hit(n) { return true; }
                 }
             }
         }
+    }
+        false
+    }
+
+    /// The text ClamAV writes for each VBA project of an OLE2 file (`vbaproject`), scanned before the
+    /// streams as an object of its own: hashes, Target 0 and YARA rules, container CL_TYPE_MSOLE2. True
+    /// once scanning is done.
+    fn scan_vba_projects(&mut self, streams: &[crate::ole2::OleStream]) -> bool {
+        if !streams.iter().any(|s| s.storage != u32::MAX && s.name.eq_ignore_ascii_case("dir")) { return false; }
+        let max = self.limits.max_file_size.min(self.room()).min(usize::MAX as u64) as usize;
+        let targets: &[u32] = if self.db.has_patterns_for(TARGET_YARA) { &[0, TARGET_YARA] } else { &[0] };
+        for text in crate::vbaproject::project_texts(streams, max) {
+            let mut obj = Obj::new(&text, Kind::Any, None, CONT_OLE2);
+            if self.scan_hashes(&mut obj) || self.scan_content(&text, targets, &obj) { return true; }
+        }
+        false
+    }
+
+    /// Scan one object (`scan_obj` has applied the limits): hashes, content signatures, then the
+    /// objects inside it.
+    fn scan_layer(&mut self, obj: &mut Obj, depth: u32) {
+        let (data, kind, container) = (obj.data, obj.kind, obj.container);
+
+        // 1. whole-file hashes
+        if self.scan_hashes(obj) { return; }
 
         // 2. PE section hashes
         if kind == Kind::Pe {
@@ -324,10 +819,10 @@ impl<'a> Scanner<'a> {
                 let (o, l) = (s.raw_off as usize, s.raw_size as usize);
                 if l == 0 || o.checked_add(l).is_none_or(|e| e > data.len()) { continue; }
                 for algo in [HA_MD5, HA_SHA1, HA_SHA256] {
-                    if let Some(t) = self.db.hash_table(HK_PESECT, algo) {
+                    if let Some(t) = self.detection_hashes(HK_PESECT, algo) {
                         if t.wants_size(l as u64) {
                             if let Some(n) = t.lookup(&hash_bytes(algo, &data[o..o + l]), l as u64) {
-                                if self.record_hit(&mut obj, n) { return; }
+                                if self.record_hit(n) { return; }
                             }
                         }
                     }
@@ -336,13 +831,14 @@ impl<'a> Scanner<'a> {
         }
 
         // 2b. Fuzzy image hash (`fuzzy_img#...`) on graphics files
-        if kind == Kind::Graphics && self.db.has_fuzzy_imgs() {
-            if let Some(fhash) = crate::img::fuzzy_image_hash_with_budget(data, self.image_budget) {
+        let raw_kind = obj.raw_as.unwrap_or(kind);
+        if raw_kind == Kind::Graphics && self.db.has_fuzzy_imgs() {
+            if let Some(fhash) = crate::img::fuzzy_image_hash_with_budget(data, self.image_budget, self.limits.max_image_pixels) {
                 let mut fhits = Vec::new();
                 self.db.fuzzy_img_lookup(fhash, &mut fhits);
                 for sig_id in fhits {
                     if let Some(sig) = self.db.sig(sig_id) {
-                        if self.cons_ok(&sig, &obj) && self.record_hit(&mut obj, sig.name_off()) {
+                        if self.cons_ok(&sig, obj) && self.record_hit(sig.name_off()) {
                             return;
                         }
                     }
@@ -350,88 +846,53 @@ impl<'a> Scanner<'a> {
             }
         }
 
-        // 3. content signatures (raw targets — include raw HTML so literal `&nbsp;` & spacing match,
-        // while Target:7 Text runs on lowercased `normalize_text` matching ClamAV's `textnorm.c`)
-        let text_like = matches!(kind, Kind::Html | Kind::Mail | Kind::Text);
-        let raw_t1 = if kind != Kind::Any && kind != Kind::Text { Some(kind as u32) } else { None };
-        let mut triggered_ldbs: Vec<(u32, u32)> = Vec::new();
-        let mut matched_ndbs: Vec<u32> = Vec::new();
-        self.scan_patterns(data, 0, raw_t1, &obj, &mut matched_ndbs, &mut triggered_ldbs);
-        let extra_raw_t = match container {
-            CONT_OLE2 if raw_t1 != Some(Kind::Ole2 as u32) => Some(Kind::Ole2 as u32),
-            CONT_PDF if raw_t1 != Some(Kind::Pdf as u32) => Some(Kind::Pdf as u32),
-            _ => None,
-        };
-        if let Some(ct) = extra_raw_t {
-            self.scan_patterns(data, ct, None, &obj, &mut matched_ndbs, &mut triggered_ldbs);
-        }
-        // Include tiny unanchorable fallback LDB list for active targets
-        for chunk in self.db.fallback_ldbs().chunks_exact(2) {
-            let ft = chunk[0];
-            let sid = chunk[1];
-            if ft == 0 || Some(ft) == raw_t1 || Some(ft) == extra_raw_t {
-                triggered_ldbs.push((sid, u32::MAX));
-            }
-        }
-        for sig_id in matched_ndbs.drain(..) {
-            if let Some(sig) = self.db.sig(sig_id) {
-                if self.record_hit(&mut obj, sig.name_off()) { return; }
-            }
-        }
-        if !triggered_ldbs.is_empty() {
-            self.eval_triggered_ldbs(&mut triggered_ldbs, data, &mut obj);
-            if self.done() { return; }
-        }
-
-        // 4. normalized text/HTML/mail content signatures
-        let has_text_rules = self.db.has_patterns_for(Kind::Text);
-        if text_like && (has_text_rules || self.db.has_patterns_for(kind)) {
-            let (mut norm, text_differs) = if kind == Kind::Html {
-                filetype::normalize_html_for_scan(data)
-            } else {
-                (filetype::normalize_text(data), false)
+        // 3. content signatures. YARA-derived signatures see the raw bytes of every object, once,
+        // as YARA evaluates a rule on the data it is given. ClamAV scans an HTML file only in its
+        // normalised forms (`nocomment`, `notags`, the script output), each like a file of its own
+        // (hashes, Target 0 and 3, offsets and FileSize on that buffer), the script output also with
+        // Target 7, and not at all above 40 MiB; `notags` is skipped above 8 MiB. Other files are
+        // scanned raw; a text file then also as normalised text (Target 0 and 7, offsets and
+        // FileSize on the normalised text, no hashes), up to 20 MiB of input. HTML that ClamAV finds
+        // only while scanning another type (`Obj::raw_as`) is scanned raw as that type first.
+        let yara = self.db.has_patterns_for(TARGET_YARA).then_some(TARGET_YARA);
+        if kind == Kind::Html && obj.raw_as.is_none() {
+            if let Some(y) = yara && self.scan_content(data, &[y], obj) { return; }
+        } else {
+            let raw_t1 = if raw_kind != Kind::Any && raw_kind != Kind::Text { Some(raw_kind as u32) } else { None };
+            let extra_raw_t = match container {
+                CONT_OLE2 if raw_t1 != Some(Kind::Ole2 as u32) => Some(Kind::Ole2 as u32),
+                CONT_PDF if raw_t1 != Some(Kind::Pdf as u32) => Some(Kind::Pdf as u32),
+                _ => None,
             };
-            let norm_t1 = if kind != Kind::Text { Some(kind as u32) } else { None };
-            let nobj = Obj::new(&norm, kind, None, container);
-            triggered_ldbs.clear();
-            matched_ndbs.clear();
-            self.scan_patterns(&norm, Kind::Text as u32, norm_t1, &nobj, &mut matched_ndbs, &mut triggered_ldbs);
-            for chunk in self.db.fallback_ldbs().chunks_exact(2) {
-                let ft = chunk[0];
-                let sid = chunk[1];
-                if ft == Kind::Text as u32 || Some(ft) == norm_t1 {
-                    triggered_ldbs.push((sid, u32::MAX));
-                }
+            let (mut targets, mut n) = ([0u32; 4], 1);
+            for t in [raw_t1, extra_raw_t, yara].into_iter().flatten() {
+                targets[n] = t;
+                n += 1;
             }
-            for sig_id in matched_ndbs.drain(..) {
-                if let Some(sig) = self.db.sig(sig_id) {
-                    if self.record_hit(&mut obj, sig.name_off()) { return; }
-                }
+            if self.scan_content(data, &targets[..n], obj) { return; }
+            // On normalised text, the Target 0 signatures that can match there; none when it is
+            // the raw data again (the raw scan has found their matches).
+            let text_rules = self.db.has_patterns_for(TARGET_TEXT_GENERIC) || self.db.has_patterns_for(Kind::Text as u32);
+            if kind == Kind::Text && data.len() <= TEXT_NORMALIZE_MAX && text_rules {
+                let norm = filetype::normalize_text(data);
+                let targets: &[u32] = if norm[..] == data[..] { &[Kind::Text as u32] } else { &[TARGET_TEXT_GENERIC, Kind::Text as u32] };
+                let nobj = Obj::new(&norm, Kind::Text, None, container);
+                if self.scan_content(&norm, targets, &nobj) { return; }
             }
-            if !triggered_ldbs.is_empty() {
-                let mut found_names = Vec::new();
-                self.collect_triggered_ldbs(&mut triggered_ldbs, &norm, &nobj, &mut found_names);
-                for name in found_names {
-                    if self.record_hit_name(&mut obj, name) { return; }
-                }
-            }
-            if text_differs && has_text_rules {
-                filetype::normalize_text_into(data, &mut norm);
-                let tobj = Obj::new(&norm, kind, None, container);
-                triggered_ldbs.clear();
-                matched_ndbs.clear();
-                self.scan_patterns(&norm, Kind::Text as u32, None, &tobj, &mut matched_ndbs, &mut triggered_ldbs);
-                for sig_id in matched_ndbs.drain(..) {
-                    if let Some(sig) = self.db.sig(sig_id) {
-                        if self.record_hit(&mut obj, sig.name_off()) { return; }
-                    }
-                }
-                if !triggered_ldbs.is_empty() {
-                    let mut found_names = Vec::new();
-                    self.collect_triggered_ldbs(&mut triggered_ldbs, &norm, &tobj, &mut found_names);
-                    for name in found_names {
-                        if self.record_hit_name(&mut obj, name) { return; }
-                    }
+        }
+        // the normalised HTML buffers only when a signature can match them
+        let html_rules = [0, Kind::Html as u32, Kind::Text as u32].iter().any(|&t| self.db.has_patterns_for(t))
+            || [HA_MD5, HA_SHA1, HA_SHA256].iter().any(|&a| self.detection_hashes(HK_FILE, a).is_some());
+        if kind == Kind::Html && html_rules {
+            if data.len() <= HTML_NORMALIZE_MAX {
+                let norm = filetype::normalize_html(data);
+                let notags = (norm.notags.len() <= HTML_NOTAGS_MAX).then_some(&norm.notags);
+                let script = (!norm.script.is_empty()).then_some(&norm.script);
+                for buf in std::iter::once(&norm.nocomment).chain(notags).chain(script) {
+                    // the script output also as text (Target 7, not normalised again)
+                    let targets: &[u32] = if std::ptr::eq(buf, &norm.script) { &[0, Kind::Html as u32, Kind::Text as u32] } else { &[0, Kind::Html as u32] };
+                    let mut nobj = Obj::new(buf, Kind::Html, None, container);
+                    if self.scan_hashes(&mut nobj) || self.scan_content(buf, targets, &nobj) { return; }
                 }
             }
         }
@@ -440,6 +901,10 @@ impl<'a> Scanner<'a> {
         if depth < self.limits.max_recursion {
             if let Some(a) = filetype::archive(data) {
                 self.scan_archive(a, data, depth);
+            } else if crate::lzh::is_lzh(data) {
+                self.scan_walked(crate::lzh::visit_lzh, data, depth);
+            } else if crate::chm::is_chm(data) {
+                self.scan_walked(crate::chm::visit_chm, data, depth);
             } else if crate::containers::is_rtf(data) {
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
@@ -455,25 +920,31 @@ impl<'a> Scanner<'a> {
                     self.scan_obj(&emb, depth + 1, CONT_OTHER);
                 }
             } else if crate::containers::is_lnk(data) {
-                let (cmd_text, suspicious) = crate::containers::extract_lnk_info(data, 64 << 10);
-                if suspicious {
+                let lnk = crate::containers::extract_lnk_info(data, 64 << 10);
+                if let Some(h) = self.heur.as_mut() {
+                    h.lnk(&lnk, depth);
+                }
+                if lnk.suspicious {
                     self.signals.suspicious_lnk = true;
                     if self.limits.alert_lnk && self.record_heuristic("Heuristics.Policy.SuspiciousLnk") {
                         return;
                     }
                 }
-                if !cmd_text.is_empty() && self.scanned_files < self.limits.max_files {
-                    self.scan_obj(cmd_text.as_bytes(), depth + 1, CONT_OTHER);
+                if !lnk.text.is_empty() && self.scanned_files < self.limits.max_files {
+                    self.scan_obj(lnk.text.as_bytes(), depth + 1, CONT_OTHER);
                 }
             } else if kind == Kind::Ole2 {
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
-                for st in crate::ole2::extract_streams(data, max_one, max_tot) {
+                let streams = crate::ole2::extract_streams(data, max_one, max_tot);
+                if self.scan_vba_projects(&streams) { return; }
+                for st in streams {
                     if st.name.ends_with(".vba") || st.name.eq_ignore_ascii_case("vbaProject.bin") {
                         self.signals.has_macros = true;
                         if self.limits.alert_macros && self.record_heuristic("Heuristics.Policy.Macros") { return; }
                     }
                     if self.done() || self.scanned_files >= self.limits.max_files { break; }
+                    self.heur_member(depth + 1, &st.name, CONT_OLE2);
                     self.scan_obj(&st.data, depth + 1, CONT_OLE2);
                 }
             } else if kind == Kind::Mail {
@@ -492,7 +963,10 @@ impl<'a> Scanner<'a> {
             } else if kind == Kind::Pdf {
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
-                let pdf = crate::pdf::analyze_pdf(data, max_one, max_tot);
+                let pdf = crate::pdf::analyze_pdf_with(data, max_one, max_tot, self.heur.is_some());
+                if let (Some(h), Some(a)) = (self.heur.as_mut(), pdf.actions.as_ref()) {
+                    h.pdf(a, depth);
+                }
                 if pdf.is_encrypted {
                     self.signals.is_encrypted = true;
                     if self.limits.alert_encrypted && self.record_heuristic("Heuristics.Encrypted.PDF") { return; }
@@ -525,6 +999,11 @@ impl<'a> Scanner<'a> {
                     if self.done() || self.scanned_files >= self.limits.max_files { break; }
                     self.scan_obj(&blob, depth + 1, if kind == Kind::Html { CONT_HTML } else { CONT_OTHER });
                 }
+            }
+
+            // Apple disk image: a UDIF trailer at the end, whatever the file starts with
+            if !self.done() && crate::dmg::is_dmg(data) {
+                self.scan_dmg(data, depth);
             }
 
             // Polyglot / SFX trailing ZIP detection (e.g. JPEG/PNG/PDF/PE with appended ZIP!)
@@ -582,6 +1061,86 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Members of an LHA/LZH archive or a compiled HTML help file (no container type for cdb rules).
+    fn scan_walked(&mut self, walk: crate::containers::MemberWalker, data: &[u8], depth: u32) {
+        let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+        let max_tot = self.room().min(usize::MAX as u64) as usize;
+        let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+        walk(data, max_one, max_tot, rem_files, &mut |name: &str, bytes: &[u8], _| {
+            self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+            if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+            self.heur_member(depth + 1, name, CONT_OTHER);
+            self.scan_obj(bytes, depth + 1, CONT_OTHER);
+            true
+        });
+    }
+
+    /// An Apple disk image (`crate::dmg`): its property list as a file, then each partition
+    /// (`scan_partition`).
+    fn scan_dmg(&mut self, data: &[u8], depth: u32) {
+        let max_part = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+        let max_tot = self.limits.max_scan_size.saturating_sub(self.scanned_bytes).min(usize::MAX as u64) as usize;
+        crate::dmg::visit_dmg(data, max_part, max_tot, &mut |item| match item {
+            crate::dmg::Item::Xml(xml) => {
+                trace("member", Kind::Any, xml, depth + 1);
+                self.scan_obj(xml, depth + 1, CONT_DMG);
+                !self.done()
+            }
+            crate::dmg::Item::Fits(size) => size <= self.room() && self.scanned_files < self.limits.max_files,
+            crate::dmg::Item::Partition(part) => {
+                self.scan_partition(part, depth + 1);
+                !self.done() && self.scanned_files < self.limits.max_files
+            }
+        });
+    }
+
+    /// A disk image partition as ClamAV scans one: the files of an HFS+ volume in it
+    /// (`crate::hfs`), then the partition itself raw (hashes and Target 0 signatures, no type
+    /// detection or unpacking).
+    fn scan_partition(&mut self, part: &[u8], depth: u32) {
+        if self.done() { return; }
+        if part.len() as u64 > self.limits.max_file_size {
+            if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize"); }
+            return;
+        }
+        if self.scanned_files >= self.limits.max_files {
+            if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxFiles"); }
+            return;
+        }
+        if self.scanned_bytes.saturating_add(part.len() as u64) > self.limits.max_scan_size {
+            if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxScanSize"); }
+            return;
+        }
+        self.scanned_files += 1;
+        self.scanned_bytes = self.scanned_bytes.saturating_add(part.len() as u64);
+        trace("part", Kind::Any, part, depth);
+        let mark = self.matches.len();
+        let findings_mark = self.attachment_findings.as_ref().map_or(0, Vec::len);
+        if crate::hfs::is_hfsplus(part) && depth < self.limits.max_recursion {
+            let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+            let max_tot = self.limits.max_scan_size.saturating_sub(self.scanned_bytes).min(usize::MAX as u64) as usize;
+            let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+            crate::hfs::visit_hfsplus(part, max_one, max_tot, rem_files, &mut |name: &str, bytes: &[u8], _| {
+                if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                trace("member", Kind::Any, bytes, depth + 1);
+                self.heur_member(depth + 1, name, CONT_OTHER);
+                self.scan_obj(bytes, depth + 1, CONT_OTHER);
+                true
+            });
+        }
+        let mut obj = Obj::new(part, Kind::Any, None, CONT_DMG);
+        if !self.done() && !self.scan_hashes(&mut obj) {
+            let targets: &[u32] = if self.db.has_patterns_for(TARGET_YARA) { &[0, TARGET_YARA] } else { &[0] };
+            self.scan_content(part, targets, &obj);
+        }
+        if self.matches.len() > mark && self.is_allowlisted(&mut obj) {
+            self.matches.truncate(mark);
+            if let Some(findings) = self.attachment_findings.as_mut() {
+                findings.truncate(findings_mark);
+            }
+        }
+    }
+
     fn room(&self) -> u64 {
         self.limits.max_file_size.min(self.limits.max_scan_size.saturating_sub(self.scanned_bytes))
     }
@@ -601,7 +1160,7 @@ impl<'a> Scanner<'a> {
             Archive::Bzip2 => {
                 let lim = self.room();
                 let mut out = Vec::new();
-                let _ = bzip2_rs::DecoderReader::new(data).take(lim.saturating_add(1)).read_to_end(&mut out);
+                let _ = crate::unpack::Bz2Reader::new(data).take(lim.saturating_add(1)).read_to_end(&mut out);
                 if out.len() as u64 > lim {
                     if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize"); }
                     return;
@@ -625,7 +1184,19 @@ impl<'a> Scanner<'a> {
                     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
                 }
                 let mut lw = LimWriter { out: &mut out, lim: lim.min(usize::MAX as u64) as usize, exceeded: false };
-                let _ = lzma_rs::xz_decompress(&mut cur, &mut lw);
+                // An xz file may hold several streams back to back, with zero padding between them; all of
+                // them are decoded into one object (as the reference does), not only the first.
+                // (The decoder reports data after a stream as an error, having written that stream's output
+                // and stopped right behind its footer.)
+                loop {
+                    let start = cur.position() as usize;
+                    let _ = lzma_rs::xz_decompress(&mut cur, &mut lw);
+                    if lw.exceeded { break; }
+                    let mut pos = (cur.position() as usize).min(data.len());
+                    while data.get(pos) == Some(&0) { pos += 1; }
+                    if pos <= start || !data[pos..].starts_with(b"\xfd7zXZ\0") { break; }
+                    cur.set_position(pos as u64);
+                }
                 if lw.exceeded {
                     if self.limits.alert_exceeds_max { self.record_heuristic("Heuristics.Limits.Exceeded.MaxFileSize"); }
                     return;
@@ -634,6 +1205,7 @@ impl<'a> Scanner<'a> {
             }
             Archive::Tar => {
                 let mut off = 0usize;
+                let mut long_name: Option<String> = None;
                 while off.saturating_add(512) <= data.len() && !self.done() {
                     let h = &data[off..off + 512];
                     if h.iter().all(|&b| b == 0) { break; }
@@ -643,8 +1215,39 @@ impl<'a> Scanner<'a> {
                     let Some(sz) = sz else { break };
                     let start = off + 512;
                     let end = if sz > (data.len() - start) as u64 { data.len() } else { start + sz as usize };
-                    if (h[156] == b'0' || h[156] == 0) && end > start {
+                    let tflag = h[156];
+                    if tflag == b'L' && end > start && end - start <= 4096 {
+                        // GNU longname extension: applies to the next regular member.
+                        let raw = &data[start..end];
+                        let cut = memchr::memchr(0, raw).unwrap_or(raw.len());
+                        long_name = Some(String::from_utf8_lossy(&raw[..cut.min(1024)]).into_owned());
+                    } else if tflag == b'x' && end > start && end - start <= 16_384 {
+                        // PAX extended header: extract `path=...` if present.
+                        for rec in data[start..end].split(|&b| b == b'\n') {
+                            if let Some(sp) = memchr::memchr(b' ', rec) {
+                                if let Some(val) = rec[sp + 1..].strip_prefix(b"path=") {
+                                    long_name = Some(String::from_utf8_lossy(&val[..val.len().min(1024)]).into_owned());
+                                }
+                            }
+                        }
+                    } else if (tflag == b'0' || tflag == 0) && end > start {
+                        if self.heur.is_some() {
+                            let name = long_name.take().unwrap_or_else(|| {
+                                let base = &h[..memchr::memchr(0, &h[..100]).unwrap_or(100)];
+                                let pref = &h[345..345 + memchr::memchr(0, &h[345..500]).unwrap_or(155)];
+                                if !pref.is_empty() && &h[257..262] == b"ustar" {
+                                    format!("{}/{}", String::from_utf8_lossy(pref), String::from_utf8_lossy(base))
+                                } else {
+                                    String::from_utf8_lossy(base).into_owned()
+                                }
+                            });
+                            self.heur_member(depth + 1, &name, CONT_OTHER);
+                        } else {
+                            long_name = None;
+                        }
                         self.scan_obj(&data[start..end], depth + 1, CONT_OTHER);
+                    } else {
+                        long_name = None;
                     }
                     let blocks = sz.div_ceil(512);
                     let Some(advance) = blocks.checked_mul(512).and_then(|b| usize::try_from(b).ok()) else { break };
@@ -658,6 +1261,29 @@ impl<'a> Scanner<'a> {
                 if let Some(out) = crate::containers::extract_zstd(data, lim) {
                     self.scan_obj(&out, depth + 1, CONT_OTHER);
                 }
+            }
+            Archive::Lz4 => {
+                let lim = self.room().min(usize::MAX as u64) as usize;
+                if let Some(out) = crate::containers::extract_lz4(data, lim) {
+                    self.scan_obj(&out, depth + 1, CONT_OTHER);
+                }
+            }
+            Archive::Rpm => {
+                if let Some(payload) = crate::containers::extract_rpm_payload(data) {
+                    self.scan_obj(payload, depth + 1, CONT_OTHER);
+                }
+            }
+            Archive::Ar => {
+                let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
+                let max_tot = self.room().min(usize::MAX as u64) as usize;
+                let rem_files = self.limits.max_files.saturating_sub(self.scanned_files) as usize;
+                crate::containers::visit_ar(data, max_one, max_tot, rem_files, |name, bytes, _| {
+                    self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
+                    if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                    self.heur_member(depth + 1, name, CONT_OTHER);
+                    self.scan_obj(bytes, depth + 1, CONT_OTHER);
+                    true
+                });
             }
             Archive::Szdd => {
                 let lim = self.room().min(usize::MAX as u64) as usize;
@@ -704,6 +1330,7 @@ impl<'a> Scanner<'a> {
                         }
                     }
                     if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                    self.heur_member(depth + 1, name, container);
                     self.scan_obj(bytes, depth + 1, container);
                     true
                 });
@@ -732,6 +1359,10 @@ impl<'a> Scanner<'a> {
                         }
                     }
                     if self.done() || self.scanned_files >= self.limits.max_files { return false; }
+                    self.heur_member(depth + 1, &it.name, container);
+                    if it.encrypted {
+                        self.heur_encrypted(depth);
+                    }
                     if container == CONT_7Z || !it.data.is_empty() {
                         self.scan_obj(&it.data, depth + 1, container);
                     }
@@ -758,10 +1389,11 @@ impl<'a> Scanner<'a> {
                         }
                     }
                     self.signals.is_encrypted = true;
+                    self.heur_encrypted(depth);
                 }
             }
             Archive::Zip => {
-                // Also extract BZip2-compressed (method 12) ZIP entries via pure-Rust `bzip2-rs`
+                // Also extract BZip2-compressed (method 12) ZIP entries via the built-in bzip2 decoder (`unpack::Bz2Reader`)
                 let max_one = self.limits.max_file_size.min(usize::MAX as u64) as usize;
                 let max_tot = self.room().min(usize::MAX as u64) as usize;
                 crate::containers::visit_zip_bzip2(data, max_one, max_tot, |bz_item| {
@@ -777,13 +1409,37 @@ impl<'a> Scanner<'a> {
                 else {
                     return;
                 };
+                // OOXML as ClamAV types it: by the first entry whose name starts with `word/`, `xl/` or
+                // `ppt/` (`.xlsb` too) among the first three, or among all when one of those three is
+                // named `[Content_Types].xml` or `docProps/...`; its local header at most 30221 bytes
+                // into the file.
                 let mut cont = CONT_ZIP;
-                for name in z.file_names().flatten() {
-                    match name.as_ref() {
-                        "word/document.xml" => { cont = CONT_OOXML_WORD; if depth == 0 { self.top_type = "ooxml_docx"; } break; }
-                        "xl/workbook.xml" => { cont = CONT_OOXML_XL; if depth == 0 { self.top_type = "ooxml_xlsx"; } break; }
-                        "ppt/presentation.xml" => { cont = CONT_OOXML_PPT; if depth == 0 { self.top_type = "ooxml_pptx"; } break; }
-                        _ => {}
+                let mut ooxml_parts = false;
+                for i in 0..z.len() {
+                    let Ok(f) = z.by_index_raw(i) else { continue };
+                    if f.header_start() > 30221 || (i >= 3 && !ooxml_parts) { break; }
+                    let name = f.name().map(|c| c.into_owned()).unwrap_or_default();
+                    ooxml_parts |= name.starts_with("[Content_Types].xml") || name.starts_with("docProps/");
+                    let (c, top) = match name.split_once('/') {
+                        Some(("word", _)) => (CONT_OOXML_WORD, "ooxml_docx"),
+                        Some(("xl", _)) => (CONT_OOXML_XL, "ooxml_xlsx"),
+                        Some(("ppt", _)) => (CONT_OOXML_PPT, "ooxml_pptx"),
+                        _ => continue,
+                    };
+                    cont = c;
+                    if depth == 0 { self.top_type = top; }
+                    break;
+                }
+                // A document whose parts come later in the archive (entries reordered or padded in front)
+                // is not typed by that rule; Office still opens it, so its main part types it here.
+                if cont == CONT_ZIP {
+                    for name in z.file_names().flatten() {
+                        match name.as_ref() {
+                            "word/document.xml" => { cont = CONT_OOXML_WORD; if depth == 0 { self.top_type = "ooxml_docx"; } break; }
+                            "xl/workbook.xml" | "xl/workbook.bin" => { cont = CONT_OOXML_XL; if depth == 0 { self.top_type = "ooxml_xlsx"; } break; }
+                            "ppt/presentation.xml" => { cont = CONT_OOXML_PPT; if depth == 0 { self.top_type = "ooxml_pptx"; } break; }
+                            _ => {}
+                        }
                     }
                 }
                 let mut cdb_hits = Vec::new();
@@ -800,6 +1456,10 @@ impl<'a> Scanner<'a> {
                             file_pos += 1;
                             self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
                             let entry_name = f.name().map(|c| c.into_owned()).unwrap_or_default();
+                            if let Some(h) = self.heur.as_mut() {
+                                h.member(depth + 1, &entry_name, CONT_ZIP);
+                                if f.encrypted() { h.encrypted(depth); }
+                            }
                             is_rels = entry_name.ends_with(".rels");
                             if entry_name.to_ascii_lowercase().ends_with("vbaproject.bin") {
                                 self.signals.has_macros = true;
@@ -832,12 +1492,16 @@ impl<'a> Scanner<'a> {
                         }
                     }
                     if need_raw {
-                        // Pure-Rust fallback for ZIP method 12 (BZip2) using `bzip2-rs` (catches `clam.bz2.zip`!)
+                        // Pure-Rust fallback for ZIP method 12 (BZip2) using `unpack::Bz2Reader` (catches `clam.bz2.zip`!)
                         let Ok(mut raw) = z.by_index_raw(i) else { continue };
                         if raw.is_dir() { continue; }
                         file_pos += 1;
                         self.signals.archive_entries = self.signals.archive_entries.saturating_add(1);
                         let entry_name = raw.name().map(|c| c.into_owned()).unwrap_or_default();
+                        if let Some(h) = self.heur.as_mut() {
+                            h.member(depth + 1, &entry_name, CONT_ZIP);
+                            if raw.encrypted() { h.encrypted(depth); }
+                        }
                         if self.db.has_cdbs() {
                             cdb_hits.clear();
                             self.db.match_cdb(CONT_ZIP, data.len() as u64, &entry_name, raw.compressed_size(), raw.size(), raw.encrypted(), file_pos, Some(raw.crc32()), &mut cdb_hits);
@@ -853,7 +1517,7 @@ impl<'a> Scanner<'a> {
                         if raw.compression() == zip::CompressionMethod::BZIP2 && raw.size() <= lim {
                             let mut comp = Vec::new();
                             if (&mut raw).take(lim.saturating_add(1)).read_to_end(&mut comp).is_ok() {
-                                let _ = bzip2_rs::DecoderReader::new(comp.as_slice()).take(lim.saturating_add(1)).read_to_end(&mut buf);
+                                let _ = crate::unpack::Bz2Reader::new(comp.as_slice()).take(lim.saturating_add(1)).read_to_end(&mut buf);
                                 if buf.len() as u64 > lim { continue; }
                             }
                         } else {
@@ -917,6 +1581,15 @@ impl<'a> Scanner<'a> {
         self.offset_bounds_raw(sp.off_kind(), sp.off_sec(), sp.off_a(), sp.off_b(), obj)
     }
 
+    /// Verify the subpattern around an occurrence of its anchor at `anchor_pos`: offer every match
+    /// through it to `each` as (start, end) until `each` takes one (returns true); the result is
+    /// whether it did. The first match is offered again among the rest when `each` turns it down.
+    /// The matches share one start, the earliest any chain of the pattern's parts leading to them
+    /// has (ClamAV's match offset for a pattern split at its gaps), so neither the matches nor
+    /// their start depend on which window of the pattern is its anchor. `memo` keeps
+    /// what verifying other occurrences (in any order) found out about the parts beyond
+    /// unbounded gaps.
+    #[allow(clippy::too_many_arguments)]
     fn verify<'b>(
         &self,
         spid: u32,
@@ -924,259 +1597,346 @@ impl<'a> Scanner<'a> {
         buf: &'b [u8],
         anchor_pos: usize,
         obj: &Obj,
-        evs: &mut Vec<EV<'a>>,
-        cache: &mut HashMap<u32, (usize, Option<usize>)>,
-    ) -> Option<(usize, usize)> {
-        if !pattern::decode_into(self.db.prog(sp), evs) { return None; }
+        progs: &mut ProgCache<'a>,
+        memo: &mut HashMap<u32, VerifyMemo>,
+        each: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> bool {
+        let Some(evs) = progs.get(spid, self.db.prog(sp)) else { return false };
         let ei = sp.anchor_elem();
-        if ei >= evs.len() { return None; }
-        let estart = anchor_pos.checked_sub(sp.anchor_byte())?;
+        if ei >= evs.len() { return false; }
+        let Some(estart) = anchor_pos.checked_sub(sp.anchor_byte()) else { return false };
         let nocase = sp.flags() & SP_NOCASE != 0;
         let fullword = sp.flags() & SP_FULLWORD != 0;
         let wide = sp.flags() & SP_WIDE != 0;
-        let mut m = Matcher { buf, nocase, budget: VERIFY_BUDGET };
+        let mut m = Matcher { buf, nocase, budget: VERIFY_BUDGET, earliest: false };
 
-        let end_ok = |e: usize| !fullword || e >= buf.len() || !is_word(buf[e]);
-        let start_ok = |st: usize| {
-            if fullword && st > 0 {
-                if is_word(buf[st - 1]) { return false; }
-                if wide && st >= 2 && buf[st - 1] == 0 && is_word(buf[st - 2]) { return false; }
-            }
-            self.offset_ok(sp, st, obj)
+        // Fullword: no word character next to the match. For a wide pattern the neighbour is the
+        // two-byte character beside it (a word byte with a NUL high byte, a missing high byte
+        // at the end of the buffer counting as NUL, or for YARA as no character); other
+        // neighbours do not count.
+        let half_free = sp.flags() & SP_HALF_CHAR_FREE != 0;
+        let end_ok = |e: usize| {
+            !fullword
+                || e >= buf.len()
+                || !is_word(buf[e])
+                || (wide && buf.get(e + 1).map_or(half_free, |&hi| hi != 0))
+        };
+        let start_ok = |s: usize| {
+            let free = !fullword
+                || s == 0
+                || if wide { s < 2 || buf[s - 1] != 0 || !is_word(buf[s - 2]) } else { !is_word(buf[s - 1]) };
+            free && self.offset_ok(sp, s, obj)
         };
         let unbounded = |e: &EV| matches!(e, EV::Skip(_, pattern::UNBOUNDED));
+        let new_memo = || VerifyMemo { tail_done: usize::MAX, head: Head::Unknown };
 
-        let mut end = 0;
-        match (ei + 1..evs.len()).find(|&k| unbounded(&evs[k])) {
-            None => {
-                if !m.fwd(evs, ei, estart, &mut |e| { end = e; end_ok(e) }) { return None; }
-            }
+        // Forward from the anchor to the first end (the cheaper rejection comes first). With an
+        // unbounded gap at `j` after the anchor: the anchor's segment up to it (its earliest end
+        // leaves the most room), then all after the gap.
+        let tail = (ei + 1..evs.len()).find(|&j| unbounded(&evs[j]));
+        let (from_elem, from_pos) = match tail {
+            None => (ei, estart),
             Some(j) => {
                 let mut local_end = 0;
-                if !m.fwd(&evs[..j], ei, estart, &mut |e| { local_end = e; true }) { return None; }
-                let c = cache.entry(spid).or_insert((usize::MAX, None));
-                if local_end >= c.0 { return None; }
-                if !m.fwd(evs, j, local_end, &mut |e| { end = e; end_ok(e) }) {
-                    c.0 = c.0.min(local_end);
-                    return None;
-                }
+                if !m.fwd(&evs[..j], ei, estart, &mut |e| { local_end = e; true }) { return false; }
+                if local_end >= memo.get(&spid).map_or(usize::MAX, |x| x.tail_done) { return false; }
+                (j, local_end)
             }
+        };
+        let mut first_end = 0;
+        if !m.fwd(evs, from_elem, from_pos, &mut |e| { first_end = e; end_ok(e) }) {
+            if tail.is_some() { memo.entry(spid).or_insert_with(new_memo).tail_done = from_pos; }
+            return false;
         }
-        let mut start = 0;
+
+        // Backward from the anchor to the start.
+        let mut start = None;
         match (0..ei).rev().find(|&k| unbounded(&evs[k])) {
             None => {
-                if !m.bwd(evs, ei, estart, &mut |st| { start = st; start_ok(st) }) { return None; }
+                m.earliest = true;
+                if !m.bwd(evs, ei, estart, &mut |st| { start = Some(st); start_ok(st) }) { return false; }
+                m.earliest = false;
             }
             Some(k) => {
-                let mut local_start = 0;
-                if !m.bwd(&evs[k + 1..], ei - (k + 1), estart, &mut |st| { local_start = st; true }) { return None; }
-                // O(1) fast-reject when an exact/narrow offset starts with a literal byte run
-                if sp.off_kind() != OFF_ANY {
-                    if let Some((min_st, max_st)) = self.offset_bounds(sp, obj) {
-                        if min_st == max_st {
-                            if let Some(EV::Bytes(v, None)) = evs.first() {
-                                if !m.bytes_at(min_st, v, None) {
-                                    return None;
-                                }
-                            }
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-                let c = cache.entry(spid).or_insert((usize::MAX, None));
-                // Strictly O(N) incremental scan for `literal*anchor` (avoids O(N^2) on repeated anchors)
-                if k == 1 && !fullword && sp.off_kind() == OFF_ANY {
-                    if let EV::Bytes(v, None) = &evs[0] {
-                        if c.1 == Some(usize::MAX) {
-                            return Some((0, end));
-                        }
-                        let prev = c.1.unwrap_or(0);
-                        if local_start <= prev {
-                            return None;
-                        }
-                        let search_lo = prev.saturating_sub(v.len().saturating_sub(1));
-                        let found_pos = if !nocase && v.len() >= 2 {
-                            memchr::memmem::find(&buf[search_lo..local_start], v).map(|p| search_lo + p)
-                        } else if !nocase && v.len() == 1 {
-                            memchr::memchr(v[0], &buf[search_lo..local_start]).map(|p| search_lo + p)
-                        } else {
-                            let mut fp = None;
-                            let end_scan = local_start.saturating_sub(v.len()).min(buf.len());
-                            for p in search_lo..=end_scan {
-                                if m.bytes_at(p, v, None) {
-                                    fp = Some(p);
-                                    break;
-                                }
-                            }
-                            fp
-                        };
-                        if let Some(st) = found_pos {
-                            c.1 = Some(usize::MAX);
-                            return Some((st, end));
-                        } else {
-                            c.1 = Some(local_start);
-                            return None;
-                        }
-                    }
-                }
-                if c.1.is_some_and(|f| f != usize::MAX && local_start <= f) { return None; }
-                if !m.bwd(evs, k + 1, local_start, &mut |st| { start = st; start_ok(st) }) {
-                    c.1 = Some(c.1.map_or(local_start, |f| if f == usize::MAX { usize::MAX } else { f.max(local_start) }));
-                    return None;
-                }
+                // The anchor's segment back to the gap at `k`, then a match of the head (all
+                // before the gap) that ends early enough for some start of the segment.
+                let bounds = if matches!(sp.off_kind(), OFF_ANY | OFF_VI) { Some((0, buf.len())) } else { self.offset_bounds(sp, obj) };
+                let Some(bounds) = bounds else { return false };
+                let head = &mut memo.entry(spid).or_insert_with(new_memo).head;
+                let mut hm = Matcher { buf, nocase, budget: VERIFY_BUDGET, earliest: false };
+                let found = m.bwd(&evs[k + 1..], ei - (k + 1), estart, &mut |ls| {
+                    start = head_start(head, &mut hm, &evs[..=k], ls, bounds, &start_ok);
+                    start.is_some()
+                });
+                if !found { return false; }
             }
         }
-        Some((start, end))
+        let Some(start) = start else { return false };
+        if each(start, first_end) { return true; }
+
+        // More matches wanted: every end this occurrence leads to (the first one again too).
+        if m.fwd(evs, from_elem, from_pos, &mut |e| end_ok(e) && each(start, e)) { return true; }
+        if tail.is_some() { memo.entry(spid).or_insert_with(new_memo).tail_done = from_pos; }
+        false
     }
 
-    /// Count matches of `spid` (also optionally recording the first match start offset for ByteCmp).
-    fn count_subpat(&self, spid: u32, buf: &[u8], obj: &Obj, limit: u32, first_off: &mut Option<usize>) -> u32 {
+    /// Count matches of `spid` up to `limit`. The result depends only on the subpattern and the
+    /// buffer, so it is kept in `ss` and reused by every other rule of the round that needs the
+    /// same subpattern.
+    fn count_subpat(
+        &self,
+        spid: u32,
+        buf: &[u8],
+        obj: &Obj,
+        limit: u32,
+        ss: &mut SubSearch,
+    ) -> u32 {
         if limit == 0 { return 0; }
-        let Some(sp) = self.db.subpat(spid) else { return 0 };
+        match ss.counts.get(&spid) {
+            // counted up to at least `limit`, or every match was counted
+            Some(&(c, lim, _)) if limit <= lim || c < lim => c.min(limit),
+            _ => {
+                let mut last = None;
+                // None: a wide search left out while planning the round
+                let Some(c) = self.search_subpat(spid, buf, obj, limit, &mut last, ss) else { return 0 };
+                ss.counts.insert(spid, (c, limit, last));
+                c
+            }
+        }
+    }
+
+    /// The start of the subpattern's last match (the latest start among the matches counted, as
+    /// ClamAV keeps it for byte compares), counting every match.
+    fn last_subpat_start(&self, spid: u32, buf: &[u8], obj: &Obj, ss: &mut SubSearch) -> Option<usize> {
+        // every match was counted
+        if let Some(&(c, lim, last)) = ss.counts.get(&spid) && c < lim { return last; }
+        let mut last = None;
+        let c = self.search_subpat(spid, buf, obj, u32::MAX, &mut last, ss)?;
+        ss.counts.insert(spid, (c, u32::MAX, last));
+        last
+    }
+
+    /// The search behind `count_subpat`: verify each occurrence of the subpattern's anchor in its
+    /// window, taking the occurrences from the round's anchor index when that covers it. None only
+    /// while planning: a wide search that was noted instead of run.
+    fn search_subpat(
+        &self,
+        spid: u32,
+        buf: &[u8],
+        obj: &Obj,
+        limit: u32,
+        last_start: &mut Option<usize>,
+        ss: &mut SubSearch,
+    ) -> Option<u32> {
+        let Some(sp) = self.db.subpat(spid) else { return Some(0) };
         // Special handling for `VI:` (PE VersionInfo resource)
-        let target_buf: &[u8] = if sp.off_kind() == OFF_VI {
+        let vi = sp.off_kind() == OFF_VI;
+        let target_buf: &[u8] = if vi {
             match obj.version_info() {
-                Some(vi) => vi,
-                None => return 0,
+                Some(v) => v,
+                None => return Some(0),
             }
         } else {
             buf
         };
-        let (min_st, max_st) = if sp.off_kind() == OFF_VI {
+        let (min_st, max_st) = if vi {
             (0, target_buf.len())
         } else {
-            let Some(b) = self.offset_bounds(&sp, obj) else { return 0 };
+            let Some(b) = self.offset_bounds(&sp, obj) else { return Some(0) };
             b
         };
         let mut evs = Vec::new();
-        if !pattern::decode_into(self.db.prog(&sp), &mut evs) { return 0; }
-        let ei = sp.anchor_elem();
-        let ab = sp.anchor_byte();
-        let alen = sp.anchor_len();
-        let nocase = sp.flags() & SP_NOCASE != 0;
-        let mut cache = HashMap::new();
+        if !pattern::decode_into(self.db.prog(&sp), &mut evs) { return Some(0); }
+        let window = anchor_window(&sp, &evs, min_st, max_st, target_buf.len());
+
+        // ClamAV splits a pattern at its gaps and counts each match of the last part that a chain
+        // of the others leads to: with a gap of variable length the matches are told apart by
+        // their ends (one start can lead to several), otherwise by their starts.
+        let by_end = evs.iter().any(|e| matches!(e, EV::Skip(lo, hi) if lo != hi));
+        let mut evs_v = ProgCache::new(1);
+        let mut memo = HashMap::new();
         let mut count = 0u32;
-        let mut last_start: Option<usize> = None;
-
-        let (s_lo, s_hi) = if ei == 0 {
-            let lo = min_st.saturating_add(ab).min(target_buf.len());
-            let hi = max_st.saturating_add(ab).saturating_add(alen).min(target_buf.len());
-            (lo, hi)
-        } else {
-            (0, target_buf.len())
+        // the start, or the end, of the last match counted
+        let mut last: Option<usize> = None;
+        // Verify one candidate anchor position; true once `limit` distinct matches are counted.
+        let mut hit = |pos: usize| -> bool {
+            self.verify(spid, &sp, target_buf, pos, obj, &mut evs_v, &mut memo, &mut |st, end| {
+                // Occurrences come in order, so an end not beyond the last one counted was
+                // reached from an earlier occurrence already.
+                let new = match last {
+                    None => true,
+                    Some(l) if by_end => end > l,
+                    Some(l) => st != l,
+                };
+                if new {
+                    *last_start = Some(last_start.map_or(st, |l| l.max(st)));
+                    last = Some(if by_end { end } else { st });
+                    count += 1;
+                }
+                !by_end || count >= limit
+            });
+            count >= limit
         };
-        if s_lo > s_hi { return 0; }
-
-        if alen == 0 {
-            let mut evs_v = Vec::new();
-            for pos in min_st..=max_st {
-                if let Some((st, _)) = self.verify(spid, &sp, target_buf, pos, obj, &mut evs_v, &mut cache) {
-                    if last_start != Some(st) {
-                        if first_off.is_none() { *first_off = Some(st); }
-                        last_start = Some(st);
-                        count += 1;
-                        if count >= limit { return count; }
+        let (needle, lo, hi) = match window {
+            Window::Empty => return Some(0),
+            Window::Unanchored => {
+                if let Some(wanted) = &mut ss.planning {
+                    wanted.push(spid);
+                    return None;
+                }
+                // Where the first element admits at most three byte values at a known distance from
+                // the start, only the starts with one of them there can match.
+                match start_bytes(&evs, sp.flags() & SP_NOCASE != 0) {
+                    Some((d, set)) => {
+                        let from = min_st.saturating_add(d).min(target_buf.len());
+                        let to = max_st.saturating_add(d).saturating_add(1).min(target_buf.len()).max(from);
+                        let hay = &target_buf[from..to];
+                        let mut each = |i: usize| hit(from + i - d);
+                        let _ = match set[..] {
+                            [a] => memchr::memchr_iter(a, hay).any(&mut each),
+                            [a, b] => memchr::memchr2_iter(a, b, hay).any(&mut each),
+                            [a, b, c] => memchr::memchr3_iter(a, b, c, hay).any(&mut each),
+                            _ => (min_st..=max_st).any(&mut hit),
+                        };
+                    }
+                    None => {
+                        for pos in min_st..=max_st {
+                            if hit(pos) { break; }
+                        }
                     }
                 }
+                return Some(count);
             }
-            return count;
-        }
-
-        let needle = match evs.get(ei) {
-            Some(EV::Bytes(v, _)) if ab + alen <= v.len() => &v[ab..ab + alen],
-            _ => return 0,
+            Window::Anchor(needle, lo, hi) => (needle, lo, hi),
         };
-        if s_lo + alen > s_hi { return 0; }
-        let hay = &target_buf[s_lo..s_hi];
-        let mut evs_v = Vec::new();
-
-        if !nocase {
+        let alen = needle.len();
+        if hi - lo >= INDEX_MIN_WINDOW && !vi {
+            // a wide search the round has not planned for yet: plan (again) from the current rule
+            if ss.planning.is_none() && ss.waves_left > 0 && !ss.index.as_ref().is_some_and(|ix| ix.of_spid.contains_key(&spid)) {
+                self.plan_round(buf, obj, ss);
+            }
+            if let Some(positions) = indexed_anchor(ss, spid, buf) {
+                let from = positions.partition_point(|&p| (p as usize) < lo);
+                for &p in &positions[from..] {
+                    let p = p as usize;
+                    if p + alen > hi || hit(p) { break; }
+                }
+                return Some(count);
+            }
+        }
+        if hi - lo >= INDEX_MIN_WINDOW {
+            // planning: noted, and taken to find nothing
+            if let Some(wanted) = &mut ss.planning {
+                wanted.push(spid);
+                return None;
+            }
+        }
+        let hay = &target_buf[lo..hi];
+        if sp.flags() & SP_NOCASE == 0 {
             if alen >= 2 {
+                // every (also overlapping) occurrence
                 let finder = memchr::memmem::Finder::new(needle);
                 let mut cur = 0usize;
                 while let Some(rel) = finder.find(&hay[cur..]) {
                     let off = cur + rel;
                     cur = off + 1;
-                    if let Some((st, _)) = self.verify(spid, &sp, target_buf, s_lo + off, obj, &mut evs_v, &mut cache) {
-                        if last_start != Some(st) {
-                            if first_off.is_none() { *first_off = Some(st); }
-                            last_start = Some(st);
-                            count += 1;
-                            if count >= limit { return count; }
-                        }
-                    }
+                    if hit(lo + off) { break; }
                 }
             } else {
                 for off in memchr::memchr_iter(needle[0], hay) {
-                    if let Some((st, _)) = self.verify(spid, &sp, target_buf, s_lo + off, obj, &mut evs_v, &mut cache) {
-                        if last_start != Some(st) {
-                            if first_off.is_none() { *first_off = Some(st); }
-                            last_start = Some(st);
-                            count += 1;
-                            if count >= limit { return count; }
-                        }
-                    }
+                    if hit(lo + off) { break; }
                 }
             }
         } else {
             let b0 = needle[0];
-            let search_end = (s_hi - alen + 1).min(target_buf.len());
-            let hay1 = &target_buf[s_lo..search_end];
-            let check_rest = |pos: usize| -> bool {
-                for j in 1..alen {
-                    if LOWER[target_buf[pos + j] as usize] != needle[j] { return false; }
-                }
-                true
-            };
+            let hay1 = &target_buf[lo..(hi - alen + 1).min(target_buf.len())];
+            let rest_ok = |pos: usize| (1..alen).all(|j| LOWER[target_buf[pos + j] as usize] == needle[j]);
             if b0.is_ascii_alphabetic() {
                 for off in memchr::memchr2_iter(b0, b0.to_ascii_uppercase(), hay1) {
-                    let pos = s_lo + off;
-                    if !check_rest(pos) { continue; }
-                    if let Some((st, _)) = self.verify(spid, &sp, target_buf, pos, obj, &mut evs_v, &mut cache) {
-                        if last_start != Some(st) {
-                            if first_off.is_none() { *first_off = Some(st); }
-                            last_start = Some(st);
-                            count += 1;
-                            if count >= limit { return count; }
-                        }
-                    }
+                    if rest_ok(lo + off) && hit(lo + off) { break; }
                 }
             } else {
                 for off in memchr::memchr_iter(b0, hay1) {
-                    let pos = s_lo + off;
-                    if !check_rest(pos) { continue; }
-                    if let Some((st, _)) = self.verify(spid, &sp, target_buf, pos, obj, &mut evs_v, &mut cache) {
-                        if last_start != Some(st) {
-                            if first_off.is_none() { *first_off = Some(st); }
-                            last_start = Some(st);
-                            count += 1;
-                            if count >= limit { return count; }
-                        }
-                    }
+                    if rest_ok(lo + off) && hit(lo + off) { break; }
                 }
             }
         }
-        count
+        Some(count)
     }
 
-    fn eval_ldb(&self, sig_id: u32, trig_spid: u32, buf: &[u8], obj: &Obj) -> bool {
+    /// Learn which anchors the rules from the current one on are going to search for, and index
+    /// them: dry-run the rules with every wide search whose anchor positions are not known yet
+    /// taken to find nothing (the usual outcome), noting those searches in the order the rules ask
+    /// for them. Narrow searches run for real and their results are kept. Nothing wide is searched
+    /// here: a group of anchors is scanned when the evaluation first needs one of them. When it
+    /// needs one that was not foreseen (because an anchor did occur), the round plans again.
+    fn plan_round(&self, buf: &[u8], obj: &Obj, ss: &mut SubSearch) {
+        ss.waves_left -= 1;
+        let rules = ss.rules;
+        ss.planning = Some(Vec::new());
+        for &(sig_id, spid) in &rules[ss.next.min(rules.len())..] {
+            self.eval_ldb(sig_id, spid, buf, obj, ss);
+        }
+        let wanted = ss.planning.take().unwrap_or_default();
+        let first = ss.index.is_none();
+        let ix = ss.index.get_or_insert_with(AnchorIndex::default);
+        let mut evs = Vec::new();
+        for spid in wanted {
+            if ix.of_spid.contains_key(&spid) { continue; }
+            let nid = match self.floating_anchor(spid, buf, obj, &mut evs) {
+                None => NOT_INDEXED,
+                Some(key) => match ix.by_key.get(&key) {
+                    Some(&nid) => nid,
+                    None => match ix.add_needle(key) {
+                        Some(nid) => nid,
+                        // all groups full: the rest is searched directly
+                        None => {
+                            ss.waves_left = 0;
+                            break;
+                        }
+                    },
+                },
+            };
+            ix.of_spid.insert(spid, nid);
+        }
+        // a pass over one group costs a few direct searches
+        if first && (ix.needles.len() < INDEX_MIN_NEEDLES || ix.needles.len() < 4 * ix.groups.len()) {
+            ss.index = None;
+            ss.waves_left = 0;
+        }
+    }
+
+    /// The anchor `search_subpat` would look for over a wide window of `buf`; None when the
+    /// subpattern is searched some other way (VersionInfo, no or short anchor, narrow window).
+    fn floating_anchor(&self, spid: u32, buf: &[u8], obj: &Obj, evs: &mut Vec<EV<'a>>) -> Option<AnchorKey> {
+        let sp = self.db.subpat(spid)?;
+        if sp.off_kind() == OFF_VI { return None; }
+        let (min_st, max_st) = self.offset_bounds(&sp, obj)?;
+        if !pattern::decode_into(self.db.prog(&sp), evs) { return None; }
+        let Window::Anchor(needle, lo, hi) = anchor_window(&sp, evs, min_st, max_st, buf.len()) else { return None };
+        if !(3..=4).contains(&needle.len()) || hi - lo < INDEX_MIN_WINDOW { return None; }
+        let mut bytes = [0u8; 4];
+        bytes[..needle.len()].copy_from_slice(needle);
+        Some((bytes, needle.len() as u8, sp.flags() & SP_NOCASE != 0))
+    }
+
+    fn eval_ldb(&self, sig_id: u32, trig_spid: u32, buf: &[u8], obj: &Obj, ss: &mut SubSearch) -> bool {
         let Some(sig) = self.db.sig(sig_id) else { return false };
         if !self.cons_ok(&sig, obj) { return false; }
         let nsub = sig.nsub().min(64);
         let mut memo: [(u32, u32); 64] = [(0, 0); 64];
-        let mut match_offs: [Option<usize>; 64] = [None; 64];
         if trig_spid != u32::MAX {
             for idx in 0..nsub {
                 match self.db.sig_sub(&sig, idx) {
                     Some(SigSub::Hex1(sp0)) if sp0 == trig_spid => memo[idx] = (1, 1),
                     Some(SigSub::Hex2(sp0, sp1)) if sp0 == trig_spid || sp1 == trig_spid => memo[idx] = (1, 1),
+                    Some(SigSub::HexN(first, n)) if self.db.sub_list(first, n).contains(&trig_spid) => memo[idx] = (1, 1),
                     _ => {}
                 }
             }
         }
         let expr = self.db.expr(&sig);
-        self.eval_expr_lazy(expr, &sig, buf, obj, &mut memo, &mut match_offs, 0).0 > 0
+        self.eval_expr_lazy(expr, &sig, buf, obj, &mut memo, 0, ss)
     }
 
     fn sub_cost(&self, sig: &Sig, idx: usize, memo: &[(u32, u32); 64]) -> u32 {
@@ -1194,6 +1954,8 @@ impl<'a> Scanner<'a> {
             }
             Some(SigSub::Hex2(_, _)) => 40,
             Some(SigSub::ByteCmp(_)) => 50,
+            Some(SigSub::IntTest(..)) => 2,
+            Some(SigSub::HexN(_, n)) => n.saturating_mul(40).min(5000),
             Some(SigSub::Pcre(_)) => 1000,
             None => 0,
         }
@@ -1207,64 +1969,58 @@ impl<'a> Scanner<'a> {
         buf: &[u8],
         obj: &Obj,
         memo: &mut [(u32, u32); 64],
-        match_offs: &mut [Option<usize>; 64],
         depth: u8,
+        ss: &mut SubSearch,
     ) -> u32 {
         if idx >= 64 || need == 0 { return 0; }
         if memo[idx].1 >= need { return memo[idx].0; }
         let c = match self.db.sig_sub(sig, idx) {
-            Some(SigSub::Hex1(sp0)) => self.count_subpat(sp0, buf, obj, need, &mut match_offs[idx]),
+            Some(SigSub::Hex1(sp0)) => self.count_subpat(sp0, buf, obj, need, ss),
             Some(SigSub::Hex2(sp0, sp1)) => {
-                let c0 = self.count_subpat(sp0, buf, obj, need, &mut match_offs[idx]);
+                let c0 = self.count_subpat(sp0, buf, obj, need, ss);
                 let rem = need.saturating_sub(c0);
-                let c1 = if rem > 0 { self.count_subpat(sp1, buf, obj, rem, &mut match_offs[idx]) } else { 0 };
+                let c1 = if rem > 0 { self.count_subpat(sp1, buf, obj, rem, ss) } else { 0 };
                 c0.saturating_add(c1)
             }
             Some(SigSub::ByteCmp(bcid)) => {
-                if let Some(bc) = self.db.bytecmp_rec(bcid) {
-                    let t = bc.trig_sub as usize;
-                    // Ensure we have the exact byte offset of the trigger subsignature!
-                    if match_offs[t].is_none() {
-                        memo[t] = (0, 0);
-                        self.eval_sub_count(sig, t, 1, buf, obj, memo, match_offs, depth + 1);
+                // ClamAV compares once the whole object is matched, from the start of the
+                // trigger subsignature's last match.
+                let Some(bc) = self.db.bytecmp_rec(bcid) else { return 0 };
+                let trig = bc.trig_sub as usize;
+                let last = match self.db.sig_sub(sig, trig) {
+                    Some(SigSub::Hex1(sp0)) => self.last_subpat_start(sp0, buf, obj, ss),
+                    Some(SigSub::Hex2(sp0, sp1)) => {
+                        let l0 = self.last_subpat_start(sp0, buf, obj, ss);
+                        l0.max(self.last_subpat_start(sp1, buf, obj, ss))
                     }
-                    if let Some(base) = match_offs[t] {
-                        let p = base as isize + bc.rel_off as isize;
-                        if p >= 0 && (p as usize) + (bc.nbytes as usize) <= buf.len() {
-                            let s = &buf[p as usize..p as usize + bc.nbytes as usize];
-                            let v: i64 = match (bc.nbytes, bc.big_endian) {
-                                (1, _) => s[0] as i64,
-                                (2, true) => u16::from_be_bytes([s[0], s[1]]) as i64,
-                                (2, false) => u16::from_le_bytes([s[0], s[1]]) as i64,
-                                (4, true) => u32::from_be_bytes(s.try_into().unwrap()) as i64,
-                                (4, false) => u32::from_le_bytes(s.try_into().unwrap()) as i64,
-                                (8, true) => u64::from_be_bytes(s.try_into().unwrap()) as i64,
-                                (8, false) => u64::from_le_bytes(s.try_into().unwrap()) as i64,
-                                _ => 0,
-                            };
-                            let ok = match bc.op {
-                                b'>' => v > bc.val,
-                                b'<' => v < bc.val,
-                                _ => v == bc.val,
-                            };
-                            ok as u32
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
+                    // An earlier byte compare as trigger: offsets count from the start of the
+                    // object once it holds. Later byte compares and PCREs never trigger.
+                    Some(SigSub::ByteCmp(_)) if trig < idx => {
+                        (self.eval_sub_count(sig, trig, 1, buf, obj, memo, depth + 1, ss) > 0).then_some(0)
                     }
-                } else {
-                    0
+                    _ => None,
+                };
+                last.is_some_and(|start| bytecmp_matches(&bc, buf, start)) as u32
+            }
+            Some(SigSub::IntTest(off, len)) => int_test(self.db.expr_slice(off as usize, len as usize), buf) as u32,
+            Some(SigSub::HexN(first, n)) => {
+                let mut c = 0u32;
+                for &spid in self.db.sub_list(first, n) {
+                    if c >= need { break; }
+                    c = c.saturating_add(self.count_subpat(spid, buf, obj, need - c, ss));
                 }
+                c
             }
             Some(SigSub::Pcre(pid)) => {
                 if depth > 8 {
                     0
                 } else if let Some(pr) = self.db.pcre_rec(pid) {
                     let trig = self.db.expr_slice(pr.trig_off(), pr.trig_len());
-                    if trig.is_empty() || self.eval_expr_lazy(trig, sig, buf, obj, memo, match_offs, depth + 1).0 > 0 {
-                        if let Some(cre) = self.db.pcre_regex(pid) {
+                    if trig.is_empty() || self.eval_expr_lazy(trig, sig, buf, obj, memo, depth + 1, ss) {
+                        if ss.planning.is_some() {
+                            // planning the round: taken to find nothing, like wide searches
+                            0
+                        } else if let Some(cre) = self.db.pcre_regex(pid) {
                             let start_off = if pr.off_kind() == OFF_ANY {
                                 Some(0usize)
                             } else {
@@ -1274,6 +2030,9 @@ impl<'a> Scanner<'a> {
                                 let hay = &buf[so.min(buf.len())..];
                                 let max_shift = pr.off_b() as usize;
                                 match cre.as_ref() {
+                                    CompiledRegex::Fast(re) if pr.yflags() & PCRE_YFULLWORD != 0 => {
+                                        yara_fullword_match(re, buf, so, pr.yflags() & PCRE_YWIDE != 0) as u32
+                                    }
                                     CompiledRegex::Fast(re) => {
                                         if pr.flags() & PCRE_G != 0 && need > 1 {
                                             re.find_iter(hay)
@@ -1321,6 +2080,15 @@ impl<'a> Scanner<'a> {
         c
     }
 
+    /// Evaluate a logical expression with the results clamscan gives (established with probes).
+    /// Every part that holds passes a match count and a set of subsignatures on to the part around
+    /// it; a part that does not hold passes on nothing:
+    /// - a subsignature holds when it matched, and passes on its matches and itself;
+    /// - `&` and `|` hold as usual, and pass on what their operands pass on;
+    /// - `i<op>X` holds when the match count of subsignature `i` passes (a `,Y` is ignored), and
+    ///   passes on that count and `i`, even when the count is 0;
+    /// - `(...)<op>X,Y` holds when the count passed on from inside passes and, with Y > 0, at
+    ///   least Y subsignatures were passed on; it passes on the count but no subsignatures.
     fn eval_expr_lazy(
         &self,
         code: &[u8],
@@ -1328,9 +2096,9 @@ impl<'a> Scanner<'a> {
         buf: &[u8],
         obj: &Obj,
         memo: &mut [(u32, u32); 64],
-        match_offs: &mut [Option<usize>; 64],
         depth: u8,
-    ) -> (u32, u64) {
+        ss: &mut SubSearch,
+    ) -> bool {
         enum Node {
             Sub(u8),
             And(usize, usize),
@@ -1349,111 +2117,132 @@ impl<'a> Scanner<'a> {
                     i += 2;
                 }
                 EX_AND | EX_OR => {
-                    let (Some(b), Some(a)) = (st.pop(), st.pop()) else { return (0, 0) };
+                    let (Some(b), Some(a)) = (st.pop(), st.pop()) else { return false };
                     let id = nodes.len();
                     nodes.push(if code[i] == EX_AND { Node::And(a, b) } else { Node::Or(a, b) });
                     st.push(id);
                     i += 1;
                 }
                 EX_CMP if i + 10 <= code.len() => {
-                    let Some(x) = st.pop() else { return (0, 0) };
+                    let Some(x) = st.pop() else { return false };
                     let id = nodes.len();
                     nodes.push(Node::Cmp(x, code[i + 1], rd32(code, i + 2), rd32(code, i + 6)));
                     st.push(id);
                     i += 10;
                 }
-                _ => return (0, 0),
+                _ => return false,
             }
         }
-        let Some(root) = st.pop() else { return (0, 0) };
+        let Some(root) = st.pop() else { return false };
 
-        fn node_cost(s: &Scanner, sig: &Sig, nodes: &[Node], id: usize, memo: &[(u32, u32); 64]) -> u32 {
-            match nodes[id] {
-                Node::Sub(idx) => s.sub_cost(sig, idx as usize, memo),
-                Node::And(a, b) => node_cost(s, sig, nodes, a, memo).min(node_cost(s, sig, nodes, b, memo)),
-                Node::Or(a, b) => node_cost(s, sig, nodes, a, memo).saturating_add(node_cost(s, sig, nodes, b, memo)),
-                Node::Cmp(x, _, _, _) => node_cost(s, sig, nodes, x, memo).saturating_add(50),
-            }
-        }
-
-        fn eval_node(
-            s: &Scanner,
-            sig: &Sig,
-            nodes: &[Node],
-            id: usize,
-            need: u32,
-            buf: &[u8],
-            obj: &Obj,
-            memo: &mut [(u32, u32); 64],
-            match_offs: &mut [Option<usize>; 64],
+        /// What every node of one evaluation shares.
+        struct Ctx<'c> {
+            s: &'c Scanner<'c>,
+            sig: &'c Sig<'c>,
+            nodes: &'c [Node],
+            buf: &'c [u8],
+            obj: &'c Obj<'c>,
             depth: u8,
-        ) -> (u32, u64) {
-            match nodes[id] {
+        }
+
+        fn node_cost(cx: &Ctx, id: usize, memo: &[(u32, u32); 64]) -> u32 {
+            match cx.nodes[id] {
+                Node::Sub(idx) => cx.s.sub_cost(cx.sig, idx as usize, memo),
+                Node::And(a, b) => node_cost(cx, a, memo).min(node_cost(cx, b, memo)),
+                Node::Or(a, b) => node_cost(cx, a, memo).saturating_add(node_cost(cx, b, memo)),
+                Node::Cmp(x, _, _, _) => node_cost(cx, x, memo).saturating_add(50),
+            }
+        }
+
+        fn passes(op: u8, c: u32, n: u32) -> bool {
+            match op {
+                b'=' => c == n,
+                b'>' => c > n,
+                _ => c < n,
+            }
+        }
+
+        /// (holds, count, subsignatures) of node `id`. Counts are exact up to `need` (larger
+        /// ones may be cut to at least `need`); `need` 0 asks whether it holds only. With `ids`
+        /// set an `|` evaluates both operands, for an enclosing group that counts subsignatures.
+        fn eval_node(cx: &Ctx, id: usize, need: u32, ids: bool, memo: &mut [(u32, u32); 64], ss: &mut SubSearch) -> (bool, u32, u64) {
+            const MAX_NEED: u32 = 100_000;
+            let count = |idx: u8, need: u32, memo: &mut [(u32, u32); 64], ss: &mut SubSearch| {
+                cx.s.eval_sub_count(cx.sig, idx as usize, need, cx.buf, cx.obj, memo, cx.depth, ss)
+            };
+            match cx.nodes[id] {
                 Node::Sub(idx) => {
-                    let c = s.eval_sub_count(sig, idx as usize, need, buf, obj, memo, match_offs, depth);
-                    let mask = if c > 0 && idx < 64 { 1u64 << idx } else { 0 };
-                    (c, mask)
+                    let c = count(idx, need.max(1), memo, ss);
+                    if c > 0 && idx < 64 { (true, c, 1u64 << idx) } else { (false, 0, 0) }
                 }
-                Node::And(a, b) => {
-                    let (first, second) = if node_cost(s, sig, nodes, a, memo) <= node_cost(s, sig, nodes, b, memo) {
-                        (a, b)
-                    } else {
-                        (b, a)
-                    };
-                    let va = eval_node(s, sig, nodes, first, need, buf, obj, memo, match_offs, depth);
-                    if va.0 == 0 { return (0, 0); }
-                    let vb = eval_node(s, sig, nodes, second, need, buf, obj, memo, match_offs, depth);
-                    if vb.0 == 0 { return (0, 0); }
-                    (va.0.saturating_add(vb.0), va.1 | vb.1)
-                }
-                Node::Or(a, b) => {
-                    let (first, second) = if node_cost(s, sig, nodes, a, memo) <= node_cost(s, sig, nodes, b, memo) {
-                        (a, b)
-                    } else {
-                        (b, a)
-                    };
-                    let va = eval_node(s, sig, nodes, first, need, buf, obj, memo, match_offs, depth);
-                    if need == 1 && va.0 > 0 { return va; }
-                    let vb = eval_node(s, sig, nodes, second, need, buf, obj, memo, match_offs, depth);
-                    (va.0.saturating_add(vb.0), va.1 | vb.1)
+                Node::And(a, b) | Node::Or(a, b) => {
+                    let and = matches!(cx.nodes[id], Node::And(..));
+                    let (first, second) = if node_cost(cx, a, memo) <= node_cost(cx, b, memo) { (a, b) } else { (b, a) };
+                    let va = eval_node(cx, first, need, ids, memo, ss);
+                    if and && !va.0 { return (false, 0, 0); }
+                    if !and && va.0 && !ids && va.1 >= need { return va; }
+                    let vb = eval_node(cx, second, need, ids, memo, ss);
+                    // (an `&` whose first operand is false returned above)
+                    if !(vb.0 || (!and && va.0)) { return (false, 0, 0); }
+                    (true, va.1.saturating_add(vb.1), va.2 | vb.2)
                 }
                 Node::Cmp(x, op, n, m) => {
-                    let sub_need = n.saturating_add(1).min(100_000);
-                    let vx = eval_node(s, sig, nodes, x, sub_need, buf, obj, memo, match_offs, depth);
-                    let distinct = vx.1.count_ones();
-                    let ok = match op {
-                        b'=' => vx.0 == n && (m == u32::MAX || distinct == m),
-                        b'>' => vx.0 > n && (m == u32::MAX || distinct > m),
-                        _ => vx.0 < n && (m == u32::MAX || distinct < m),
-                    };
-                    if ok { (1, vx.1) } else { (0, 0) }
+                    let sub_need = n.saturating_add(1).max(need).min(MAX_NEED);
+                    if let Node::Sub(idx) = cx.nodes[x] {
+                        // one subsignature: `,Y` is ignored, and `i` is passed on even at 0
+                        // matches
+                        let c = count(idx, sub_need, memo, ss);
+                        let bit = if idx < 64 { 1u64 << idx } else { 0 };
+                        return if passes(op, c, n) { (true, c, bit) } else { (false, 0, 0) };
+                    }
+                    let distinct = if m == u32::MAX { 0 } else { m };
+                    let vx = eval_node(cx, x, sub_need, distinct > 0, memo, ss);
+                    let (c, set) = if vx.0 { (vx.1, vx.2) } else { (0, 0) };
+                    if passes(op, c, n) && set.count_ones() >= distinct { (true, c, 0) } else { (false, 0, 0) }
                 }
             }
         }
 
-        eval_node(self, sig, &nodes, root, 1, buf, obj, memo, match_offs, depth)
+        let cx = Ctx { s: self, sig, nodes: &nodes, buf, obj, depth };
+        eval_node(&cx, root, 0, false, memo, ss).0
     }
 
-    fn eval_triggered_ldbs(&mut self, triggered: &mut Vec<(u32, u32)>, buf: &[u8], obj: &mut Obj) {
-        triggered.sort_unstable_by_key(|&(sig_id, _)| sig_id);
-        triggered.dedup_by_key(|&mut (sig_id, _)| sig_id);
-        for &(sig_id, spid) in triggered.iter() {
-            if self.eval_ldb(sig_id, spid, buf, obj) {
-                if let Some(sig) = self.db.sig(sig_id) {
-                    if self.record_hit(obj, sig.name_off()) { return; }
-                }
+    /// Body signatures of `targets` on `buf`, which `obj` describes for offsets and conditions;
+    /// the targets with patterns are scanned in order, two per pass. True once scanning is done.
+    fn scan_content(&mut self, buf: &[u8], targets: &[u32], obj: &Obj) -> bool {
+        let mut triggered_ldbs: Vec<(u32, u32)> = Vec::new();
+        let mut matched_ndbs: Vec<u32> = Vec::new();
+        let mut active = targets.iter().copied().filter(|&t| self.db.has_patterns_for(t));
+        while let Some(t0) = active.next() {
+            let t1 = active.next();
+            self.scan_patterns(buf, t0, t1, obj, &mut matched_ndbs, &mut triggered_ldbs);
+        }
+        // tiny unanchorable fallback LDB list for the active targets
+        for chunk in self.db.fallback_ldbs().chunks_exact(2) {
+            if targets.contains(&chunk[0]) {
+                triggered_ldbs.push((chunk[1], u32::MAX));
             }
         }
+        for sig_id in matched_ndbs {
+            if let Some(sig) = self.db.sig(sig_id) {
+                if self.record_hit(sig.name_off()) { return true; }
+            }
+        }
+        if !triggered_ldbs.is_empty() {
+            self.eval_triggered_ldbs(&mut triggered_ldbs, buf, obj);
+        }
+        self.done()
     }
 
-    fn collect_triggered_ldbs(&self, triggered: &mut Vec<(u32, u32)>, buf: &[u8], obj: &Obj, out: &mut Vec<String>) {
+    fn eval_triggered_ldbs(&mut self, triggered: &mut Vec<(u32, u32)>, buf: &[u8], obj: &Obj) {
         triggered.sort_unstable_by_key(|&(sig_id, _)| sig_id);
         triggered.dedup_by_key(|&mut (sig_id, _)| sig_id);
-        for &(sig_id, spid) in triggered.iter() {
-            if self.eval_ldb(sig_id, spid, buf, obj) {
+        let mut ss = SubSearch::new(triggered, buf);
+        for (i, &(sig_id, spid)) in triggered.iter().enumerate() {
+            ss.next = i;
+            if self.eval_ldb(sig_id, spid, buf, obj, &mut ss) {
                 if let Some(sig) = self.db.sig(sig_id) {
-                    out.push(self.db.name(sig.name_off()).to_string());
-                    if !self.allmatch { return; }
+                    if self.record_hit(sig.name_off()) { return; }
                 }
             }
         }
@@ -1465,35 +2254,36 @@ impl<'a> Scanner<'a> {
         tgt: u32,
         obj: &Obj,
         cands: &mut Vec<u32>,
-        evs: &mut Vec<EV<'a>>,
-        cache: &mut HashMap<u32, (usize, Option<usize>)>,
+        evs: &mut ProgCache<'a>,
+        memo: &mut HashMap<u32, VerifyMemo>,
         matched_ndbs: &mut Vec<u32>,
         triggered_ldbs: &mut Vec<(u32, u32)>,
     ) -> bool {
         let Some(ft) = self.db.fixed_table(tgt) else { return false };
+        let len = buf.len() as i64;
         let sections = obj.exe.as_ref().map(|e| e.sections.as_slice()).unwrap_or(&[]);
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(ft.regions.len() / 4);
-        for chunk in ft.regions.chunks_exact(4) {
-            let kind = (chunk[0] & 0xFF) as u8;
-            let sec = ((chunk[0] >> 8) & 0xFF) as u8;
-            let lo_d = chunk[1] as i32 as i64;
-            let hi_d = chunk[2] as i32 as i64;
-            let base: Option<i64> = match kind {
-                OFF_ABS => Some(0),
-                OFF_EOF => Some(buf.len() as i64),
-                OFF_EP => obj.exe.as_ref().and_then(|e| e.ep).map(|x| x as i64),
-                OFF_SEC => sections.get(sec as usize).map(|s| s.raw_off as i64),
-                OFF_SL => sections.last().map(|s| s.raw_off as i64),
-                _ => None,
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for g in ft.groups {
+            let base: i64 = match g.kind {
+                OFF_ABS => 0,
+                OFF_EOF => len,
+                OFF_EP => match obj.exe.as_ref().and_then(|e| e.ep) { Some(ep) => ep as i64, None => continue },
+                OFF_SEC => match sections.get(g.sec as usize) { Some(s) => s.raw_off as i64, None => continue },
+                OFF_SL => match sections.last() { Some(s) => s.raw_off as i64, None => continue },
+                _ => continue,
             };
-            if let Some(b) = base {
-                let lo = (b + lo_d).max(0) as usize;
-                let hi = (b + hi_d).max(0).min(buf.len() as i64) as usize;
-                if lo < hi { ranges.push((lo, hi)); }
+            // Windows are sorted and disjoint: skip those ending before the buffer, stop at the first past its end.
+            // (The base can be any 64-bit value from an executable header, hence the saturating adds.)
+            let first = g.wins.partition_point(|&(_, hi)| base.saturating_add(hi as i64) <= 0);
+            for &(lo, hi) in &g.wins[first..] {
+                let lo = base.saturating_add(lo as i64);
+                if lo >= len { break; }
+                ranges.push((lo.max(0) as usize, base.saturating_add(hi as i64).min(len) as usize));
             }
         }
         if ranges.is_empty() { return false; }
-        ranges.sort_unstable();
+        // Each group's ranges are already in order; the stable sort merges those runs.
+        ranges.sort();
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
         for (lo, hi) in ranges {
             if let Some(last) = merged.last_mut() {
@@ -1502,40 +2292,47 @@ impl<'a> Scanner<'a> {
             merged.push((lo, hi));
         }
 
+        let l1 = Level1::new([ft.anchor4, None], [ft.short, None]);
         for (lo, hi) in merged {
-            let end_pos = hi.min(buf.len().saturating_sub(1));
-            for i in lo..end_pos {
-                if i + 2 > buf.len() { break; }
+            let hi = hi.min(buf.len().saturating_sub(1));
+            if lo >= hi { continue; }
+            // true: a signature matched and the scan is done
+            let mut probe = |i: usize| -> bool {
                 let full4 = i + 4 <= buf.len();
                 let full3 = i + 3 <= buf.len();
-                let k = u32::from_le_bytes([buf[i], buf[i + 1], if full3 { buf[i + 2] } else { 0 }, if full4 { buf[i + 3] } else { 0 }]);
+                let k = if full4 {
+                    u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]])
+                } else {
+                    u32::from_le_bytes([buf[i], buf[i + 1], if full3 { buf[i + 2] } else { 0 }, 0])
+                };
                 cands.clear();
                 if full4 {
                     if let Some(t) = ft.anchor4 {
-                        let h = mix32(k);
+                        let h = anchor_hash(k);
                         if t.test_hash(h) { t.probe_bucket(k, h, buf, i, cands); }
                     }
                 }
-                if let Some(t) = ft.short {
-                    if t.test_u16(k as u16) { t.probe_u16(k, full3, buf, i, cands); }
-                }
-                if !cands.is_empty() {
-                    for &spid in cands.iter() {
-                        let Some(sp) = self.db.subpat(spid) else { continue };
-                        if self.verify(spid, &sp, buf, i, obj, evs, cache).is_none() { continue; }
-                        for &sig_id in self.db.refs(&sp) {
-                            if let Some(sig) = self.db.sig(sig_id) {
-                                if sig.kind() == KIND_NDB {
-                                    matched_ndbs.push(sig_id);
-                                    if !self.allmatch { return true; }
-                                } else {
-                                    triggered_ldbs.push((sig_id, spid));
-                                }
+                if let Some(t) = ft.short { t.probe(k, full3, buf, i, cands); }
+                for &spid in cands.iter() {
+                    let Some(sp) = self.db.subpat(spid) else { continue };
+                    if !self.verify(spid, &sp, buf, i, obj, evs, memo, &mut |_, _| true) { continue; }
+                    for &sig_id in self.db.refs(&sp) {
+                        if let Some(sig) = self.db.sig(sig_id) {
+                            if sig.kind() == KIND_NDB {
+                                matched_ndbs.push(sig_id);
+                                if !self.allmatch { return true; }
+                            } else {
+                                triggered_ldbs.push((sig_id, spid));
                             }
                         }
                     }
                 }
-            }
+                false
+            };
+            // the blocks of the window through the first-level filters, the rest position by position
+            let mut slow = |j: usize| (lo + j..lo + j + LEVEL1_BLOCK).any(&mut probe);
+            let Some(j) = l1.scan(&buf[lo..(hi + 3).min(buf.len())], &mut slow) else { return true };
+            if (lo + j..hi).any(&mut probe) { return true; }
         }
         false
     }
@@ -1551,12 +2348,12 @@ impl<'a> Scanner<'a> {
     ) {
         if buf.len() < 2 { return; }
         let mut cands: Vec<u32> = Vec::with_capacity(16);
-        let mut evs: Vec<EV<'a>> = Vec::with_capacity(16);
-        let mut cache: HashMap<u32, (usize, Option<usize>)> = HashMap::new();
+        let mut evs = ProgCache::new(PROG_CACHE_SLOTS);
+        let mut memo: HashMap<u32, VerifyMemo> = HashMap::new();
 
-        if self.scan_fixed(buf, t0, obj, &mut cands, &mut evs, &mut cache, matched_ndbs, triggered_ldbs) { return; }
+        if self.scan_fixed(buf, t0, obj, &mut cands, &mut evs, &mut memo, matched_ndbs, triggered_ldbs) { return; }
         if let Some(t) = t1 {
-            if self.scan_fixed(buf, t, obj, &mut cands, &mut evs, &mut cache, matched_ndbs, triggered_ldbs) { return; }
+            if self.scan_fixed(buf, t, obj, &mut cands, &mut evs, &mut memo, matched_ndbs, triggered_ldbs) { return; }
         }
 
         let mut a4_0 = self.db.anchor_table(t0);
@@ -1567,10 +2364,10 @@ impl<'a> Scanner<'a> {
         if sh_0.is_none() { sh_0 = sh_1.take(); }
         if a4_0.is_none() && sh_0.is_none() { return; }
 
-        let mut verify_cands = |pos: usize, cands: &mut Vec<u32>, evs: &mut Vec<EV<'a>>, cache: &mut HashMap<u32, (usize, Option<usize>)>| -> bool {
+        let mut verify_cands = |pos: usize, cands: &mut Vec<u32>, evs: &mut ProgCache<'a>, memo: &mut HashMap<u32, VerifyMemo>| -> bool {
             for &spid in cands.iter() {
                 let Some(sp) = self.db.subpat(spid) else { continue };
-                if self.verify(spid, &sp, buf, pos, obj, evs, cache).is_none() { continue; }
+                if !self.verify(spid, &sp, buf, pos, obj, evs, memo, &mut |_, _| true) { continue; }
                 for &sig_id in self.db.refs(&sp) {
                     if let Some(sig) = self.db.sig(sig_id) {
                         if sig.kind() == KIND_NDB {
@@ -1585,138 +2382,34 @@ impl<'a> Scanner<'a> {
             false
         };
 
-        let mut i = 0usize;
-        let main_end = buf.len().saturating_sub(7);
-
-        macro_rules! probe_one {
-            ($pos:expr, $k:expr, $h:expr) => {{
-                cands.clear();
-                if let Some(t) = a4_0 { if t.test_hash($h) { t.probe_bucket($k, $h, buf, $pos, &mut cands); } }
-                if let Some(t) = a4_1 { if t.test_hash($h) { t.probe_bucket($k, $h, buf, $pos, &mut cands); } }
-                if let Some(t) = sh_0 { if t.test_u16($k as u16) { t.probe_u16($k, true, buf, $pos, &mut cands); } }
-                if let Some(t) = sh_1 { if t.test_u16($k as u16) { t.probe_u16($k, true, buf, $pos, &mut cands); } }
-                if !cands.is_empty() && verify_cands($pos, &mut cands, &mut evs, &mut cache) { return; }
-            }};
-        }
-
-        match (a4_0, a4_1, sh_0, sh_1) {
-            (Some(t0), Some(t1), Some(s0), Some(s1)) => {
-                while i < main_end {
-                    let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                    let k0 = w as u32; let k1 = (w >> 8) as u32; let k2 = (w >> 16) as u32; let k3 = (w >> 24) as u32;
-                    let h0 = mix32(k0); let h1 = mix32(k1); let h2 = mix32(k2); let h3 = mix32(k3);
-                    let m0 = t0.test_hash(h0) | t1.test_hash(h0) | s0.test_u16(k0 as u16) | s1.test_u16(k0 as u16);
-                    let m1 = t0.test_hash(h1) | t1.test_hash(h1) | s0.test_u16(k1 as u16) | s1.test_u16(k1 as u16);
-                    let m2 = t0.test_hash(h2) | t1.test_hash(h2) | s0.test_u16(k2 as u16) | s1.test_u16(k2 as u16);
-                    let m3 = t0.test_hash(h3) | t1.test_hash(h3) | s0.test_u16(k3 as u16) | s1.test_u16(k3 as u16);
-                    if m0 | m1 | m2 | m3 {
-                        if m0 { probe_one!(i, k0, h0); }
-                        if m1 { probe_one!(i + 1, k1, h1); }
-                        if m2 { probe_one!(i + 2, k2, h2); }
-                        if m3 { probe_one!(i + 3, k3, h3); }
-                    }
-                    i += 4;
-                }
+        let mut probe = |pos: usize, k: u32, full3: bool, cands: &mut Vec<u32>, evs: &mut ProgCache<'a>, memo: &mut HashMap<u32, VerifyMemo>| -> bool {
+            cands.clear();
+            if pos + 4 <= buf.len() {
+                let h = anchor_hash(k);
+                if let Some(t) = a4_0 { if t.test_hash(h) { t.probe_bucket(k, h, buf, pos, cands); } }
+                if let Some(t) = a4_1 { if t.test_hash(h) { t.probe_bucket(k, h, buf, pos, cands); } }
             }
-            (Some(t0), Some(t1), Some(s0), None) => {
-                while i < main_end {
-                    let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                    let k0 = w as u32; let k1 = (w >> 8) as u32; let k2 = (w >> 16) as u32; let k3 = (w >> 24) as u32;
-                    let h0 = mix32(k0); let h1 = mix32(k1); let h2 = mix32(k2); let h3 = mix32(k3);
-                    let m0 = t0.test_hash(h0) | t1.test_hash(h0) | s0.test_u16(k0 as u16);
-                    let m1 = t0.test_hash(h1) | t1.test_hash(h1) | s0.test_u16(k1 as u16);
-                    let m2 = t0.test_hash(h2) | t1.test_hash(h2) | s0.test_u16(k2 as u16);
-                    let m3 = t0.test_hash(h3) | t1.test_hash(h3) | s0.test_u16(k3 as u16);
-                    if m0 | m1 | m2 | m3 {
-                        if m0 { probe_one!(i, k0, h0); }
-                        if m1 { probe_one!(i + 1, k1, h1); }
-                        if m2 { probe_one!(i + 2, k2, h2); }
-                        if m3 { probe_one!(i + 3, k3, h3); }
-                    }
-                    i += 4;
-                }
+            if let Some(t) = sh_0 { t.probe(k, full3, buf, pos, cands); }
+            if let Some(t) = sh_1 { t.probe(k, full3, buf, pos, cands); }
+            !cands.is_empty() && verify_cands(pos, cands, evs, memo)
+        };
+        // Blocks of LEVEL1_BLOCK positions through the first-level filters; a block in which some
+        // position passes is probed position by position, in order.
+        let mut slow = |i: usize| -> bool {
+            for pos in i..i + LEVEL1_BLOCK {
+                let k = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+                if probe(pos, k, true, &mut cands, &mut evs, &mut memo) { return true; }
             }
-            (Some(t0), Some(t1), None, None) => {
-                while i < main_end {
-                    let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                    let k0 = w as u32; let k1 = (w >> 8) as u32; let k2 = (w >> 16) as u32; let k3 = (w >> 24) as u32;
-                    let h0 = mix32(k0); let h1 = mix32(k1); let h2 = mix32(k2); let h3 = mix32(k3);
-                    let m0 = t0.test_hash(h0) | t1.test_hash(h0);
-                    let m1 = t0.test_hash(h1) | t1.test_hash(h1);
-                    let m2 = t0.test_hash(h2) | t1.test_hash(h2);
-                    let m3 = t0.test_hash(h3) | t1.test_hash(h3);
-                    if m0 | m1 | m2 | m3 {
-                        if m0 { probe_one!(i, k0, h0); }
-                        if m1 { probe_one!(i + 1, k1, h1); }
-                        if m2 { probe_one!(i + 2, k2, h2); }
-                        if m3 { probe_one!(i + 3, k3, h3); }
-                    }
-                    i += 4;
-                }
-            }
-            (Some(t0), None, Some(s0), None) => {
-                while i < main_end {
-                    let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                    let k0 = w as u32; let k1 = (w >> 8) as u32; let k2 = (w >> 16) as u32; let k3 = (w >> 24) as u32;
-                    let h0 = mix32(k0); let h1 = mix32(k1); let h2 = mix32(k2); let h3 = mix32(k3);
-                    let m0 = t0.test_hash(h0) | s0.test_u16(k0 as u16);
-                    let m1 = t0.test_hash(h1) | s0.test_u16(k1 as u16);
-                    let m2 = t0.test_hash(h2) | s0.test_u16(k2 as u16);
-                    let m3 = t0.test_hash(h3) | s0.test_u16(k3 as u16);
-                    if m0 | m1 | m2 | m3 {
-                        if m0 { probe_one!(i, k0, h0); }
-                        if m1 { probe_one!(i + 1, k1, h1); }
-                        if m2 { probe_one!(i + 2, k2, h2); }
-                        if m3 { probe_one!(i + 3, k3, h3); }
-                    }
-                    i += 4;
-                }
-            }
-            (Some(t0), None, None, None) => {
-                while i < main_end {
-                    let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                    let k0 = w as u32; let k1 = (w >> 8) as u32; let k2 = (w >> 16) as u32; let k3 = (w >> 24) as u32;
-                    let h0 = mix32(k0); let h1 = mix32(k1); let h2 = mix32(k2); let h3 = mix32(k3);
-                    let m0 = t0.test_hash(h0);
-                    let m1 = t0.test_hash(h1);
-                    let m2 = t0.test_hash(h2);
-                    let m3 = t0.test_hash(h3);
-                    if m0 | m1 | m2 | m3 {
-                        if m0 { probe_one!(i, k0, h0); }
-                        if m1 { probe_one!(i + 1, k1, h1); }
-                        if m2 { probe_one!(i + 2, k2, h2); }
-                        if m3 { probe_one!(i + 3, k3, h3); }
-                    }
-                    i += 4;
-                }
-            }
-            _ => {
-                while i < main_end {
-                    let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                    let k0 = w as u32; let k1 = (w >> 8) as u32; let k2 = (w >> 16) as u32; let k3 = (w >> 24) as u32;
-                    let h0 = mix32(k0); let h1 = mix32(k1); let h2 = mix32(k2); let h3 = mix32(k3);
-                    probe_one!(i, k0, h0);
-                    probe_one!(i + 1, k1, h1);
-                    probe_one!(i + 2, k2, h2);
-                    probe_one!(i + 3, k3, h3);
-                    i += 4;
-                }
-            }
-        }
+            false
+        };
+        let l1 = Level1::new([a4_0, a4_1], [sh_0, sh_1]);
+        let Some(mut i) = l1.scan(buf, &mut slow) else { return };
 
         while i + 2 <= buf.len() {
             let full4 = i + 4 <= buf.len();
             let full3 = i + 3 <= buf.len();
             let k = u32::from_le_bytes([buf[i], buf[i + 1], if full3 { buf[i + 2] } else { 0 }, if full4 { buf[i + 3] } else { 0 }]);
-            cands.clear();
-            if full4 {
-                let h = mix32(k);
-                if let Some(t) = a4_0 { if t.test_hash(h) { t.probe_bucket(k, h, buf, i, &mut cands); } }
-                if let Some(t) = a4_1 { if t.test_hash(h) { t.probe_bucket(k, h, buf, i, &mut cands); } }
-            }
-            if let Some(t) = sh_0 { if t.test_u16(k as u16) { t.probe_u16(k, full3, buf, i, &mut cands); } }
-            if let Some(t) = sh_1 { if t.test_u16(k as u16) { t.probe_u16(k, full3, buf, i, &mut cands); } }
-            if !cands.is_empty() && verify_cands(i, &mut cands, &mut evs, &mut cache) { return; }
+            if probe(i, k, full3, &mut cands, &mut evs, &mut memo) { return; }
             i += 1;
         }
     }
@@ -1732,7 +2425,9 @@ impl<'a> Scanner<'a> {
         if !unconstrained(c.nsect) && !obj.exe.as_ref().is_some_and(|e| !e.sections.is_empty() && within(e.sections.len() as u64, c.nsect)) { return false; }
         match c.container {
             CONT_NONE => {}
-            CONT_ANY => if obj.container == CONT_NONE { return false; },
+            // clamscan reports these only for files that are not inside a container (also on
+            // the normalised HTML or text of such a file)
+            CONT_ANY => if obj.container != CONT_NONE { return false; },
             x => if obj.container != x { return false; },
         }
         if c.handler_type == 100 {
@@ -1749,4 +2444,655 @@ impl<'a> Scanner<'a> {
         }
         true
     }
+}
+
+/// What `verify` found out about a subpattern from the occurrences of its anchor it verified
+/// before in the same buffer; every entry holds whatever order the occurrences come in.
+/// Slots of the decoded-program cache of one pass (`scan_patterns`).
+const PROG_CACHE_SLOTS: usize = 64;
+
+/// Decoded subpattern programs, direct-mapped by subpattern id: a pattern verified at many
+/// positions is decoded once.
+struct ProgCache<'a> {
+    n: usize,
+    slots: Vec<(u32, Vec<EV<'a>>)>,
+}
+
+impl<'a> ProgCache<'a> {
+    fn new(n: usize) -> Self {
+        ProgCache { n, slots: Vec::new() }
+    }
+
+    /// The decoded program `prog` of subpattern `spid`; None if it is malformed.
+    fn get(&mut self, spid: u32, prog: &'a [u8]) -> Option<&[EV<'a>]> {
+        if self.slots.is_empty() {
+            self.slots.resize_with(self.n, || (u32::MAX, Vec::new()));
+        }
+        let slot = &mut self.slots[spid as usize % self.n];
+        if slot.0 != spid {
+            slot.0 = u32::MAX;
+            if !pattern::decode_into(prog, &mut slot.1) { return None; }
+            slot.0 = spid;
+        }
+        Some(&slot.1)
+    }
+}
+
+struct VerifyMemo {
+    /// The part after the first unbounded gap that follows the anchor was searched from this end
+    /// of the anchor's segment on, and every match end it led to was offered: a segment ending
+    /// here or later leads to no other end.
+    tail_done: usize,
+    /// The search for the head: all before the last unbounded gap that precedes the anchor.
+    head: Head,
+}
+
+#[derive(Clone, Copy)]
+enum Head {
+    /// Not looked at yet.
+    Unknown,
+    /// No match of the head starts before this offset; the forward search goes on from it.
+    From(usize),
+    /// The match of the head that starts first, and its end (the earliest a match ends).
+    Found(usize, usize),
+    /// The head does not match anywhere.
+    Absent,
+    /// Checked backward from each segment start instead (the head cannot be searched forward
+    /// cheaply, or the search ran out of budget), with the latest segment start for which that
+    /// failed: no head match ends early enough for it or an earlier one.
+    Backward(Option<usize>),
+}
+
+/// The start of the earliest match of a head that ends early enough for the segment after it to
+/// start at `ls`: `head_gap` is the head followed by the unbounded gap, whose minimum must fit
+/// between them. Matches start inside `bounds` (inclusive) and pass `start_ok`. None when no match
+/// of the head ends early enough. The search goes on from where `state` says earlier calls left it.
+/// Positions per block of the first-level loop (`Level1::scan`).
+const LEVEL1_BLOCK: usize = 8;
+
+/// No short anchors: a gate with no bit set.
+static NO_GATE: [u64; 1024] = [0; 1024];
+
+/// First-level filters of one pass: the 4-byte anchor filters and the short-anchor gates of up
+/// to two targets.
+struct Level1<'t> {
+    a: [Option<AnchorTable<'t>>; 2],
+    g: [Option<&'t [u64; 1024]>; 2],
+    /// All 2-byte prefixes of the short anchors when there are at most `FEW_PREFIXES` (padded with
+    /// copies of the first): tested by comparison instead of the gates.
+    few: Option<(usize, [u16; FEW_PREFIXES])>,
+}
+
+/// Most short-anchor prefixes tested by comparison (`Level1::few`).
+const FEW_PREFIXES: usize = 8;
+
+impl<'t> Level1<'t> {
+    fn new(a: [Option<AnchorTable<'t>>; 2], s: [Option<&'t ShortIndex>; 2]) -> Self {
+        let mut few = [0u16; FEW_PREFIXES];
+        let mut n = 0;
+        for p in s.iter().flatten().flat_map(|t| t.prefixes()) {
+            if few[..n.min(FEW_PREFIXES)].contains(p) { continue; }
+            if n < FEW_PREFIXES { few[n] = *p; }
+            n += 1;
+        }
+        for i in n..FEW_PREFIXES { few[i] = few[0]; }
+        let few = (1..=FEW_PREFIXES).contains(&n).then_some((n, few));
+        Level1 { a, g: s.map(|t| t.map(|t| t.gate())), few }
+    }
+
+    /// Run the blocks of `LEVEL1_BLOCK` positions that lie wholly in `buf` through the filters and
+    /// call `slow` with the first position of each block in which some position passes. Returns
+    /// the first position not covered, or `None` once `slow` returned true.
+    fn scan(&self, buf: &[u8], slow: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+        let na = self.a.iter().flatten().count();
+        let ng = self.g.iter().flatten().count();
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("bmi1") && std::arch::is_x86_feature_detected!("bmi2") {
+            // SAFETY: the CPU has the features the variant was built for.
+            return unsafe { level1_x86::scan_bmi2(self, na, ng, buf, slow) };
+        }
+        self.scan_dispatch(na, ng, buf, slow)
+    }
+
+    #[inline(always)]
+    fn scan_dispatch(&self, na: usize, ng: usize, buf: &[u8], slow: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+        // NG: the number of gates, or 4 / 8 for up to that many prefixes compared
+        let ng = match self.few { Some((n, _)) if n <= 4 => 4, Some(_) => 8, None => ng };
+        match (na, ng) {
+            (2, 8) => self.scan_n::<2, 8>(buf, slow),
+            (2, 4) => self.scan_n::<2, 4>(buf, slow),
+            (1, 8) => self.scan_n::<1, 8>(buf, slow),
+            (1, 4) => self.scan_n::<1, 4>(buf, slow),
+            (_, 8) => self.scan_n::<0, 8>(buf, slow),
+            (_, 4) => self.scan_n::<0, 4>(buf, slow),
+            (2, 2) => self.scan_n::<2, 2>(buf, slow),
+            (2, 1) => self.scan_n::<2, 1>(buf, slow),
+            (2, _) => self.scan_n::<2, 0>(buf, slow),
+            (1, 2) => self.scan_n::<1, 2>(buf, slow),
+            (1, 1) => self.scan_n::<1, 1>(buf, slow),
+            (1, _) => self.scan_n::<1, 0>(buf, slow),
+            (_, 2) => self.scan_n::<0, 2>(buf, slow),
+            _ => self.scan_n::<0, 1>(buf, slow),
+        }
+    }
+
+    /// The filters in use: `NA` anchor filters and `NG` gates (the first ones of `a` and `g`),
+    /// absent ones replaced by filters that pass nothing.
+    #[inline(always)]
+    fn tables<const NA: usize, const NG: usize>(&self) -> ([AnchorTable<'_>; 2], [&[u64; 1024]; 2]) {
+        let none = AnchorTable { word_shift: 63, bk_shift: 63, words: &[0, 0], starts: &[0, 0, 0], entries: &[] };
+        ([self.a[0].unwrap_or(none), self.a[1].unwrap_or(none)], [self.g[0].unwrap_or(&NO_GATE), self.g[1].unwrap_or(&NO_GATE)])
+    }
+
+    /// `NA` anchor filters and `NG` gates.
+    #[inline(always)]
+    fn scan_n<const NA: usize, const NG: usize>(&self, buf: &[u8], slow: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+        let ([a0, a1], [g0, g1]) = self.tables::<NA, NG>();
+        let mut i = 0;
+        let few = self.few.map_or([0; FEW_PREFIXES], |(_, p)| p);
+        // with the gates: a block per step
+        while (NG == 1 || NG == 2) && i + LEVEL1_BLOCK + 3 <= buf.len() {
+            let blk: &[u8; LEVEL1_BLOCK + 3] = buf[i..i + LEVEL1_BLOCK + 3].try_into().unwrap();
+            if block_hit::<NA, NG, { LEVEL1_BLOCK + 3 }>(blk, 0, [a0, a1], [g0, g1]) && slow(i) { return None; }
+            i += LEVEL1_BLOCK;
+        }
+        // else two blocks per step, the prefixes compared over both at once
+        while NG != 1 && NG != 2 && i + 2 * LEVEL1_BLOCK + 3 <= buf.len() {
+            let blk: &[u8; 2 * LEVEL1_BLOCK + 3] = buf[i..i + 2 * LEVEL1_BLOCK + 3].try_into().unwrap();
+            let m = if NG == 4 || NG == 8 { prefix_hits(blk[..2 * LEVEL1_BLOCK + 1].try_into().unwrap(), &few[..NG]) } else { 0 };
+            let hit = [
+                m & 0xFF != 0 || block_hit::<NA, NG, { 2 * LEVEL1_BLOCK + 3 }>(blk, 0, [a0, a1], [g0, g1]),
+                m >> 8 != 0 || block_hit::<NA, NG, { 2 * LEVEL1_BLOCK + 3 }>(blk, LEVEL1_BLOCK, [a0, a1], [g0, g1]),
+            ];
+            if hit[0] && slow(i) { return None; }
+            if hit[1] && slow(i + LEVEL1_BLOCK) { return None; }
+            i += 2 * LEVEL1_BLOCK;
+        }
+        Some(i)
+    }
+}
+
+/// Whether some position of the block at `blk[b..]` passes one of the first `NA` anchor filters or
+/// (`NG` 1 or 2) gates.
+#[inline(always)]
+fn block_hit<const NA: usize, const NG: usize, const N: usize>(blk: &[u8; N], b: usize, [a0, a1]: [AnchorTable; 2], [g0, g1]: [&[u64; 1024]; 2]) -> bool {
+    let mut hit = false;
+    for j in b..b + LEVEL1_BLOCK {
+        let k = u32::from_le_bytes(blk[j..j + 4].try_into().unwrap());
+        if NA > 0 {
+            let h = anchor_hash(k);
+            hit |= a0.test_hash(h);
+            if NA > 1 { hit |= a1.test_hash(h); }
+        }
+        if NG == 1 || NG == 2 {
+            let k16 = k as u16 as usize;
+            hit |= (g0[k16 >> 6] >> (k16 & 63)) & 1 != 0;
+            if NG == 2 { hit |= (g1[k16 >> 6] >> (k16 & 63)) & 1 != 0; }
+        }
+    }
+    hit
+}
+
+/// Which positions 0..16 of `b` start with one of the 2-byte prefixes `few`: bits 0..8 of the
+/// result are set only if some position of 0..8 does, bits 8..16 only for 8..16.
+#[inline(always)]
+fn prefix_hits(b: &[u8; 2 * LEVEL1_BLOCK + 1], few: &[u16]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of x86_64; both loads read 16 of the 17 bytes of `b`.
+    unsafe {
+        use std::arch::x86_64::*;
+        let (v0, v1) = (_mm_loadu_si128(b.as_ptr().cast()), _mm_loadu_si128(b.as_ptr().add(1).cast()));
+        let (mut e, mut o) = (_mm_setzero_si128(), _mm_setzero_si128());
+        for &p in few {
+            let p = _mm_set1_epi16(p as i16);
+            e = _mm_or_si128(e, _mm_cmpeq_epi16(v0, p));
+            o = _mm_or_si128(o, _mm_cmpeq_epi16(v1, p));
+        }
+        // 16-bit lane l: position 2l in `e`, 2l + 1 in `o`; two mask bits per lane
+        (_mm_movemask_epi8(e) | _mm_movemask_epi8(o)) as u32
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut m = 0u32;
+        for p in 0..2 * LEVEL1_BLOCK {
+            if few.contains(&u16::from_le_bytes([b[p], b[p + 1]])) { m |= 1 << p; }
+        }
+        m
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod level1_x86 {
+    use super::Level1;
+
+    #[target_feature(enable = "bmi1,bmi2")]
+    pub(super) unsafe fn scan_bmi2(l: &Level1, na: usize, ng: usize, buf: &[u8], slow: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+        l.scan_dispatch(na, ng, buf, slow)
+    }
+}
+
+fn head_start(state: &mut Head, m: &mut Matcher, head_gap: &[EV], ls: usize, bounds: (usize, usize), start_ok: &dyn Fn(usize) -> bool) -> Option<usize> {
+    let Some((&EV::Skip(gap, _), head)) = head_gap.split_last() else { return None };
+    // the latest end the head can have
+    let latest_end = ls.checked_sub(gap as usize);
+    loop {
+        match *state {
+            Head::Unknown => *state = if forward_searchable(head) { Head::From(bounds.0) } else { Head::Backward(None) },
+            Head::Found(s, e) => return latest_end.filter(|&x| e <= x).map(|_| s),
+            Head::Absent => return None,
+            Head::From(from) => {
+                let x = latest_end?;
+                let last = x.checked_sub(min_len(head))?.min(bounds.1);
+                if from > last {
+                    if from > bounds.1 { *state = Head::Absent; }
+                    return None;
+                }
+                match first_head_match(m, head, from, last, start_ok) {
+                    Ok(Some((s, e))) => *state = Head::Found(s, e),
+                    Ok(None) => {
+                        *state = if last >= bounds.1 { Head::Absent } else { Head::From(last + 1) };
+                        return None;
+                    }
+                    Err(()) => {
+                        // the backward check gets the budget the search used up
+                        m.budget = VERIFY_BUDGET;
+                        *state = Head::Backward(None);
+                    }
+                }
+            }
+            Head::Backward(failed) => {
+                if failed.is_some_and(|f| ls <= f) { return None; }
+                let mut st = None;
+                if m.bwd(head_gap, head_gap.len(), ls, &mut |s| { st = Some(s); start_ok(s) }) { return st; }
+                *state = Head::Backward(Some(failed.map_or(ls, |f| f.max(ls))));
+                return None;
+            }
+        }
+    }
+}
+
+/// Whether `first_head_match` can search for `head`: it starts with an exact byte (to look for),
+/// and the match starting first ends first (no gap or alternative of variable length, except
+/// unbounded gaps, after which the earliest continuation is the one taken).
+fn forward_searchable(head: &[EV]) -> bool {
+    let first_exact = match head.first() {
+        Some(EV::Bytes(v, m)) => !v.is_empty() && m.is_none_or(|m| m.first() == Some(&0xFF)),
+        _ => false,
+    };
+    first_exact
+        && head.iter().all(|e| match e {
+            EV::Skip(lo, hi) => lo == hi || *hi == pattern::UNBOUNDED,
+            EV::Alt(false, alts) => alts.windows(2).all(|w| w[0].0.len() == w[1].0.len()),
+            _ => true,
+        })
+}
+
+/// The fewest bytes a match of `evs` spans.
+fn min_len(evs: &[EV]) -> usize {
+    evs.iter()
+        .map(|e| match e {
+            EV::Bytes(v, _) => v.len(),
+            EV::Skip(lo, _) => *lo as usize,
+            EV::Alt(true, alts) => alts.first().map_or(0, |(v, _)| v.len()),
+            EV::Alt(false, alts) => alts.iter().map(|(v, _)| v.len()).min().unwrap_or(0),
+            EV::B | EV::L => 0,
+        })
+        .fold(0usize, |a, b| a.saturating_add(b))
+}
+
+/// The first match of `head` (see `forward_searchable`) starting in `[from, last]` that passes
+/// `start_ok`: its start and end. Err when the budget ran out first.
+fn first_head_match(m: &mut Matcher, head: &[EV], from: usize, last: usize, start_ok: &dyn Fn(usize) -> bool) -> Result<Option<(usize, usize)>, ()> {
+    let Some(EV::Bytes(v, mask)) = head.first() else { return Ok(None) };
+    // the exact bytes the head starts with
+    let run = mask.map_or(v.len(), |mk| mk.iter().take_while(|&&x| x == 0xFF).count()).max(1);
+    let lit = &v[..run.min(v.len())];
+    let buf = m.buf;
+    let hay_end = last.saturating_add(lit.len()).min(buf.len());
+    if from >= hay_end { return Ok(None); }
+    let try_at = |m: &mut Matcher, s: usize| -> Result<Option<(usize, usize)>, ()> {
+        if !m.bytes_at(s, lit, None) || !start_ok(s) { return Ok(None); }
+        let mut end = 0;
+        if m.fwd(head, 0, s, &mut |e| { end = e; true }) { return Ok(Some((s, end))); }
+        if m.budget == 0 { Err(()) } else { Ok(None) }
+    };
+    if !m.nocase && lit.len() >= 2 {
+        let finder = memchr::memmem::Finder::new(lit);
+        let mut cur = from;
+        while let Some(off) = finder.find(&buf[cur..hay_end]) {
+            let s = cur + off;
+            if let Some(found) = try_at(m, s)? { return Ok(Some(found)); }
+            cur = s + 1;
+        }
+        return Ok(None);
+    }
+    let b0 = lit[0];
+    let hay = &buf[from..(last + 1).min(buf.len())];
+    if m.nocase && b0.is_ascii_alphabetic() {
+        for off in memchr::memchr2_iter(b0, b0.to_ascii_uppercase(), hay) {
+            if let Some(found) = try_at(m, from + off)? { return Ok(Some(found)); }
+        }
+    } else {
+        for off in memchr::memchr_iter(b0, hay) {
+            if let Some(found) = try_at(m, from + off)? { return Ok(Some(found)); }
+        }
+    }
+    Ok(None)
+}
+
+/// How `search_subpat` looks for a subpattern whose match may start anywhere in `[min_st, max_st]`.
+enum Window<'p> {
+    /// nothing can match
+    Empty,
+    /// no anchor: every allowed start is verified
+    Unanchored,
+    /// occurrences of the anchor bytes lying entirely inside `[lo, hi)` are verified
+    Anchor(&'p [u8], usize, usize),
+}
+
+/// The byte values (one to three) of which a match of `evs` has one `d` bytes after its start,
+/// and `d`: the first exactly given byte of a leading byte run, or the first bytes of a leading
+/// alternative whose branches all start with one. None when there is no such small set.
+fn start_bytes(evs: &[EV], nocase: bool) -> Option<(usize, Vec<u8>)> {
+    let (d, mut set) = match evs.first()? {
+        EV::Bytes(v, m) => {
+            let j = (0..v.len()).find(|&j| m.is_none_or(|m| m.get(j) == Some(&0xFF)))?;
+            (j, vec![v[j]])
+        }
+        EV::Alt(false, alts) => {
+            let mut set = Vec::new();
+            for (v, m) in alts {
+                if m.first() != Some(&0xFF) { return None; }
+                set.push(*v.first()?);
+            }
+            (0, set)
+        }
+        _ => return None,
+    };
+    if nocase {
+        let more: Vec<u8> = set.iter().filter(|b| b.is_ascii_alphabetic()).map(|b| b ^ 0x20).collect();
+        set.extend(more);
+    }
+    set.sort_unstable();
+    set.dedup();
+    (set.len() <= 3).then_some((d, set))
+}
+
+fn anchor_window<'p>(sp: &SubPat, evs: &[EV<'p>], min_st: usize, max_st: usize, len: usize) -> Window<'p> {
+    let (ei, ab, alen) = (sp.anchor_elem(), sp.anchor_byte(), sp.anchor_len());
+    let (lo, hi) = if ei == 0 {
+        (min_st.saturating_add(ab).min(len), max_st.saturating_add(ab).saturating_add(alen).min(len))
+    } else {
+        (0, len)
+    };
+    if lo > hi { return Window::Empty; }
+    if alen == 0 { return Window::Unanchored; }
+    match evs.get(ei) {
+        Some(&EV::Bytes(v, _)) if ab + alen <= v.len() && lo + alen <= hi => Window::Anchor(&v[ab..ab + alen], lo, hi),
+        _ => Window::Empty,
+    }
+}
+
+/// Buffers at least this large get their round planned and an anchor index (in smaller ones the
+/// direct per-subpattern search is cheap enough).
+const INDEX_MIN_LEN: usize = 256 << 10;
+/// Subpatterns whose anchor window is narrower than this are always searched directly.
+const INDEX_MIN_WINDOW: usize = 64 << 10;
+/// Fewer distinct anchors than this in the first dry run of a round: search each directly.
+const INDEX_MIN_NEEDLES: usize = 8;
+/// Dry runs per round at most.
+const PLAN_WAVES: usize = 8;
+/// A group is scanned only with at least this many anchors: one pass costs about as much as
+/// that many direct searches.
+const INDEX_MIN_GROUP_NEEDLES: usize = 4;
+/// Patterns per Teddy searcher (Teddy's own limit) and searchers per index (one pass each).
+const INDEX_GROUP_PATTERNS: usize = 64;
+const INDEX_MAX_GROUPS: usize = 16;
+/// Positions kept per anchor and per index: an anchor with more is dropped from the index (its
+/// subpatterns are searched directly), an index with more is given up.
+const INDEX_MAX_NEEDLE_POS: usize = 1 << 16;
+const INDEX_MAX_POS: usize = 1 << 20;
+/// `AnchorIndex::of_spid` value of a subpattern that is searched directly.
+const NOT_INDEXED: u32 = u32::MAX;
+/// `Needle::group` of an anchor that cannot occur anywhere.
+const NO_GROUP: u32 = u32::MAX;
+
+/// State of one round of logical-signature evaluation: the rules triggered on one buffer.
+struct SubSearch<'t> {
+    /// The round's rules, sorted and deduplicated; `next` is the one being evaluated.
+    rules: &'t [(u32, u32)],
+    next: usize,
+    /// spid -> (matches counted, the limit they were counted up to, the latest start counted)
+    counts: HashMap<u32, (u32, u32, Option<usize>)>,
+    /// While `plan_round` dry-runs the rules: the wide searches they asked for.
+    planning: Option<Vec<u32>>,
+    /// Dry runs left (none for buffers too small to index).
+    waves_left: usize,
+    index: Option<AnchorIndex>,
+}
+
+impl<'t> SubSearch<'t> {
+    fn new(rules: &'t [(u32, u32)], buf: &[u8]) -> Self {
+        let indexable = (INDEX_MIN_LEN..=u32::MAX as usize).contains(&buf.len());
+        SubSearch {
+            rules,
+            next: 0,
+            counts: HashMap::new(),
+            planning: None,
+            waves_left: if indexable { PLAN_WAVES } else { 0 },
+            index: None,
+        }
+    }
+}
+
+/// Anchor positions of `spid` from the round's index, scanning its group on first use (not while
+/// planning). None: not indexed (or not known yet), search directly.
+fn indexed_anchor<'s>(ss: &'s mut SubSearch, spid: u32, buf: &[u8]) -> Option<&'s [u32]> {
+    let ix = ss.index.as_mut()?;
+    if ss.planning.is_none() && !ix.prepare(spid, buf) {
+        // outgrew its bounds: everything is searched directly from here on
+        ss.index = None;
+        ss.waves_left = 0;
+        return None;
+    }
+    ss.index.as_ref()?.positions(spid)
+}
+
+/// Anchor bytes (padded to 4), length (3 or 4) and nocase flag.
+type AnchorKey = ([u8; 4], u8, bool);
+
+/// Where the floating anchors that a round's rules search for occur, found with one Teddy pass
+/// per group of up to 64 patterns instead of one search per subpattern.
+#[derive(Default)]
+struct AnchorIndex {
+    /// spid -> needle, or NOT_INDEXED
+    of_spid: HashMap<u32, u32>,
+    by_key: HashMap<AnchorKey, u32>,
+    needles: Vec<Needle>,
+    groups: Vec<Group>,
+    /// group being filled, for 4-byte and 3-byte anchors (Teddy keys on the shortest pattern)
+    open: [Option<usize>; 2],
+    /// positions stored over all needles
+    total: usize,
+}
+
+struct Needle {
+    key: AnchorKey,
+    group: u32,
+    /// false: searched directly (too common, or its group too small for a pass)
+    live: bool,
+    /// ascending start offsets, complete once the group is scanned
+    pos: Vec<u32>,
+}
+
+struct Group {
+    members: Vec<u32>,
+    patterns: usize,
+    scanned: bool,
+}
+
+impl AnchorIndex {
+    /// Add an anchor to a group with room for its variants; None when all groups are full.
+    fn add_needle(&mut self, key: AnchorKey) -> Option<u32> {
+        let nid = self.needles.len() as u32;
+        let variants = anchor_variants(&key).len();
+        let group = if variants == 0 {
+            NO_GROUP
+        } else {
+            let class = (key.1 == 3) as usize;
+            let g = match self.open[class] {
+                // (a group already scanned takes no more anchors; members are bits of a u64)
+                Some(g)
+                    if !self.groups[g].scanned
+                        && self.groups[g].patterns + variants <= INDEX_GROUP_PATTERNS
+                        && self.groups[g].members.len() < 64 =>
+                {
+                    g
+                }
+                _ => {
+                    if self.groups.len() == INDEX_MAX_GROUPS { return None; }
+                    self.groups.push(Group { members: Vec::new(), patterns: 0, scanned: false });
+                    self.open[class] = Some(self.groups.len() - 1);
+                    self.groups.len() - 1
+                }
+            };
+            self.groups[g].members.push(nid);
+            self.groups[g].patterns += variants;
+            g as u32
+        };
+        self.needles.push(Needle { key, group, live: true, pos: Vec::new() });
+        self.by_key.insert(key, nid);
+        Some(nid)
+    }
+
+    fn needle(&self, spid: u32) -> Option<&Needle> {
+        self.of_spid.get(&spid).and_then(|&nid| self.needles.get(nid as usize))
+    }
+
+    /// Scan the group of `spid`'s anchor if that has not happened yet. False: the index outgrew
+    /// its bounds (or Teddy is unavailable) and must be given up.
+    fn prepare(&mut self, spid: u32, buf: &[u8]) -> bool {
+        let Some(&nid) = self.of_spid.get(&spid) else { return true };
+        let Some(n) = self.needles.get(nid as usize) else { return true };
+        if !n.live || n.group == NO_GROUP || self.groups[n.group as usize].scanned { return true; }
+        let g = n.group as usize;
+        let live = self.groups[g].members.iter().filter(|&&m| self.needles[m as usize].live).count();
+        if live < INDEX_MIN_GROUP_NEEDLES {
+            // a pass would cost more than searching this anchor directly; the group stays open
+            let n = &mut self.needles[nid as usize];
+            n.live = false;
+            self.groups[g].patterns -= anchor_variants(&n.key).len();
+            return true;
+        }
+        self.scan_group(g, buf)
+    }
+
+    /// All start offsets of `spid`'s anchor, once `prepare` made them known.
+    fn positions(&self, spid: u32) -> Option<&[u32]> {
+        let n = self.needle(spid)?;
+        let known = n.group == NO_GROUP || self.groups[n.group as usize].scanned;
+        (n.live && known).then_some(n.pos.as_slice())
+    }
+
+    /// One pass of group `g` over `buf`, recording every start offset of each of its anchors.
+    /// Teddy reports leftmost matches, so the search restarts one byte after each.
+    fn scan_group(&mut self, g: usize, buf: &[u8]) -> bool {
+        let Ok(mut cur) = self.group_searcher(g) else { return false };
+        let mut at = 0;
+        while at < buf.len() {
+            let Some((searcher, first)) = &cur else { break };
+            let Some(m) = searcher.find_in(buf, aho_corasick::Span::from(at..buf.len())) else { break };
+            let p = m.start();
+            let mut bits = first[buf[p] as usize];
+            let mut dropped = false;
+            while bits != 0 {
+                let nid = self.groups[g].members[bits.trailing_zeros() as usize] as usize;
+                bits &= bits - 1;
+                let n = &mut self.needles[nid];
+                if !anchor_at(&n.key, buf, p) { continue; }
+                if n.pos.len() == INDEX_MAX_NEEDLE_POS {
+                    // too common to be worth indexing: its subpatterns are searched directly
+                    self.total -= n.pos.len();
+                    n.live = false;
+                    n.pos = Vec::new();
+                    dropped = true;
+                } else if self.total == INDEX_MAX_POS {
+                    return false;
+                } else {
+                    n.pos.push(p as u32);
+                    self.total += 1;
+                }
+            }
+            if dropped {
+                let Ok(next) = self.group_searcher(g) else { return false };
+                cur = next;
+            }
+            at = p + 1;
+        }
+        self.groups[g].scanned = true;
+        true
+    }
+
+    /// A Teddy searcher for the variants of the group's live anchors, and for each first byte the
+    /// group members (bit k: `members[k]`) that can start with it. Ok(None): no live anchor left;
+    /// Err: no Teddy on this CPU.
+    #[allow(clippy::type_complexity)]
+    fn group_searcher(&self, g: usize) -> Result<Option<(packed::Searcher, Box<[u64; 256]>)>, ()> {
+        let mut builder = packed::Config::new().builder();
+        let mut first = Box::new([0u64; 256]);
+        let mut any = false;
+        for (k, &nid) in self.groups[g].members.iter().enumerate() {
+            let n = &self.needles[nid as usize];
+            if !n.live { continue; }
+            for v in anchor_variants(&n.key) {
+                builder.add(&v[..n.key.1 as usize]);
+            }
+            for b in 0..=255u8 {
+                if anchor_byte_ok(&n.key, 0, b) { first[b as usize] |= 1 << k; }
+            }
+            any = true;
+        }
+        if !any { return Ok(None); }
+        builder.build().map(|s| Some((s, first))).ok_or(())
+    }
+}
+
+/// Whether the direct anchor search of `search_subpat` accepts byte `b` at offset `j` of the
+/// anchor: the anchor byte itself; for nocase anchors also the upper-cased first byte, and any
+/// byte whose lower case is the anchor byte after that.
+fn anchor_byte_ok(key: &AnchorKey, j: usize, b: u8) -> bool {
+    let x = key.0[j];
+    if !key.2 {
+        b == x
+    } else if j == 0 {
+        b == x || (x.is_ascii_alphabetic() && b == x.to_ascii_uppercase())
+    } else {
+        LOWER[b as usize] == x
+    }
+}
+
+fn anchor_at(key: &AnchorKey, buf: &[u8], p: usize) -> bool {
+    let len = key.1 as usize;
+    buf.get(p..p + len).is_some_and(|h| h.iter().enumerate().all(|(j, &b)| anchor_byte_ok(key, j, b)))
+}
+
+/// Every byte string `anchor_at` accepts: at most 16, none for a nocase anchor with an upper-case
+/// letter after its first byte (which the direct search never finds either).
+fn anchor_variants(key: &AnchorKey) -> Vec<[u8; 4]> {
+    let mut out = vec![[0u8; 4]];
+    for j in 0..key.1 as usize {
+        let x = key.0[j];
+        let opts = [x, x.to_ascii_uppercase()];
+        let n = if opts[0] == opts[1] { 1 } else { 2 };
+        let mut next = Vec::with_capacity(out.len() * 2);
+        for &b in opts[..n].iter().filter(|&&b| anchor_byte_ok(key, j, b)) {
+            next.extend(out.iter().map(|v| {
+                let mut w = *v;
+                w[j] = b;
+                w
+            }));
+        }
+        out = next;
+    }
+    out
 }

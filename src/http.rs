@@ -6,13 +6,24 @@
 //!   GET  /stats                -> 200 JSON scan & cache metrics
 //!   GET  /metrics              -> 200 Prometheus text exposition format
 //!   POST /reload               -> 200 JSON live zero-downtime DB reload
+//!   POST /url                  -> 200 JSON URL lookups against the local URL database
+//!                                 body {"urls":["...",...]} or {"url":"..."}
+//!   POST /url/reload           -> 200 JSON reload of the URL database only
 //!   POST /scan[?query]         -> 200 JSON verdict + risk signals + MIME mismatch check
+//!                                 (+ "urls" with listed URLs when a URL database is loaded,
+//!                                 + "phishing" with phishing links found in mail)
 //!                                 Query options: allmatch=1, policy=strict,
 //!                                 alert_macros=1, alert_pdf_js=1, alert_svg_script=1,
-//!                                 alert_polyglot=1, alert_encrypted=1, alert_mime_mismatch=1
+//!                                 alert_polyglot=1, alert_encrypted=1, alert_mime_mismatch=1,
+//!                                 alert_url=1, alert_phishing_ssl=1, alert_phishing_cloak=1,
+//!                                 alert_sim=1 (similarity matches count as detections),
+//!                                 alert_heur=1 (suspicious file heuristics count as detections),
+//!                                 hashes=1 ("hashes": SHA-256, MD5, import hash, TLSH, ssdeep)
+//!                                 (+ "similarity" when a similarity database is loaded)
 
 use crate::engine::Limits;
 use crate::server::{self, Shared, SpillBudget, Upload, UploadWriter};
+use crate::url::extract::Policy;
 use anyhow::{bail, Result};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -73,7 +84,7 @@ impl HttpConn {
     }
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -387,8 +398,9 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
         let (_, db) = sh.current();
         let (v, d) = server::db_version(&db);
         let stats = db.signature_stats();
+        let url_policy = if sh.cfg.url_db_path.is_some() { format!(",\"url_policy\":\"{}\",\"url_heuristics\":\"{}\"", sh.cfg.url_policy.name(), sh.cfg.url_heuristics.name()) } else { String::new() };
         let body = format!(
-            "{{\"status\":\"ok\",\"engine\":\"scour\",\"version\":{},\"db_version\":{},\"db_date\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"sandbox\":{},\"uptime_s\":{}}}",
+            "{{\"status\":\"ok\",\"engine\":\"scour\",\"version\":{},\"db_version\":{},\"db_date\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"url_db\":{}{},\"sandbox\":{},\"uptime_s\":{}}}",
             json_escape(env!("CARGO_PKG_VERSION")),
             json_escape(&v),
             json_escape(&d),
@@ -396,6 +408,8 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             stats.content_rules,
             stats.hash_sigs,
             stats.db_bytes,
+            sh.url_db.health_json(),
+            url_policy,
             json_escape(&sh.sandbox_status),
             sh.started.elapsed().as_secs()
         );
@@ -413,7 +427,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             let (_, db) = sh.current();
             let (v, _) = server::db_version(&db);
             let body = format!(
-                "{{\"engine\":\"scour\",\"db_version\":{},\"uptime_s\":{},\"scans\":{},\"found\":{},\"cache_entries\":{},\"cache_hits\":{},\"cache_misses\":{},\"memstats\":{}}}",
+                "{{\"engine\":\"scour\",\"db_version\":{},\"uptime_s\":{},\"scans\":{},\"found\":{},\"cache_entries\":{},\"cache_hits\":{},\"cache_misses\":{}{},\"memstats\":{}}}",
                 json_escape(&v),
                 sh.started.elapsed().as_secs(),
                 sh.scans.load(Ordering::Relaxed),
@@ -421,6 +435,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 sh.cache.len(),
                 sh.cache.hits.load(Ordering::Relaxed),
                 sh.cache.misses.load(Ordering::Relaxed),
+                delta_stats(sh),
                 json_escape(&crate::memstats())
             );
             send_json(&mut s, 200, "OK", &body)?;
@@ -444,7 +459,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                  scour_cache_hits_total {}\n\
                  # HELP scour_cache_misses_total Result cache misses\n\
                  # TYPE scour_cache_misses_total counter\n\
-                 scour_cache_misses_total {}\n\
+                 scour_cache_misses_total {}\n{}\
                  # HELP scour_rss_bytes Resident set size in bytes\n\
                  # TYPE scour_rss_bytes gauge\n\
                  scour_rss_bytes {}\n",
@@ -454,6 +469,11 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 sh.cache.len(),
                 sh.cache.hits.load(Ordering::Relaxed),
                 sh.cache.misses.load(Ordering::Relaxed),
+                if sh.cfg.delta_cache {
+                    format!("# HELP scour_cache_delta_hits_total Cached clean results answered by a delta scan after a reload\n# TYPE scour_cache_delta_hits_total counter\nscour_cache_delta_hits_total {}\n", sh.cache.delta_hits.load(Ordering::Relaxed))
+                } else {
+                    String::new()
+                },
                 rss_bytes_linux(),
             );
             send_response(&mut s, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", &body)?;
@@ -463,6 +483,35 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 let (_, db) = sh.current();
                 let (v, _) = server::db_version(&db);
                 let body = format!("{{\"reloaded\":true,\"db_version\":{}}}", json_escape(&v));
+                send_json(&mut s, 200, "OK", &body)?;
+            }
+            Err(e) => {
+                let body = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                send_json(&mut s, 500, "Internal Server Error", &body)?;
+            }
+        },
+        ("POST", "/url") => {
+            let clen: Option<u64> = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok());
+            let chunked = headers.iter().any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+            if clen.is_some_and(|n| n > crate::url::MAX_REQUEST_BODY) {
+                send_early_json(&mut s, 413, "Payload Too Large", "{\"error\":\"request body exceeds 1 MiB\"}")?;
+                return Ok(());
+            }
+            let body = if chunked {
+                read_body_chunked(&mut s, &leftover, crate::url::MAX_REQUEST_BODY, &sh.cfg.tmpdir, &sh.spill)?
+            } else {
+                read_body_fixed(&mut s, &leftover, clen.unwrap_or(leftover.len() as u64), crate::url::MAX_REQUEST_BODY, &sh.cfg.tmpdir, &sh.spill)?
+            };
+            let Some(body) = body else {
+                send_early_json(&mut s, 413, "Payload Too Large", "{\"error\":\"request body exceeds 1 MiB\"}")?;
+                return Ok(());
+            };
+            let (status, reason, out) = crate::url::http_lookup(&sh.url_db, body.data.as_slice());
+            send_json(&mut s, status, reason, &out)?;
+        }
+        ("POST", "/url/reload") => match sh.url_db.reload(true) {
+            Ok(reloaded) => {
+                let body = format!("{{\"reloaded\":{reloaded},\"url_db\":{}}}", sh.url_db.health_json());
                 send_json(&mut s, 200, "OK", &body)?;
             }
             Err(e) => {
@@ -483,6 +532,21 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             req_limits.alert_svg_script |= strict_policy || query_flag(query, "alert_svg_script");
             req_limits.alert_polyglot |= strict_policy || query_flag(query, "alert_polyglot");
             req_limits.alert_lnk |= strict_policy || query_flag(query, "alert_lnk");
+            req_limits.phishing_opts.ssl |= query_flag(query, "alert_phishing_ssl");
+            req_limits.phishing_opts.cloak |= query_flag(query, "alert_phishing_cloak");
+            if req_limits.file_heuristics == Policy::Report && (strict_policy || query_flag(query, "alert_heur")) {
+                req_limits.file_heuristics = Policy::Alert;
+            }
+            // Like the alert_* flags, a request can raise URL findings from report to alert.
+            let url_policy = match sh.cfg.url_policy {
+                Policy::Report if strict_policy || query_flag(query, "alert_url") => Policy::Alert,
+                p => p,
+            };
+            let mut sim = sh.cfg.sim;
+            if sim.policy == Policy::Report && (strict_policy || query_flag(query, "alert_sim")) {
+                sim.policy = Policy::Alert;
+            }
+            let want_hashes = query_flag(query, "hashes");
 
             let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
             let is_chunked = headers
@@ -537,7 +601,9 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             };
 
             let attachment_details = query_flag(query, "attachment_details");
-            let (mut rep, blake3_hex, cached, findings) = server::scan_slice_with_limits(sh, payload, allmatch, &req_limits, attachment_details);
+            let (mut rep, blake3_hex, served, findings) = server::scan_slice_with_limits(sh, payload, allmatch, &req_limits, attachment_details, url_policy, sim);
+            let cached = served == server::Served::Cache;
+            let delta_field = if served == server::Served::Delta { ",\"delta_scan\":true" } else { "" };
 
             let mime_mismatch = declared_mime
                 .as_deref()
@@ -569,8 +635,24 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 }).collect::<Vec<_>>().join(",");
                 format!(",\"flagged_attachments\":[{entries}]")
             } else { String::new() };
+            let mut urls_field = rep.urls.as_ref().map_or_else(String::new, |u| format!(",\"urls\":{}", u.json()));
+            if let Some(r) = &rep.similarity {
+                urls_field.push_str(&format!(",\"similarity\":{}", r.json()));
+            }
+            if let Some(h) = &rep.heuristics {
+                urls_field.push_str(&format!(",\"heuristics\":{}", h.json()));
+            }
+            if want_hashes {
+                urls_field.push_str(&format!(",\"hashes\":{}", crate::sim::Hashes::compute_with(payload, rep.similarity.as_ref()).json()));
+            }
+            if !rep.phishing.is_empty() {
+                let shown: Vec<String> = rep.phishing.iter().take(crate::url::phish::MAX_FINDINGS).map(|f| {
+                    format!("{{\"name\":{},\"real\":{},\"display\":{}}}", json_escape(f.name), json_escape(&f.real), json_escape(&f.display))
+                }).collect();
+                urls_field.push_str(&format!(",\"phishing\":{{\"count\":{},\"findings\":[{}]}}", rep.phishing.len(), shown.join(",")));
+            }
             let body = format!(
-                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"mime_mismatch\":{mime_mismatch},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"suspicious_lnk\":{},\"signed\":{},\"archive_entries\":{}}}{fname_field}{dm_field}{attachment_field}}}",
+                "{{\"clean\":{clean},\"verdict\":\"{verdict}\",\"matches\":[{matches_json}],\"detected_type\":{},\"mime_mismatch\":{mime_mismatch},\"size\":{},\"blake3\":\"{blake3_hex}\",\"cached\":{cached}{delta_field},\"scan_ms\":{:.2},\"entropy\":{:.2},\"signals\":{{\"macros\":{},\"pdf_js\":{},\"svg_script\":{},\"encrypted\":{},\"polyglot\":{},\"external_rels\":{},\"suspicious_lnk\":{},\"signed\":{},\"archive_entries\":{}}}{fname_field}{dm_field}{attachment_field}{urls_field}}}",
                 json_escape(rep.detected_type),
                 payload.len(),
                 t0.elapsed().as_secs_f64() * 1000.0,
@@ -587,7 +669,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             );
             send_json(&mut s, 200, "OK", &body)?;
         }
-        (_, "/health" | "/stats" | "/metrics" | "/reload" | "/scan") => {
+        (_, "/health" | "/stats" | "/metrics" | "/reload" | "/scan" | "/url" | "/url/reload") => {
             send_json(&mut s, 405, "Method Not Allowed", "{\"error\":\"method not allowed\"}")?;
         }
         _ => {
@@ -595,6 +677,16 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `/stats` fields of the delta cache (none while it is off): lookups answered by a delta scan,
+/// and whether a delta database is loaded.
+fn delta_stats(sh: &Shared) -> String {
+    if !sh.cfg.delta_cache {
+        return String::new();
+    }
+    let loaded = sh.db.read().unwrap().2.is_some();
+    format!(",\"cache_delta_hits\":{},\"delta_loaded\":{loaded}", sh.cache.delta_hits.load(Ordering::Relaxed))
 }
 
 /// Fuzz entrypoint for all HTTP/1.1 request, chunked-transfer, multipart, auth, and MIME-mismatch parsers.

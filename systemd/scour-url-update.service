@@ -1,0 +1,47 @@
+[Unit]
+Description=Scour URL blocklist update (downloads the URL feeds, compiles /var/lib/scour/urls.scurl)
+Documentation=https://github.com/digital4you/scour
+Wants=network-online.target
+After=network-online.target
+
+# Started by scour-url-update.timer. Each feed is fetched at most as often as its provider
+# allows (state in /var/lib/scour/feeds/url); a failed or implausible download keeps the last
+# good copy. The database is replaced atomically and `scour serve` (url_db in scour.toml)
+# reloads it within check_interval, so the scanner itself needs no network access.
+# Opt-in feeds (`scour update --list-feeds`): add --url-feeds and put their keys in
+# /etc/scour/url-update.env (ABUSECH_AUTH_KEY, PHISHTANK_APP_KEY, PHISHTANK_USER), mode 0600.
+[Service]
+Type=oneshot
+User=scour
+Group=scour
+StateDirectory=scour
+EnvironmentFile=-/etc/scour/url-update.env
+ExecStart=/usr/local/bin/scour update --url-only --url-db /var/lib/scour/urls.scurl --feeds-dir /var/lib/scour/feeds
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=idle
+
+# Hardening: network allowed, writes only /var/lib/scour.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/scour
+UMask=0022

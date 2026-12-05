@@ -1,9 +1,25 @@
-# Optional turnkey signature updater sidecar paired with Tier 2 (or Tier 3).
-# Keeps the internet-facing `freshclam` + `scour compile` job completely separated
-# from the locked-down, read-only, zero-egress `scour` scanning container.
+# Optional turnkey updater sidecars paired with Tier 2 (or Tier 3).
+# Keeps the internet-facing jobs completely separated from the locked-down, read-only,
+# zero-egress `scour` scanning container:
+#   scour-updater      freshclam + `scour update`  -> /db/sigs.scdb (hourly; ClamAV + ESET + YARA-Forge)
+#   scour-url-updater  `scour update --url-only`   -> /db/urls.scurl (every 5 minutes;
+#                      each feed is fetched at most as often as its provider allows;
+#                      what the popular-domain guard dropped: /db/urls.scurl.popular-dropped.tsv)
+#   scour-sim-updater  `scour update --sim-only`   -> /db/sim.scsim (every 6 hours; opt-in profile `sim`,
+#                      uses MalwareBazaar full.csv.zip with ABUSECH_AUTH_KEY or local SIM_INPUTS)
+# All three write their databases atomically; the scanner reloads a changed file within its
+# --check-interval (default 60 s), so it needs no network access. To serve POST /url or
+# similarity matching, add `--url-db=/db/urls.scurl` / `--sim-db=/db/sim.scsim` to the
+# scanner's command after the first update has written each file.
+# These updaters run `scour update`, so SCOUR_BIN_PATH must be a binary built with the
+# default `endpoint` feature (not the --no-default-features scanner image binary).
 #
 # Usage:
 #   docker compose -f deploy/docker-compose.tier2-strict.yml \
+#                  -f deploy/docker-compose.updater.yml up -d
+# With similarity DB sidecar enabled:
+#   ABUSECH_AUTH_KEY=... docker compose --profile sim \
+#                  -f deploy/docker-compose.tier2-strict.yml \
 #                  -f deploy/docker-compose.updater.yml up -d
 services:
   scour-updater:
@@ -17,12 +33,60 @@ services:
     environment:
       UPDATE_INTERVAL_SECS: "3600"
       OUT_DB: "/db/sigs.scdb"
+      FEEDS_DIR: "/feeds"
+      # Default feeds require no API key: clamav,eset,yara-forge
+      # Opt-in feeds: yara-forge-extended (no key), sanesecurity (no key), amnesty (no key),
+      #               malwarebazaar (requires ABUSECH_AUTH_KEY)
+      SCOUR_FEEDS: "${SCOUR_FEEDS:-clamav,eset,yara-forge}"
+      # ABUSECH_AUTH_KEY: "${ABUSECH_AUTH_KEY:-}"
+      # SCOUR_DELTA: "1"
     volumes:
       - ${SCOUR_DB_DIR:-/var/lib/scour}:/db:rw
       - ./update-sigs.sh:/scripts/update-sigs.sh:ro
       - ${SCOUR_BIN_PATH:-/usr/local/bin/scour}:/usr/local/bin/scour:ro
       - clamav_cvds:/var/lib/clamav:rw
+      - sig_feeds:/feeds:rw
+    restart: unless-stopped
+
+  scour-url-updater:
+    image: debian:bookworm-slim
+    entrypoint: ["/bin/sh", "/scripts/update-urls.sh"]
+    environment:
+      URL_UPDATE_INTERVAL_SECS: "300"
+      URL_DB: "/db/urls.scurl"
+      FEEDS_DIR: "/feeds"
+      # Default feeds: cert-pl,feodo. Opt-in feeds and their terms (phishing-database is
+      # opt-in because it lists popular legitimate sites): `scour update --list-feeds`.
+      # URL_FEEDS: "cert-pl,feodo,urlhaus"
+      # ABUSECH_AUTH_KEY: "${ABUSECH_AUTH_KEY:-}"
+      # URL_ALLOW: "/feeds/url-allow.txt"
+    volumes:
+      - ${SCOUR_DB_DIR:-/var/lib/scour}:/db:rw
+      - ./update-urls.sh:/scripts/update-urls.sh:ro
+      - ${SCOUR_BIN_PATH:-/usr/local/bin/scour}:/usr/local/bin/scour:ro
+      - url_feeds:/feeds:rw
+    restart: unless-stopped
+
+  scour-sim-updater:
+    profiles: ["sim"]
+    image: debian:bookworm-slim
+    entrypoint: ["/bin/sh", "/scripts/update-sim.sh"]
+    environment:
+      SIM_UPDATE_INTERVAL_SECS: "21600"
+      SIM_DB: "/db/sim.scsim"
+      FEEDS_DIR: "/feeds"
+      ABUSECH_AUTH_KEY: "${ABUSECH_AUTH_KEY:-}"
+      # Keyless alternative: supply local NAME:FORMAT:FILE lists mounted into /feeds
+      # SIM_INPUTS: "local:tlsh:/feeds/local.tlsh"
+    volumes:
+      - ${SCOUR_DB_DIR:-/var/lib/scour}:/db:rw
+      - ./update-sim.sh:/scripts/update-sim.sh:ro
+      - ${SCOUR_BIN_PATH:-/usr/local/bin/scour}:/usr/local/bin/scour:ro
+      - sim_feeds:/feeds:rw
     restart: unless-stopped
 
 volumes:
   clamav_cvds:
+  sig_feeds:
+  url_feeds:
+  sim_feeds:

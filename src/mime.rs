@@ -21,7 +21,7 @@ pub(crate) struct Attachment {
 
 pub(crate) fn visit_parts(data: &[u8], max_part_size: usize, details: bool, visit: impl FnMut(Vec<u8>, Option<&Attachment>) -> bool) {
     let mut visitor = PartVisitor { remaining: MAX_MIME_PARTS, details, visit };
-    parse_entity(data, max_part_size, 0, &mut Vec::new(), None, &mut visitor);
+    parse_entity(data, max_part_size, 0, &mut Vec::new(), None, false, &mut visitor);
 }
 
 struct PartVisitor<F> {
@@ -44,7 +44,7 @@ fn attachment(path: &[usize], filename: Option<String>) -> Attachment {
     Attachment { part, filename }
 }
 
-fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     while i < data.len() {
         if i + 3 < data.len() && &data[i..i + 4] == b"\r\n\r\n" {
@@ -111,7 +111,7 @@ fn strip_rfc822_comments(s: &str) -> String {
 }
 
 /// Unfold RFC 5322 headers into `(lowercase_name, value)` pairs, stripping comments in header names.
-fn parse_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
+pub(crate) fn parse_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(hdr_bytes);
     let mut headers: Vec<(String, String)> = Vec::new();
     for raw_line in text.lines() {
@@ -131,11 +131,11 @@ fn parse_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
 
 /// Extract all candidate `boundary` values from a `Content-Type` header, handling
 /// RFC-822 comments, quoted-pair unescaping (`\"`, `\\`), and RFC-2231 `boundary*0*=charset'lang'val`.
-fn extract_boundaries(header_val: &str) -> Vec<String> {
+pub(crate) fn extract_boundaries(header_val: &str) -> Vec<String> {
     parameter_values(header_val, "boundary")
 }
 
-fn parameter_values(header_val: &str, parameter: &str) -> Vec<String> {
+pub(crate) fn parameter_values(header_val: &str, parameter: &str) -> Vec<String> {
     let clean = strip_rfc822_comments(header_val);
     let bytes = clean.as_bytes();
     let mut out: Vec<String> = Vec::new();
@@ -265,9 +265,11 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `cut`: `data` is a part of a multipart body without the line break before the boundary.
+#[allow(clippy::too_many_arguments)]
 fn parse_entity<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
     data: &[u8], max_part_size: usize, depth: usize, path: &mut Vec<usize>,
-    enclosing: Option<&Attachment>, visitor: &mut PartVisitor<F>,
+    enclosing: Option<&Attachment>, cut: bool, visitor: &mut PartVisitor<F>,
 ) {
     if depth > 8 || visitor.remaining == 0 || data.is_empty() {
         return;
@@ -305,8 +307,15 @@ fn parse_entity<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
                 let mut pos = 0usize;
                 let mut first = true;
                 let mut index = 0;
-                while let Some(rel) = memchr::memmem::find(&body[pos..], delim_bytes) {
-                    let hit = pos + rel;
+                let mut closed = false;
+                let mut from = 0usize;
+                while let Some(rel) = memchr::memmem::find(&body[from..], delim_bytes) {
+                    let hit = from + rel;
+                    // a boundary only at the start of a line
+                    if hit > 0 && !matches!(body[hit - 1], b'\n' | b'\r') {
+                        from = hit + 1;
+                        continue;
+                    }
                     if !first {
                         index += 1;
                         let mut part = &body[pos..hit];
@@ -317,7 +326,7 @@ fn parse_entity<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
                         }
                         if !part.is_empty() {
                             path.push(index);
-                            parse_entity(part, max_part_size, depth + 1, path, owner, visitor);
+                            parse_entity(part, max_part_size, depth + 1, path, owner, true, visitor);
                             path.pop();
                             if visitor.remaining == 0 {
                                 return;
@@ -327,12 +336,26 @@ fn parse_entity<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
                     first = false;
                     let after_delim = hit + delim_bytes.len();
                     if body.get(after_delim..after_delim + 2) == Some(b"--") {
+                        closed = true;
                         break;
                     }
                     pos = match memchr::memchr(b'\n', &body[after_delim..]) {
                         Some(nl) => after_delim + nl + 1,
-                        None => break,
+                        None => {
+                            closed = true;
+                            break;
+                        }
                     };
+                    from = pos;
+                }
+                // a last part without a closing boundary runs to the end
+                if !first && !closed && pos < body.len() {
+                    path.push(index + 1);
+                    parse_entity(&body[pos..], max_part_size, depth + 1, path, owner, false, visitor);
+                    path.pop();
+                    if visitor.remaining == 0 {
+                        return;
+                    }
                 }
             }
             return;
@@ -344,16 +367,21 @@ fn parse_entity<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
         Some(decode_base64(body, max_part_size))
     } else if cte.contains("quoted-printable") {
         Some(decode_quoted_printable(body, max_part_size))
-    } else if (depth > 0 || owner.is_some()) && !body.is_empty() && body.len() <= max_part_size {
-        Some(body.to_vec())
+    } else if !body.is_empty() && body.len() <= max_part_size {
+        // also the body of a message that is not multipart: ClamAV scans it as an object of its
+        // own (text or HTML), not only as part of the raw message
+        if ct_lower.starts_with("message/rfc822") {
+            parse_entity(body, max_part_size, depth + 1, path, owner, false, visitor);
+        }
+        Some(mail_text(body, cut))
     } else {
         None
     };
 
     if let Some(bytes) = decoded {
         if !bytes.is_empty() {
-            if ct_lower.starts_with("message/rfc822") {
-                parse_entity(&bytes, max_part_size, depth + 1, path, owner, visitor);
+            if ct_lower.starts_with("message/rfc822") && (cte.contains("base64") || cte.contains("quoted-printable")) {
+                parse_entity(&bytes, max_part_size, depth + 1, path, owner, false, visitor);
             }
             visitor.emit(bytes, owner);
         }
@@ -363,6 +391,30 @@ fn parse_entity<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
     if visitor.remaining > 0 {
         extract_uuencoded(body, max_part_size, path, owner, visitor);
     }
+}
+
+/// A body without base64 or quoted-printable encoding as ClamAV scans it: lines (ended by LF, CR LF
+/// or CR) each written with LF, NUL bytes dropped, empty lines at the start dropped and a run of
+/// them written once. `cut`: the line break before the boundary was removed (it ends a line).
+fn mail_text(body: &[u8], cut: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 1);
+    let mut blank = true;
+    let mut i = 0;
+    while i < body.len() {
+        let e = memchr::memchr2(b'\n', b'\r', &body[i..]).map_or(body.len(), |p| i + p);
+        let line = &body[i..e];
+        if !(line.is_empty() && blank) {
+            out.extend(line.iter().filter(|&&c| c != 0));
+            out.push(b'\n');
+        }
+        blank = line.is_empty();
+        i = if body.get(e) == Some(&b'\r') && body.get(e + 1) == Some(&b'\n') { e + 2 } else { e + 1 };
+    }
+    // the removed line break ended the last line: an empty one when the part ends in a line break
+    if cut && !blank && body.last().is_some_and(|&c| c == b'\n' || c == b'\r') {
+        out.push(b'\n');
+    }
+    out
 }
 
 /// Permissive RFC 2045 base64 decoder ignoring whitespace/newlines, capped at `max_out`.

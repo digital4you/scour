@@ -14,6 +14,9 @@ pub struct PdfAnalysis {
     pub streams: Vec<Vec<u8>>,
     pub has_js: bool,
     pub is_encrypted: bool,
+    /// Open, additional and launch actions and embedded files, for the file heuristics
+    /// (`heur::pdf`); only filled by [`analyze_pdf_with`] with `actions` set.
+    pub actions: Option<crate::heur::pdf::PdfActions>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +36,13 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
 /// Full PDF deep inspection: empty-password decryption (R=2/3 RC4, R=4 AES-128),
 /// stream decoding, `/ObjStm` object-stream unpacking, and `/JS`/`/Launch` extraction.
 pub fn analyze_pdf(data: &[u8], max_stream_size: usize, max_total_size: usize) -> PdfAnalysis {
+    analyze_pdf_with(data, max_stream_size, max_total_size, false)
+}
+
+/// [`analyze_pdf`], also collecting the actions the file heuristics look at when `actions` is
+/// set: in the file itself and in the object streams it decodes anyway.
+pub fn analyze_pdf_with(data: &[u8], max_stream_size: usize, max_total_size: usize, actions: bool) -> PdfAnalysis {
+    let mut acts = actions.then(|| crate::heur::pdf::PdfActions::scan(data));
     let mut out = Vec::new();
     let mut total = 0usize;
     let is_encrypted = memchr::memmem::find(data, b"/Encrypt").is_some();
@@ -128,6 +138,9 @@ pub fn analyze_pdf(data: &[u8], max_stream_size: usize, max_total_size: usize) -
                     if detect_pdf_active(&buf) {
                         has_js = true;
                     }
+                    if let Some(a) = acts.as_mut() {
+                        a.add(&buf);
+                    }
                     extract_js_strings(&buf, max_stream_size, max_total_size, &mut total, &mut out);
                 }
                 total += buf.len();
@@ -135,7 +148,10 @@ pub fn analyze_pdf(data: &[u8], max_stream_size: usize, max_total_size: usize) -
             }
         }
     }
-    PdfAnalysis { streams: out, has_js, is_encrypted }
+    if let Some(a) = acts.as_mut() {
+        a.js |= has_js;
+    }
+    PdfAnalysis { streams: out, has_js, is_encrypted, actions: acts }
 }
 
 fn detect_pdf_active(b: &[u8]) -> bool {
@@ -187,6 +203,58 @@ fn extract_js_strings(data: &[u8], max_one: usize, max_total: usize, total: &mut
             _ => {}
         }
     }
+}
+
+/// Strings of `/URI` link actions (literal or hex), decrypted when the document is encrypted
+/// with the empty user password: at most `max` strings of at most `max_len` bytes. Only used
+/// for URL checks; signature scanning does not see them.
+pub(crate) fn uri_strings(data: &[u8], max: usize, max_len: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let finder = memchr::memmem::Finder::new(b"/URI");
+    let mut crypt: Option<Option<PdfCrypt>> = None;
+    let mut pos = 0usize;
+    while pos < data.len() && out.len() < max {
+        let Some(rel) = finder.find(&data[pos..]) else { break };
+        let at = pos + rel;
+        let mut i = at + 4;
+        pos = i;
+        if data.get(i).is_some_and(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        while i < data.len() && data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let s = match data.get(i) {
+            Some(b'(') => {
+                let (s, next) = unescape_pdf_literal(data, i + 1, max_len);
+                pos = next.max(pos);
+                s
+            }
+            Some(b'<') if data.get(i + 1) != Some(&b'<') => {
+                let end = memchr::memchr(b'>', &data[i + 1..]).map_or(data.len(), |x| i + 1 + x);
+                pos = end.max(pos);
+                decode_ascii_hex(&data[i + 1..end.min(i + 1 + 2 * max_len + 64)], max_len)
+            }
+            _ => continue,
+        };
+        let crypt = crypt.get_or_insert_with(|| {
+            memchr::memmem::find(data, b"/Encrypt")?;
+            encrypt_dict(data).and_then(|d| empty_password_key(data, d)).or_else(|| parse_pdf_encrypt_empty_pw(data))
+        });
+        let s = match crypt {
+            Some(c) => {
+                let window_start = at.saturating_sub(4096);
+                let window = &data[window_start..at];
+                let obj_start = memchr::memmem::rfind(window, b"endobj").map_or(0, |p| p + 6);
+                parse_obj_header(&window[obj_start..]).and_then(|(obj, generation)| c.decrypt_stream(&s, obj, generation)).unwrap_or(s)
+            }
+            None => s,
+        };
+        if !s.is_empty() {
+            out.push(s);
+        }
+    }
+    out
 }
 
 fn unescape_pdf_literal(data: &[u8], mut i: usize, max_out: usize) -> (Vec<u8>, usize) {
@@ -358,17 +426,50 @@ fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// Attempt to derive the PDF Standard Security Handler encryption key using the empty
 /// user password `""` (R=2/3 RC4-40/128 and R=4 AES-128-CBC).
 fn parse_pdf_encrypt_empty_pw(data: &[u8]) -> Option<PdfCrypt> {
+    // Locate the encryption dictionary (contains `/Filter /Standard` and `/O` and `/P`)
+    let std_pos = memchr::memmem::find(data, b"/Standard")?;
+    let d_lo = std_pos.saturating_sub(512);
+    let d_hi = (std_pos + 1024).min(data.len());
+    empty_password_key(data, &data[d_lo..d_hi])
+}
+
+/// The encryption dictionary named by the last `/Encrypt` entry (`N G R` or inline), at most
+/// 4 KiB. Unlike the window around `/Standard` that stream decryption uses, keys of other
+/// objects (`/Rect`, a stream's `/Length`) cannot be taken for `/R` or `/Length`.
+fn encrypt_dict(data: &[u8]) -> Option<&[u8]> {
+    let p = memchr::memmem::rfind(data, b"/Encrypt")? + 8;
+    let after = &data[p..data.len().min(p + 64)];
+    let t = after.trim_ascii_start();
+    let start = if t.starts_with(b"<<") {
+        p + (after.len() - t.len())
+    } else {
+        let mut it = t.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty());
+        let (n, g) = (it.next()?, it.next()?);
+        if !n.iter().all(u8::is_ascii_digit) || !g.iter().all(u8::is_ascii_digit) || it.next()?.first() != Some(&b'R') {
+            return None;
+        }
+        let head = [n, b" ", g, b" obj"].concat();
+        let mut from = 0;
+        loop {
+            let at = from + memchr::memmem::find(&data[from..], &head)?;
+            if at == 0 || data[at - 1].is_ascii_whitespace() {
+                break at;
+            }
+            from = at + 1;
+        }
+    };
+    let window = &data[start..data.len().min(start + 4096)];
+    Some(&window[..memchr::memmem::find(window, b"endobj").unwrap_or(window.len())])
+}
+
+/// Empty-password key from the encryption dictionary `edict`.
+fn empty_password_key(data: &[u8], edict: &[u8]) -> Option<PdfCrypt> {
     const PAD: [u8; 32] = [
         0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
         0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
         0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80,
         0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
     ];
-    // Locate the encryption dictionary (contains `/Filter /Standard` and `/O` and `/P`)
-    let std_pos = memchr::memmem::find(data, b"/Standard")?;
-    let d_lo = std_pos.saturating_sub(512);
-    let d_hi = (std_pos + 1024).min(data.len());
-    let edict = &data[d_lo..d_hi];
 
     let parse_int = |key: &[u8]| -> Option<i32> {
         let p = memchr::memmem::find(edict, key)? + key.len();

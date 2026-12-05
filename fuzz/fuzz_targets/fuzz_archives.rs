@@ -3,6 +3,8 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let _ = scour::containers::extract_cab(data, 512 << 10, 2 << 20, 64);
+    let _ = scour::lzh::extract_lzh(data, 512 << 10, 2 << 20, 64);
+    let _ = scour::chm::extract_chm(data, 512 << 10, 2 << 20, 64);
     let _ = scour::containers::extract_cpio(data, 512 << 10, 2 << 20, 64);
     let _ = scour::containers::extract_tnef(data, 512 << 10, 2 << 20);
     let _ = scour::containers::extract_szdd(data, 512 << 10);
@@ -12,4 +14,10 @@ fuzz_target!(|data: &[u8]| {
     let _ = scour::containers::extract_iso9660(data, 512 << 10, 2 << 20, 64);
     let _ = scour::containers::extract_xar(data, 512 << 10, 2 << 20, 64);
     let _ = scour::containers::extract_zstd(data, 512 << 10);
+    let _ = scour::containers::extract_lz4(data, 512 << 10);
+    let _ = scour::containers::extract_ar(data, 512 << 10, 2 << 20, 64);
+    let _ = scour::containers::extract_rpm_payload(data);
+    let _ = scour::dmg::extract_dmg(data, 512 << 10, 2 << 20, 64);
+    let _ = scour::hfs::extract_hfsplus(data, 512 << 10, 2 << 20, 64);
+    let _ = scour::screnc::decode(data, 512 << 10);
 });

@@ -776,9 +776,12 @@ fn trigger_background_update(st: &Arc<AgentState>) -> bool {
             include_pua: false,
             include_indicators: false,
             ignore_sigs: Vec::new(),
+            delta: false,
             abusech_key: None,
             reload_url: Some(format!("{}/reload", st2.scanner_url.trim_end_matches('/'))),
             api_key: st2.scanner_api_key.clone(),
+            url: None,
+            sim: None,
         };
         let ev = match update::run_update(&opts) {
             Ok(rep) => format!(

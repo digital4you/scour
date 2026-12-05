@@ -15,14 +15,21 @@ const NUM_SHARDS: usize = 16;
 struct CacheKey {
     db_gen: u64,
     allmatch: bool,
-    policy: u8,
+    policy: u16,
+    /// URL database load id and URL policy (0: no URL check); a reloaded URL database
+    /// makes earlier results unreachable.
+    url: u64,
     size: u64,
     hash: [u8; 32],
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // nearly every entry is a report: no box per insert
 pub enum CachedResult {
     Report(ScanReport),
+    /// Clean in an all-match scan under the previous database: answered by a scan with the
+    /// delta database that leads to the current one (`scour serve --delta-cache`).
+    Revalidate,
 }
 
 struct Shard {
@@ -67,6 +74,8 @@ pub struct ResultCache {
     shards: [Mutex<Shard>; NUM_SHARDS],
     pub hits: AtomicU64,
     pub misses: AtomicU64,
+    /// Lookups answered by a delta scan (`CachedResult::Revalidate`).
+    pub delta_hits: AtomicU64,
 }
 
 impl ResultCache {
@@ -79,6 +88,7 @@ impl ResultCache {
             shards,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            delta_hits: AtomicU64::new(0),
         }
     }
 
@@ -92,35 +102,58 @@ impl ResultCache {
     }
 
     pub fn get(&self, db_gen: u64, allmatch: bool, size: u64, hash: [u8; 32]) -> Option<CachedResult> {
-        self.get_for_policy(db_gen, allmatch, 0, size, hash)
+        self.get_for_policy(db_gen, allmatch, 0, 0, size, hash)
     }
 
-    pub(crate) fn get_for_policy(&self, db_gen: u64, allmatch: bool, policy: u8, size: u64, hash: [u8; 32]) -> Option<CachedResult> {
+    pub(crate) fn get_for_policy(&self, db_gen: u64, allmatch: bool, policy: u16, url: u64, size: u64, hash: [u8; 32]) -> Option<CachedResult> {
         if !self.enabled {
             return None;
         }
         let shard_idx = (hash[0] as usize) & (NUM_SHARDS - 1);
-        let key = CacheKey { db_gen, allmatch, policy, size, hash };
+        let key = CacheKey { db_gen, allmatch, policy, url, size, hash };
         let res = self.shards[shard_idx].lock().unwrap().get(&key);
-        if res.is_some() {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-        }
+        match res {
+            Some(CachedResult::Report(_)) => self.hits.fetch_add(1, Ordering::Relaxed),
+            Some(CachedResult::Revalidate) => self.delta_hits.fetch_add(1, Ordering::Relaxed),
+            None => self.misses.fetch_add(1, Ordering::Relaxed),
+        };
         res
     }
 
     pub fn insert(&self, db_gen: u64, allmatch: bool, size: u64, hash: [u8; 32], val: CachedResult) {
-        self.insert_for_policy(db_gen, allmatch, 0, size, hash, val)
+        self.insert_for_policy(db_gen, allmatch, 0, 0, size, hash, val)
     }
 
-    pub(crate) fn insert_for_policy(&self, db_gen: u64, allmatch: bool, policy: u8, size: u64, hash: [u8; 32], val: CachedResult) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_for_policy(&self, db_gen: u64, allmatch: bool, policy: u16, url: u64, size: u64, hash: [u8; 32], val: CachedResult) {
         if !self.enabled {
             return;
         }
         let shard_idx = (hash[0] as usize) & (NUM_SHARDS - 1);
-        let key = CacheKey { db_gen, allmatch, policy, size, hash };
+        let key = CacheKey { db_gen, allmatch, policy, url, size, hash };
         self.shards[shard_idx].lock().unwrap().insert(key, val);
+    }
+
+    /// After a reload with a delta database from generation `prev` to `next`: keep the entries of
+    /// `prev` that are clean all-match reports, as `Revalidate` entries of `next`, and drop all
+    /// others (detections, other scan modes, and `Revalidate` entries: only one step back).
+    /// Returns the number kept.
+    pub fn carry_clean(&self, prev: u64, next: u64) -> usize {
+        let mut kept = 0;
+        for s in &self.shards {
+            let mut s = s.lock().unwrap();
+            let order = std::mem::take(&mut s.order);
+            let map = std::mem::take(&mut s.map);
+            for mut key in order {
+                if key.db_gen == prev && key.allmatch && matches!(map.get(&key), Some(CachedResult::Report(r)) if r.matches.is_empty()) {
+                    key.db_gen = next;
+                    s.map.insert(key.clone(), CachedResult::Revalidate);
+                    s.order.push_back(key);
+                    kept += 1;
+                }
+            }
+        }
+        kept
     }
 
     pub fn clear(&self) {

@@ -58,6 +58,18 @@ fn parse_num(s: &str) -> Result<u32> {
 
 /// Parse a ClamAV hex signature body into elements.
 pub fn parse(sig: &str) -> Result<Vec<Elem>> {
+    parse_elems(sig, false)
+}
+
+/// Parse a hex signature body for its wide (`::w`) form, as ClamAV builds it: each byte, `??`
+/// included, is followed by a NUL byte, while gaps (`{n}`, `{n-m}`, `{-n}`, `{n-}`, `[n-m]`,
+/// `*`) keep their length in bytes.
+pub fn parse_wide(sig: &str) -> Result<Vec<Elem>> {
+    Ok(widen(&parse_elems(sig, true)?))
+}
+
+/// `keep_any`: a `??` always stays a (masked) byte instead of becoming a one-byte gap.
+fn parse_elems(sig: &str, keep_any: bool) -> Result<Vec<Elem>> {
     let s = sig.as_bytes();
     let mut out: Vec<Elem> = Vec::new();
     let mut vals = Vec::new();
@@ -83,7 +95,7 @@ pub fn parse(sig: &str) -> Result<Vec<Elem>> {
                 bail!("truncated hex");
             }
             let (v, m) = parse_pair(c, s[i + 1])?;
-            if m == 0 && vals.is_empty() {
+            if m == 0 && vals.is_empty() && !keep_any {
                 push_skip(&mut out, 1, 1);
             } else {
                 vals.push(v);
@@ -161,8 +173,8 @@ pub fn parse(sig: &str) -> Result<Vec<Elem>> {
     Ok(out)
 }
 
-/// UTF-16LE ("wide") variant: every byte is followed by a NUL byte.
-pub fn widen(elems: &[Elem]) -> Vec<Elem> {
+/// UTF-16LE ("wide") variant: every byte is followed by a NUL byte; gaps are unchanged.
+fn widen(elems: &[Elem]) -> Vec<Elem> {
     fn w(v: &[u8], m: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut nv = Vec::with_capacity(v.len() * 2);
         let mut nm = Vec::with_capacity(v.len() * 2);
@@ -181,7 +193,6 @@ pub fn widen(elems: &[Elem]) -> Vec<Elem> {
                 let (nv, nm) = w(v, m);
                 out.push(Elem::Bytes(nv, nm));
             }
-            Elem::Skip(a, b) => out.push(Elem::Skip(a.saturating_mul(2), if *b == UNBOUNDED { UNBOUNDED } else { b.saturating_mul(2) })),
             Elem::Alt(true, alts) => {
                 out.push(Elem::Alt(true, alts.iter().map(|(v, m)| w(v, m)).collect()));
             }
@@ -225,6 +236,18 @@ pub fn lowercase(elems: &mut [Elem]) {
 }
 
 // ---------- serialization ----------
+
+/// Whether `serialize` can store `elems` exactly: literal, alternative and element counts must fit
+/// the u16 length fields (and the u16 anchor element / byte positions of a subpattern record).
+pub fn fits_encoding(elems: &[Elem]) -> bool {
+    let fits = |n: usize| n <= u16::MAX as usize;
+    fits(elems.len())
+        && elems.iter().all(|e| match e {
+            Elem::Bytes(v, _) => fits(v.len()),
+            Elem::Alt(_, alts) => fits(alts.len()) && alts.iter().all(|(v, _)| fits(v.len())),
+            _ => true,
+        })
+}
 
 pub fn serialize(elems: &[Elem], out: &mut Vec<u8>) {
     for e in elems {
@@ -362,6 +385,10 @@ pub struct Matcher<'a> {
     pub buf: &'a [u8],
     pub nocase: bool,
     pub budget: u32,
+    /// `bwd` tries the positions a bounded gap allows from the one nearest the start of the
+    /// buffer on, so the first start it accepts is the earliest. Otherwise (and always for an
+    /// unbounded gap) it tries them from the one nearest `pos` on.
+    pub earliest: bool,
 }
 
 impl<'a> Matcher<'a> {
@@ -532,10 +559,14 @@ impl<'a> Matcher<'a> {
             if let Some(k) = (0..i - 1).rev().find(|&k| matches!(els[k], EV::Skip(_, UNBOUNDED))) {
                 let sub = &els[k + 1..];
                 let mut seg_start = 0;
-                if !self.bwd(sub, i - (k + 1), pos, &mut |s| {
+                // the segment's latest start leaves the most room for what lies before the gap
+                let earliest = std::mem::replace(&mut self.earliest, false);
+                let found = self.bwd(sub, i - (k + 1), pos, &mut |s| {
                     seg_start = s;
                     true
-                }) {
+                });
+                self.earliest = earliest;
+                if !found {
                     return false;
                 }
                 return self.bwd(els, k + 1, seg_start, accept);
@@ -570,6 +601,10 @@ impl<'a> Matcher<'a> {
                 }
                 let start = pos - lo;
                 let minpos = if *hi == UNBOUNDED { 0 } else { pos.saturating_sub(*hi as usize) };
+                if minpos > start {
+                    // a gap whose maximum is below its minimum (only in a malformed database)
+                    return false;
+                }
                 if let Some(EV::Bytes(v, None)) = (i >= 2).then(|| &els[i - 2]) {
                     let Some(&last) = v.last() else {
                         return self.bwd(els, i - 1, start, accept);
@@ -583,6 +618,49 @@ impl<'a> Matcher<'a> {
                     let lo_idx = minpos.saturating_sub(1);
                     let buf = self.buf;
                     let hay = &buf[lo_idx..start];
+                    if self.earliest && *hi != UNBOUNDED {
+                        // the same candidates as the reverse search below, earliest first
+                        if !self.nocase && v.len() >= 2 {
+                            let finder = memchr::memmem::Finder::new(v);
+                            let mut cur = minpos.saturating_sub(v.len());
+                            while let Some(off) = finder.find(&buf[cur..start]) {
+                                let p = cur + off;
+                                cur = p + 1;
+                                if p + v.len() < minpos {
+                                    continue;
+                                }
+                                if !self.tick() {
+                                    return false;
+                                }
+                                if self.bwd(els, i - 2, p, accept) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                        if self.nocase && last.is_ascii_alphabetic() {
+                            for off in memchr::memchr2_iter(last, last.to_ascii_uppercase(), hay) {
+                                if !self.tick() {
+                                    return false;
+                                }
+                                let endp = lo_idx + off + 1;
+                                if endp >= minpos && self.bwd(els, i - 1, endp, accept) {
+                                    return true;
+                                }
+                            }
+                        } else {
+                            for off in memchr::memchr_iter(last, hay) {
+                                if !self.tick() {
+                                    return false;
+                                }
+                                let endp = lo_idx + off + 1;
+                                if endp >= minpos && self.bwd(els, i - 1, endp, accept) {
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
                     // Zero-allocation reverse search (no Vec collect!)
                     if !self.nocase && v.len() >= 2 {
                         let base = minpos.saturating_sub(v.len());
@@ -629,6 +707,17 @@ impl<'a> Matcher<'a> {
                             if self.bwd(els, i - 1, endp, accept) {
                                 return true;
                             }
+                        }
+                    }
+                    return false;
+                }
+                if self.earliest && *hi != UNBOUNDED {
+                    for p in minpos..=start {
+                        if self.bwd(els, i - 1, p, accept) {
+                            return true;
+                        }
+                        if self.budget == 0 {
+                            return false;
                         }
                     }
                     return false;

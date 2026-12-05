@@ -1,25 +1,39 @@
 #[cfg(feature = "endpoint")]
 pub mod agent;
 pub mod cache;
+pub mod chm;
 pub mod compile;
 pub mod config;
 pub mod containers;
 pub mod cvd;
 pub mod db;
+pub mod delta;
+pub mod digests;
+pub mod dmg;
 pub mod engine;
 pub mod filetype;
+pub mod heur;
+pub mod hfs;
 pub mod http;
 pub mod img;
+pub mod lzh;
+pub mod lzx;
 pub mod mime;
+pub mod model;
 pub mod ole2;
 pub mod pattern;
 pub mod pdf;
 pub mod rar;
 pub mod sandbox;
+pub(crate) mod screnc;
 pub mod server;
+pub mod sim;
 pub mod unpack;
 #[cfg(feature = "endpoint")]
 pub mod update;
+pub mod url;
+pub mod vbaproject;
+mod vbaproject_cp;
 pub mod yara;
 #[cfg(test)]
 mod tests;
@@ -43,7 +57,7 @@ pub fn memstats() -> String {
 
 /// Unified fuzz entrypoints shared by `cargo-fuzz` targets (`fuzz/`) and `fuzz_runner`.
 pub mod fuzzing {
-    use crate::{containers, engine, filetype, img, mime, ole2, pattern, pdf, yara};
+    use crate::{containers, engine, filetype, img, mime, ole2, pattern, pdf, vbaproject, yara};
 
     const FUZZ_ONE: usize = 512 << 10;
     const FUZZ_TOT: usize = 2 << 20;
@@ -70,11 +84,15 @@ pub mod fuzzing {
         let _ = ole2::extract_streams(data, FUZZ_ONE, FUZZ_TOT);
         let _ = ole2::extract_ole10native_pub(data);
         let _ = ole2::decompress_vba(data, FUZZ_ONE);
+        let _ = vbaproject::project_texts(&ole2::extract_streams(data, FUZZ_ONE, FUZZ_TOT), FUZZ_ONE);
+        let _ = vbaproject::project_text(data, |_| Some(data), FUZZ_ONE);
         let _ = img::fuzzy_image_hash(data);
         let _ = img::pe_version_info(data);
         let _ = img::pe_icon_signatures(data);
 
         let _ = containers::extract_cab(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
+        let _ = crate::lzh::extract_lzh(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
+        let _ = crate::chm::extract_chm(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_cpio(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_tnef(data, FUZZ_ONE, FUZZ_TOT);
         let _ = containers::extract_szdd(data, FUZZ_ONE);
@@ -83,7 +101,13 @@ pub mod fuzzing {
         let _ = containers::extract_7z(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_iso9660(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_xar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
+        let _ = crate::dmg::extract_dmg(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
+        let _ = crate::hfs::extract_hfsplus(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_zstd(data, FUZZ_ONE);
+        let _ = containers::extract_lz4(data, FUZZ_ONE);
+        let _ = containers::extract_ar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
+        let _ = containers::extract_rpm_payload(data);
+        let _ = crate::screnc::decode(data, FUZZ_ONE);
         let _ = crate::rar::extract_rar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = crate::unpack::extract_upx(data, FUZZ_ONE);
         let _ = crate::unpack::extract_nsis(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
@@ -97,6 +121,10 @@ pub mod fuzzing {
         let _ = containers::extract_data_uris(data, FUZZ_ONE, FUZZ_TOT);
         let _ = containers::extract_deobfuscated_blobs(data, FUZZ_ONE, FUZZ_TOT);
         let _ = containers::shannon_entropy(data);
+        crate::url::extract::fuzz_extract(data);
+        crate::url::phish::fuzz_phish(data);
+        crate::sim::build::fuzz_lists(data);
+        crate::heur::fuzz(data);
     }
 
     /// Hammer the full recursive scanner with strict policy alerts enabled.
@@ -113,16 +141,47 @@ pub mod fuzzing {
             alert_svg_script: true,
             alert_polyglot: true,
             alert_lnk: true,
+            skip_unsized_hashes: false,
+            max_image_pixels: 0,
+            phishing: crate::url::extract::Policy::Alert,
+            phishing_opts: crate::url::phish::Options { ssl: true, cloak: true },
+            file_heuristics: crate::url::extract::Policy::Alert,
         };
         let mut sc = engine::Scanner::new(db, &lim);
         let _ = sc.scan_report(data, true);
     }
 
+    /// The scanner with URL extraction and lookups (alert policy), first-match and all-match.
+    pub fn fuzz_scanner_urls(db: &crate::db::Db, url_db: &crate::url::db::UrlDb, data: &[u8]) {
+        let lim = engine::Limits { max_file_size: 4 << 20, max_scan_size: 8 << 20, max_recursion: 8, max_files: 64, ..engine::Limits::default() };
+        let mut sc = engine::Scanner::new(db, &lim);
+        sc.check_urls(url_db, crate::url::extract::Policy::Alert);
+        let _ = sc.scan(data);
+        let _ = sc.take_url_report();
+        let _ = sc.scan_report(data, true);
+    }
+
+    /// The scanner with similarity checks (alert policy, wide thresholds), first-match and all-match.
+    pub fn fuzz_scanner_sim(db: &crate::db::Db, sim_db: &crate::sim::db::SimDb, data: &[u8]) {
+        let lim = engine::Limits { max_file_size: 4 << 20, max_scan_size: 8 << 20, max_recursion: 8, max_files: 64, ..engine::Limits::default() };
+        let opts = crate::sim::MatchOptions { policy: crate::url::extract::Policy::Alert, tlsh_max: Some(300), ssdeep_min: Some(1), budget: 1.0 };
+        let mut sc = engine::Scanner::new(db, &lim);
+        sc.check_similarity(sim_db, opts);
+        let mut hits: Vec<String> = sc.scan(data).into_iter().collect();
+        if let Some(r) = sc.take_sim_report() {
+            crate::sim::apply_alerts(&r, &mut hits, false);
+            let _ = r.json();
+        }
+        sc.check_similarity(sim_db, opts);
+        let _ = sc.scan_report(data, true);
+        let _ = sc.take_sim_report();
+    }
+
     /// Hammer hex pattern, YARA, `.ign2` glob, and MIME-mismatch parsers on arbitrary bytes.
     pub fn fuzz_sig_parsers(data: &[u8]) {
+        let _ = yara::parse_yara_file(data);
         if let Ok(s) = std::str::from_utf8(data) {
             let _ = pattern::parse(s);
-            let _ = yara::parse_yara_file(s);
             let _ = crate::http::is_mime_mismatch(s, "pe");
             if let Some((pat, text)) = s.split_once('\n') {
                 let _ = crate::compile::glob_match(pat, text);
@@ -132,11 +191,16 @@ pub mod fuzzing {
         }
     }
 
-    /// Hammer `.scdb` binary validation and `scour agent` JSON/quarantine parsers on arbitrary bytes.
+    /// Hammer `.scdb` (full and delta) and URL database validation, URL canonicalisation/unwrapping, URL feed
+    /// parsing and download checks, and `scour agent` JSON/quarantine parsers on arbitrary bytes.
     pub fn fuzz_agent_and_db(data: &[u8]) {
         let _ = crate::db::Db::validate_scdb_bytes(data);
+        let _ = crate::db::Db::validate_delta_bytes(data);
+        crate::url::fuzz_url(data);
         #[cfg(feature = "endpoint")]
         crate::agent::fuzz_agent_parsers(data);
+        #[cfg(feature = "endpoint")]
+        crate::update::fuzz_url_feed(data);
     }
 
     /// Hammer HTTP/1.1 request, chunked-body, multipart, and auth parsers on arbitrary bytes.

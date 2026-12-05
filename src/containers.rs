@@ -532,6 +532,10 @@ pub fn detect_svg_script(data: &[u8]) -> (bool, bool) {
     (true, has_script)
 }
 
+/// The first occurrence of `needle_lower` in `hay`, ASCII case ignored. On x86_64 candidates are
+/// found 16 positions at a time by testing the first and the last needle byte together, each folded
+/// to lower case when it is a letter (the "generic SIMD" substring search described by W. Mula);
+/// any occurrence passes both tests and candidates are verified in order, so the result is the same.
 fn find_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
     if needle_lower.is_empty() || hay.len() < needle_lower.len() {
         return None;
@@ -540,6 +544,30 @@ fn find_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let b0_up = b0.to_ascii_uppercase();
     let end = hay.len() - needle_lower.len() + 1;
     let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let last = needle_lower.len() - 1;
+        let fold = |c: u8| if c.is_ascii_alphabetic() { 0x20u8 } else { 0 };
+        let (c0, cl) = (b0.to_ascii_lowercase(), needle_lower[last].to_ascii_lowercase());
+        while i + 16 <= end {
+            // SAFETY: SSE2 is part of x86_64; `i + 16 <= end` and `end + last == hay.len()`, so both loads stay in `hay`.
+            let mut m = unsafe {
+                let a = _mm_or_si128(_mm_loadu_si128(hay.as_ptr().add(i).cast()), _mm_set1_epi8(fold(c0) as i8));
+                let z = _mm_or_si128(_mm_loadu_si128(hay.as_ptr().add(i + last).cast()), _mm_set1_epi8(fold(cl) as i8));
+                let hit = _mm_and_si128(_mm_cmpeq_epi8(a, _mm_set1_epi8(c0 as i8)), _mm_cmpeq_epi8(z, _mm_set1_epi8(cl as i8)));
+                _mm_movemask_epi8(hit) as u32
+            };
+            while m != 0 {
+                let pos = i + m.trailing_zeros() as usize;
+                if hay[pos..pos + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+                    return Some(pos);
+                }
+                m &= m - 1;
+            }
+            i += 16;
+        }
+    }
     while i < end {
         let rel = if b0 != b0_up {
             memchr::memchr2(b0, b0_up, &hay[i..end])
@@ -555,56 +583,165 @@ fn find_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
     None
 }
 
-/// Deobfuscate embedded payloads in HTML/SVG/JS/PHP/PowerShell scripts:
+/// Deobfuscate embedded payloads in HTML/SVG/JS/VBS/PHP/PowerShell scripts:
 /// - JS HTML smuggling: `atob("...")` / `atob('...')`
 /// - PHP webshells: `base64_decode("...")` (and `gzinflate(base64_decode(...))`)
 /// - PowerShell encoded commands: `-enc <base64>` / `-EncodedCommand <base64>` (UTF-16LE -> UTF-8)
+/// - PowerShell `[Convert]::FromBase64String('...')` (+ `GzipStream`/`DeflateStream` decompression)
+/// - PowerShell backtick-escaped obfuscation (``I`n`v`o`k`e-E`x`p`r`e`s`s`i`o`n``)
+/// - JS/VBS literal string concatenation folding (`"WSc"+"ript"` / `"WSc"&"ript"`),
+///   `String.fromCharCode(...)` / `Chr(...)` sequences, and `\xHH` / `\u00HH` escape decoding
 pub fn extract_deobfuscated_blobs(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut total = 0usize;
     let cap = data.len().min(4 << 20);
     let scan = &data[..cap];
 
-    // 1. `atob("...")` and `base64_decode("...")`
-    for marker in [&b"atob("[..], &b"base64_decode("[..]] {
+    fn push_blob(out: &mut Vec<Vec<u8>>, total: &mut usize, max_one: usize, max_total: usize, blob: Vec<u8>) {
+        if blob.len() >= 16 && blob.len() <= max_one && total.saturating_add(blob.len()) <= max_total && out.len() < 24 {
+            *total += blob.len();
+            out.push(blob);
+        }
+    }
+
+    // Helper: decode base64 blob and also emit Gzip/Deflate/UTF-16LE inner payloads when valid.
+    fn emit_decoded_b64(
+        out: &mut Vec<Vec<u8>>,
+        total: &mut usize,
+        max_one: usize,
+        max_total: usize,
+        b64: &[u8],
+        try_inflate: bool,
+        try_utf16: bool,
+    ) {
+        if b64.len() < 24 || *total >= max_total || out.len() >= 24 {
+            return;
+        }
+        let budget = max_one.min(max_total.saturating_sub(*total));
+        if budget < 16 {
+            return;
+        }
+        let dec = crate::mime::decode_base64(b64, budget);
+        if dec.len() < 16 {
+            return;
+        }
+        // GzipStream (`1f 8b`)
+        if dec.starts_with(&[0x1f, 0x8b]) {
+            let mut gunzip = Vec::new();
+            let mut d = flate2::read::MultiGzDecoder::new(&dec[..]);
+            let _ = std::io::Read::by_ref(&mut d).take(budget as u64 + 1).read_to_end(&mut gunzip);
+            if gunzip.len() >= 16 && gunzip.len() <= budget {
+                push_blob(out, total, max_one, max_total, gunzip);
+            }
+        }
+        // Raw deflate (`gzinflate` / `DeflateStream`)
+        if try_inflate {
+            let mut inflated = Vec::new();
+            let mut d = flate2::read::DeflateDecoder::new(&dec[..]);
+            let _ = std::io::Read::by_ref(&mut d).take(budget as u64 + 1).read_to_end(&mut inflated);
+            if inflated.len() >= 16 && inflated.len() <= budget {
+                push_blob(out, total, max_one, max_total, inflated);
+            }
+        }
+        // UTF-16LE ASCII -> UTF-8 (PowerShell)
+        if try_utf16 && dec.len() >= 20 {
+            let nul_odd = dec.chunks_exact(2).filter(|c| c[1] == 0).count();
+            if nul_odd * 4 >= dec.len() {
+                let u16s: Vec<u16> = dec.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                push_blob(out, total, max_one, max_total, String::from_utf16_lossy(&u16s).into_bytes());
+            }
+        }
+        push_blob(out, total, max_one, max_total, dec);
+    }
+
+    // 1. `atob("...")`, `base64_decode("...")`, and PowerShell `FromBase64String('...')`
+    for marker in [&b"atob("[..], &b"base64_decode("[..], &b"frombase64string("[..]] {
+        let is_php = marker == b"base64_decode(";
+        let is_ps = marker == b"frombase64string(";
         let mut pos = 0usize;
-        while pos < scan.len() && out.len() < 16 && total < max_total {
+        while pos < scan.len() && out.len() < 24 && total < max_total {
             let Some(rel) = find_ci(&scan[pos..], marker) else { break };
             let mut i = pos + rel + marker.len();
             pos = i;
-            while i < scan.len() && scan[i].is_ascii_whitespace() { i += 1; }
-            let Some(&q) = scan.get(i) else { break };
-            if q != b'"' && q != b'\'' { continue; }
-            i += 1;
-            let Some(end_rel) = memchr::memchr(q, &scan[i..]) else { break };
-            let b64 = &scan[i..i + end_rel];
-            pos = i + end_rel + 1;
-            if b64.len() < 24 { continue; }
-            let budget = max_one.min(max_total.saturating_sub(total));
-            let dec = crate::mime::decode_base64(b64, budget);
-            if dec.len() >= 16 {
-                // Also try raw deflate (`gzinflate`) if PHP `gzinflate(base64_decode(...))`
-                let mut inflated = Vec::new();
-                if marker == b"base64_decode(" {
-                    let mut d = flate2::read::DeflateDecoder::new(&dec[..]);
-                    let _ = std::io::Read::by_ref(&mut d).take(budget as u64 + 1).read_to_end(&mut inflated);
+            // Collect one or more concatenated quoted strings (`'abc' + 'def'`)
+            let mut b64 = Vec::new();
+            for _piece in 0..64 {
+                while i < scan.len() && (scan[i].is_ascii_whitespace() || scan[i] == b'(') {
+                    i += 1;
                 }
-                if inflated.len() >= 16 && inflated.len() <= budget && total + inflated.len() <= max_total {
-                    total += inflated.len();
-                    out.push(inflated);
+                let Some(&q) = scan.get(i) else { break };
+                if q != b'"' && q != b'\'' {
+                    break;
                 }
-                if total + dec.len() <= max_total {
-                    total += dec.len();
-                    out.push(dec);
+                i += 1;
+                let Some(end_rel) = memchr::memchr(q, &scan[i..]) else { break };
+                let seg = &scan[i..i + end_rel];
+                if b64.len().saturating_add(seg.len()) > max_one.min(2 << 20) {
+                    break;
+                }
+                b64.extend_from_slice(seg);
+                i += end_rel + 1;
+                let mut j = i;
+                while j < scan.len() && scan[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if matches!(scan.get(j), Some(b'+' | b'&')) {
+                    i = j + 1;
+                } else {
+                    break;
+                }
+            }
+            pos = i.max(pos);
+            if b64.len() >= 24 {
+                emit_decoded_b64(&mut out, &mut total, max_one, max_total, &b64, is_php || is_ps, is_ps);
+            }
+        }
+    }
+
+    // 1b. Variable-stored base64 payloads (`$p = "H4sI..."; [Convert]::FromBase64String($p)`)
+    // When a decoder call is present in the script, also decode standalone quoted base64 literals >= 256 chars.
+    if out.len() < 24
+        && total < max_total
+        && (find_ci(scan, b"frombase64string").is_some()
+            || find_ci(scan, b"gzipstream").is_some()
+            || find_ci(scan, b"deflatestream").is_some()
+            || find_ci(scan, b"base64_decode").is_some()
+            || find_ci(scan, b"atob(").is_some())
+    {
+        let mut standalone = 0usize;
+        let mut i = 0usize;
+        while i < scan.len() && standalone < 4 && out.len() < 24 && total < max_total {
+            let Some(rel) = memchr::memchr2(b'"', b'\'', &scan[i..]) else { break };
+            let q = scan[i + rel];
+            let s = i + rel + 1;
+            let Some(end_rel) = memchr::memchr(q, &scan[s..]) else { break };
+            let lit = &scan[s..s + end_rel];
+            i = s + end_rel + 1;
+            if lit.len() >= 256 && lit.len() <= max_one.min(2 << 20) {
+                let mut valid = 0usize;
+                let mut bad = 0usize;
+                for &b in lit {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_') {
+                        valid += 1;
+                    } else if !b.is_ascii_whitespace() {
+                        bad += 1;
+                        if bad > 2 {
+                            break;
+                        }
+                    }
+                }
+                if bad == 0 && valid >= 256 {
+                    emit_decoded_b64(&mut out, &mut total, max_one, max_total, lit, true, true);
+                    standalone += 1;
                 }
             }
         }
     }
 
-    // 2. PowerShell `-enc <b64>` / `-encodedcommand <b64>` / `-e <b64>`
+    // 2. PowerShell `-enc <b64>` / `-encodedcommand <b64>` / `-ec <b64>`
     for marker in [&b"-encodedcommand "[..], &b"-enc "[..], &b"-ec "[..]] {
         let mut pos = 0usize;
-        while pos < scan.len() && out.len() < 16 && total < max_total {
+        while pos < scan.len() && out.len() < 24 && total < max_total {
             let Some(rel) = find_ci(&scan[pos..], marker) else { break };
             let mut i = pos + rel + marker.len();
             while i < scan.len() && (scan[i] == b' ' || scan[i] == b'\t' || scan[i] == b'"' || scan[i] == b'\'') {
@@ -615,29 +752,360 @@ pub fn extract_deobfuscated_blobs(data: &[u8], max_one: usize, max_total: usize)
                 .position(|&c| !(c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'='))
                 .map_or(scan.len(), |x| i + x);
             pos = end;
-            if end - i < 24 { continue; }
-            let budget = max_one.min(max_total.saturating_sub(total));
-            let dec = crate::mime::decode_base64(&scan[i..end], budget);
-            if dec.len() >= 16 {
-                // If UTF-16LE (every odd byte is NUL in ASCII PowerShell commands), also decode to UTF-8!
-                let nul_odd = dec.chunks_exact(2).filter(|c| c[1] == 0).count();
-                if dec.len() >= 20 && nul_odd * 4 >= dec.len() {
-                    let u16s: Vec<u16> = dec.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                    let utf8 = String::from_utf16_lossy(&u16s).into_bytes();
-                    if total + utf8.len() <= max_total {
-                        total += utf8.len();
-                        out.push(utf8);
-                    }
-                }
-                if total + dec.len() <= max_total {
-                    total += dec.len();
-                    out.push(dec);
-                }
+            if end - i >= 24 {
+                emit_decoded_b64(&mut out, &mut total, max_one, max_total, &scan[i..end], true, true);
             }
         }
     }
 
+    // Limit heavy text-unfolding passes to 1 MiB and genuine text/script buffers (never binary
+    // blobs/disk images whose prefix happens to look ASCII, e.g. DMG with an ASCII prefix).
+    let tcap = scan.len().min(1 << 20);
+    let tscan = &scan[..tcap];
+    if crate::dmg::is_dmg(data) || !is_script_text(tscan) {
+        return out;
+    }
+
+    // 3. PowerShell backtick deobfuscation (e.g. `I`n`v`o`k`e-E`x`p`r`e`s`s`i`o`n`)
+    // Only trigger when >= 6 backticks appear directly before ASCII letters inside identifiers
+    // alongside basic PowerShell punctuation (`$` or `(` or `-`).
+    if memchr::memchr(b'`', tscan).is_some()
+        && (memchr::memchr(b'$', tscan).is_some() || memchr::memchr(b'(', tscan).is_some())
+    {
+        let mut bt_letters = 0usize;
+        for w in tscan.windows(3) {
+            if w[1] == b'`' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphabetic() {
+                bt_letters += 1;
+                if bt_letters >= 6 {
+                    break;
+                }
+            }
+        }
+        if bt_letters >= 6 {
+            let mut unfolded = Vec::with_capacity(tscan.len().min(max_one));
+            let mut i = 0;
+            while i < tscan.len() && unfolded.len() < max_one {
+                if tscan[i] == b'`' && i + 1 < tscan.len() && tscan[i + 1].is_ascii_alphabetic() {
+                    // Preserve standard PS escapes only when not glued inside an identifier
+                    let glued = i > 0 && tscan[i - 1].is_ascii_alphanumeric();
+                    let std_esc = matches!(tscan[i + 1], b'n' | b'r' | b't' | b'0' | b'a' | b'b' | b'f' | b'v');
+                    if glued || !std_esc {
+                        i += 1;
+                        continue;
+                    }
+                }
+                unfolded.push(tscan[i]);
+                i += 1;
+            }
+            push_blob(&mut out, &mut total, max_one, max_total, unfolded);
+        }
+    }
+
+    // 4. JS/VBS literal string concatenation folding (`"WSc"+"ript"` / `'WSc'+'ript'` / `"WSc"&"ript"`)
+    if let Some(folded) = fold_string_concats(tscan, max_one.min(512 << 10)) {
+        push_blob(&mut out, &mut total, max_one, max_total, folded);
+    }
+
+    // 5. `String.fromCharCode(n, n, ...)` and VBScript `Chr(n)`/`ChrW(n)` decoding
+    if find_ci(tscan, b"fromcharcode(").is_some()
+        && let Some(decoded) = decode_from_char_code(tscan, max_one.min(256 << 10))
+    {
+        push_blob(&mut out, &mut total, max_one, max_total, decoded);
+    }
+    if (find_ci(tscan, b"chr(").is_some() || find_ci(tscan, b"chrw(").is_some())
+        && let Some(decoded) = decode_vb_chr_runs(tscan, max_one.min(256 << 10))
+    {
+        push_blob(&mut out, &mut total, max_one, max_total, decoded);
+    }
+
+    // 6. JS `\xHH` / `\u00HH` escape decoding when >= 16 escapes occur
+    if let Some(unescaped) = decode_js_hex_escapes(tscan, max_one.min(256 << 10)) {
+        push_blob(&mut out, &mut total, max_one, max_total, unescaped);
+    }
+
     out
+}
+
+/// Fold repeated literal string concatenations (`"a"+"b"`, `'a'+'b'`, `"a"&"b"`).
+/// Emits a folded copy only when at least 8 joins are collapsed (skips clean scripts).
+fn fold_string_concats(src: &[u8], cap: usize) -> Option<Vec<u8>> {
+    // Fast zero-allocation pre-check: must have >= 8 quote-followed-by-(+/&) candidates.
+    let mut cand = 0usize;
+    let mut p = 0usize;
+    while p < src.len() {
+        let Some(rel) = memchr::memchr2(b'+', b'&', &src[p..]) else { break };
+        let idx = p + rel;
+        p = idx + 1;
+        let mut l = idx;
+        while l > 0 && matches!(src[l - 1], b' ' | b'\t' | b'\r' | b'\n' | b'_') {
+            l -= 1;
+        }
+        if l == 0 || !matches!(src[l - 1], b'"' | b'\'') {
+            continue;
+        }
+        let q = src[l - 1];
+        let mut r = idx + 1;
+        while r < src.len() && matches!(src[r], b' ' | b'\t' | b'\r' | b'\n' | b'_') {
+            r += 1;
+        }
+        if src.get(r) == Some(&q) {
+            cand += 1;
+            if cand >= 8 {
+                break;
+            }
+        }
+    }
+    if cand < 8 {
+        return None;
+    }
+    let mut joins = 0usize;
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < src.len() && out.len() < cap {
+        let b = src[i];
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let mut j = i + 1;
+            let start_lit = j;
+            while j < src.len() && src[j] != q && src[j] != b'\n' && src[j] != b'\r' {
+                if src[j] == b'\\' && j + 1 < src.len() {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if j < src.len() && src[j] == q {
+                // Look ahead for `+` or `&` followed by another literal with the same quote
+                let mut k = j + 1;
+                while k < src.len() && matches!(src[k], b' ' | b'\t' | b'\r' | b'\n' | b'_') {
+                    k += 1;
+                }
+                if matches!(src.get(k), Some(b'+' | b'&')) {
+                    let mut m = k + 1;
+                    while m < src.len() && matches!(src[m], b' ' | b'\t' | b'\r' | b'\n' | b'_') {
+                        m += 1;
+                    }
+                    if src.get(m) == Some(&q) {
+                        if out.is_empty() {
+                            out.reserve(src.len().min(cap));
+                            out.extend_from_slice(&src[..i.min(cap)]);
+                        }
+                        out.push(q);
+                        let mut cur_s = start_lit;
+                        let mut cur_e = j;
+                        loop {
+                            let take = (cur_e - cur_s).min(cap.saturating_sub(out.len()));
+                            out.extend_from_slice(&src[cur_s..cur_s + take]);
+                            // Advance past `+`/`&` and next quote
+                            let mut p = cur_e + 1;
+                            while p < src.len() && matches!(src[p], b' ' | b'\t' | b'\r' | b'\n' | b'_') {
+                                p += 1;
+                            }
+                            if !matches!(src.get(p), Some(b'+' | b'&')) {
+                                i = cur_e + 1;
+                                break;
+                            }
+                            p += 1;
+                            while p < src.len() && matches!(src[p], b' ' | b'\t' | b'\r' | b'\n' | b'_') {
+                                p += 1;
+                            }
+                            if src.get(p) != Some(&q) {
+                                i = cur_e + 1;
+                                break;
+                            }
+                            let ns = p + 1;
+                            let mut ne = ns;
+                            while ne < src.len() && src[ne] != q && src[ne] != b'\n' && src[ne] != b'\r' {
+                                if src[ne] == b'\\' && ne + 1 < src.len() {
+                                    ne += 2;
+                                } else {
+                                    ne += 1;
+                                }
+                            }
+                            if ne >= src.len() || src[ne] != q {
+                                i = cur_e + 1;
+                                break;
+                            }
+                            joins += 1;
+                            cur_s = ns;
+                            cur_e = ne;
+                        }
+                        if out.len() < cap {
+                            out.push(q);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.push(b);
+        }
+        i += 1;
+    }
+    (joins >= 8 && out.len() >= 16).then_some(out)
+}
+
+/// Decode `fromCharCode(65, 66, ...)` sequences with >= 12 integer character codes.
+fn decode_from_char_code(src: &[u8], cap: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < src.len() && out.len() < cap {
+        let Some(rel) = find_ci(&src[pos..], b"fromcharcode(") else { break };
+        let start = pos + rel + b"fromcharcode(".len();
+        let Some(end_rel) = memchr::memchr(b')', &src[start..src.len().min(start + 131_072)]) else {
+            pos = start;
+            continue;
+        };
+        let args = &src[start..start + end_rel];
+        pos = start + end_rel + 1;
+        let mut chunk = Vec::new();
+        for part in args.split(|&b| b == b',') {
+            let Ok(s) = std::str::from_utf8(part) else { continue };
+            if let Some(v) = eval_simple_int(s.trim())
+                && (1..=127).contains(&v)
+            {
+                chunk.push(v as u8);
+            }
+        }
+        if chunk.len() >= 12 {
+            let take = chunk.len().min(cap.saturating_sub(out.len()));
+            out.extend_from_slice(&chunk[..take]);
+            if out.len() < cap {
+                out.push(b'\n');
+            }
+        }
+    }
+    (out.len() >= 16).then_some(out)
+}
+
+/// Decode runs of VBScript `Chr(n)` / `ChrW(n)` (supporting simple `a+b` / `a-b` expressions).
+fn decode_vb_chr_runs(src: &[u8], cap: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut decoded = 0usize;
+    while pos < src.len() && out.len() < cap {
+        let Some(rel) = find_ci(&src[pos..], b"chr") else { break };
+        let i = pos + rel;
+        pos = i + 3;
+        if i > 0 && (src[i - 1].is_ascii_alphanumeric() || src[i - 1] == b'_') {
+            continue;
+        }
+        let mut j = i + 3;
+        if matches!(src.get(j), Some(b'w' | b'W' | b'b' | b'B')) {
+            j += 1;
+        }
+        while j < src.len() && src[j] == b' ' {
+            j += 1;
+        }
+        if src.get(j) != Some(&b'(') {
+            continue;
+        }
+        j += 1;
+        let Some(end_rel) = memchr::memchr(b')', &src[j..src.len().min(j + 48)]) else { continue };
+        let inner = std::str::from_utf8(&src[j..j + end_rel]).unwrap_or("").trim();
+        pos = j + end_rel + 1;
+        if let Some(v) = eval_simple_int(inner)
+            && (9..=126).contains(&v)
+        {
+            out.push(v as u8);
+            decoded += 1;
+        }
+    }
+    (decoded >= 16).then_some(out)
+}
+
+/// Evaluate a constant integer or `a + b` / `a - b` expression (decimal or `0x` / `&H` hex).
+fn eval_simple_int(s: &str) -> Option<i64> {
+    let parse_one = |tok: &str| -> Option<i64> {
+        let t = tok.trim();
+        if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).or_else(|| t.strip_prefix("&h")).or_else(|| t.strip_prefix("&H")) {
+            i64::from_str_radix(h, 16).ok()
+        } else {
+            t.parse::<i64>().ok()
+        }
+    };
+    if let Some((a, b)) = s.split_once('+') {
+        return parse_one(a)?.checked_add(parse_one(b)?);
+    }
+    if let Some((a, b)) = s.rsplit_once('-') {
+        if !a.trim().is_empty() {
+            return parse_one(a)?.checked_sub(parse_one(b)?);
+        }
+    }
+    parse_one(s)
+}
+
+/// Unescape JS `\xHH` / `\u00HH` sequences when at least 16 escapes occur.
+fn decode_js_hex_escapes(src: &[u8], cap: usize) -> Option<Vec<u8>> {
+    if memchr::memchr(b'\\', src).is_none() {
+        return None;
+    }
+    let hex2 = |a: u8, b: u8| -> Option<u8> {
+        let hi = (a as char).to_digit(16)? as u8;
+        let lo = (b as char).to_digit(16)? as u8;
+        Some((hi << 4) | lo)
+    };
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 3 < src.len() {
+        if src[i] == b'\\' {
+            if src[i + 1] == b'x' && hex2(src[i + 2], src[i + 3]).is_some() {
+                count += 1;
+                i += 4;
+                if count >= 16 { break; }
+                continue;
+            } else if src[i + 1] == b'u' && i + 5 < src.len() && src[i + 2] == b'0' && src[i + 3] == b'0' && hex2(src[i + 4], src[i + 5]).is_some() {
+                count += 1;
+                i += 6;
+                if count >= 16 { break; }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if count < 16 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(src.len().min(cap));
+    let mut i = 0usize;
+    while i < src.len() && out.len() < cap {
+        if src[i] == b'\\' && i + 3 < src.len() && src[i + 1] == b'x' {
+            if let Some(v) = hex2(src[i + 2], src[i + 3]) {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        } else if src[i] == b'\\' && i + 5 < src.len() && src[i + 1] == b'u' && src[i + 2] == b'0' && src[i + 3] == b'0' {
+            if let Some(v) = hex2(src[i + 4], src[i + 5]) {
+                out.push(v);
+                i += 6;
+                continue;
+            }
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+    (out.len() >= 16).then_some(out)
+}
+
+/// True if `src` looks like a text/script buffer rather than a binary or compressed container
+/// (rejects any NUL byte or > 0.5% non-whitespace ASCII control bytes).
+fn is_script_text(src: &[u8]) -> bool {
+    if src.len() < 16 || memchr::memchr(0, src).is_some() {
+        return false;
+    }
+    let mut ctrl = 0usize;
+    let limit = src.len() / 200;
+    for &b in src {
+        if b < 0x09 || (b > 0x0d && b < 0x20) || b == 0x7f {
+            ctrl += 1;
+            if ctrl > limit {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Fast 1-pass Shannon entropy in bits/byte (`0.0..=8.0`). Caps sampling at 256 KiB for O(1) speed.
@@ -781,7 +1249,7 @@ pub(crate) fn visit_cpio(data: &[u8], max_one: usize, max_total: usize, max_file
     }
 }
 
-/// Pure-Rust Microsoft Cabinet (`.cab`, `MSCF`) extractor supporting Uncompressed (0) and MSZIP (1).
+/// Pure-Rust Microsoft Cabinet (`.cab`, `MSCF`) extractor supporting Uncompressed (0), MSZIP (1) and LZX (3).
 pub fn extract_cab(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
     collect_members(|visit| visit_cab(data, max_one, max_total, max_files, visit))
 }
@@ -822,7 +1290,7 @@ pub(crate) fn visit_cab(data: &[u8], max_one: usize, max_total: usize, max_files
     let mut folders: Vec<(usize, u16, u16)> = Vec::new();
     for _ in 0..(cfolders as usize).min(64) {
         let (Some(cs), Some(nd), Some(tc)) = (rd32(off), rd16(off + 4), rd16(off + 6)) else { break };
-        folders.push((cs as usize, nd, tc & 0x0F));
+        folders.push((cs as usize, nd, tc));
         off = off.saturating_add(8 + cb_cffolder);
     }
 
@@ -839,27 +1307,55 @@ pub(crate) fn visit_cab(data: &[u8], max_one: usize, max_total: usize, max_files
         foff = name_start + rel + 1;
     }
 
-    // Decompress each needed folder (Uncompressed=0 or MSZIP=1)
+    // Decompress each needed folder (Uncompressed=0, MSZIP=1 or LZX=3 with a window of 2^15 to 2^21 bytes)
     let mut total = 0usize;
     for (fidx, &(start, ndata, comp)) in folders.iter().enumerate() {
-        if comp != 0 && comp != 1 { continue; }
+        let (comp, wbits) = (comp & 0x0F, (comp >> 8) as u32 & 0x1F);
+        if comp > 1 && (comp != 3 || !(15..=21).contains(&wbits)) { continue; }
         let mut fbuf = Vec::new();
+        let mut lzx_in = Vec::new();
         let mut doff = start;
+        let mut cut_off = false;
         let fbudget = max_total.saturating_sub(total).min(32 << 20);
         for _ in 0..(ndata as usize).min(4096) {
             let (Some(cb_data), Some(cb_uncomp)) = (rd16(doff + 4), rd16(doff + 6)) else { break };
             let blk_start = doff + 8 + cb_cfdata;
-            let Some(blk) = data.get(blk_start..blk_start.saturating_add(cb_data as usize)) else { break };
+            // a data block cut off by the end of the file is used as far as it goes, and is the last one
+            let Some(blk) = data.get(blk_start..blk_start.saturating_add(cb_data as usize).min(data.len())) else { break };
+            let cut = blk.len() < cb_data as usize;
             doff = blk_start + cb_data as usize;
             if fbuf.len() + cb_uncomp as usize > fbudget { break; }
-            if comp == 0 {
+            if comp == 3 {
+                // one LZX stream across the data blocks, 32 KiB of output per block: decoded below
+                lzx_in.extend_from_slice(blk);
+                fbuf.resize(fbuf.len() + cb_uncomp as usize, 0);
+            } else if comp == 0 {
                 fbuf.extend_from_slice(blk);
-            } else if comp == 1 && blk.len() >= 2 && &blk[..2] == b"CK" {
-                let mut dec = flate2::read::DeflateDecoder::new(&blk[2..]);
-                let mut part = Vec::new();
-                let _ = dec.by_ref().take(cb_uncomp as u64 + 64).read_to_end(&mut part);
+            } else if comp == 1 {
+                // Each block is a raw deflate stream ("CK" first) whose matches may reach into the folder's
+                // previous 32 KiB: a stored block with that history goes in front, and its bytes are dropped
+                // again. A block that does not decode to its full size is filled up with zero bytes, so that
+                // the members after it keep their offsets and the damaged one is still scanned.
+                let mut part = if !blk.starts_with(b"CK") { Vec::new() } else {
+                    let hist = &fbuf[fbuf.len().saturating_sub(32768)..];
+                    let n = hist.len() as u16;
+                    let head = [0u8, n as u8, (n >> 8) as u8, !n as u8, (!n >> 8) as u8];
+                    let mut dec = flate2::read::DeflateDecoder::new(head.chain(hist).chain(&blk[2..]));
+                    let mut part = Vec::new();
+                    let _ = dec.by_ref().take(hist.len() as u64 + cb_uncomp as u64 + 64).read_to_end(&mut part);
+                    part.split_off(hist.len().min(part.len()))
+                };
+                part.resize(cb_uncomp as usize, 0);
                 fbuf.extend_from_slice(&part);
             }
+            if cut { cut_off = true; break; }
+        }
+        if comp == 3 {
+            // After an error the bytes decoded before it are kept. Data that is all there but does not decode
+            // is filled up with zero bytes, as for MSZIP; data cut off by the end of the file is not.
+            let want = fbuf.len();
+            fbuf = crate::lzx::decompress(&lzx_in, wbits, want, 0, &[]).0;
+            if !cut_off { fbuf.resize(want, 0); }
         }
         for cf in &files {
             if cf.ifolder != fidx || cf.usize_ == 0 || cf.usize_ > max_one { continue; }
@@ -1019,7 +1515,7 @@ pub fn extract_binhex(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
 }
 
 /// Extract BZip2-compressed (method 12) entries directly from ZIP local file headers (`PK\x03\x04`)
-/// using pure-Rust `bzip2-rs` (catches `clam.bz2.zip` without requiring C `libbz2`).
+/// using the pure-Rust `unpack::Bz2Reader` (catches `clam.bz2.zip` without requiring C `libbz2`).
 pub fn extract_zip_bzip2_entries(data: &[u8], max_one: usize, max_total: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     visit_zip_bzip2(data, max_one, max_total, |bytes| { out.push(bytes); true });
@@ -1045,7 +1541,7 @@ pub(crate) fn visit_zip_bzip2(data: &[u8], max_one: usize, max_total: usize, mut
         if !comp.starts_with(b"BZh") { continue; }
         let budget = max_one.min(max_total.saturating_sub(total));
         let mut buf = Vec::new();
-        let _ = bzip2_rs::DecoderReader::new(comp).take(budget as u64 + 1).read_to_end(&mut buf);
+        let _ = crate::unpack::Bz2Reader::new(comp).take(budget as u64 + 1).read_to_end(&mut buf);
         if !buf.is_empty() && buf.len() <= budget {
             total += buf.len();
             count += 1;
@@ -1120,7 +1616,7 @@ pub(crate) fn visit_xar(data: &[u8], max_one: usize, max_total: usize, max_files
             let _ = zd.take(budget as u64).read_to_end(&mut v);
             &v[..]
         } else if dblock.contains("application/x-bzip2") {
-            let _ = bzip2_rs::DecoderReader::new(raw).take(budget as u64).read_to_end(&mut v);
+            let _ = crate::unpack::Bz2Reader::new(raw).take(budget as u64).read_to_end(&mut v);
             &v[..]
         } else if raw.len() <= budget {
             raw
@@ -1149,11 +1645,29 @@ pub fn is_lnk(data: &[u8]) -> bool {
     data.len() >= 76 && data.starts_with(LNK_MAGIC)
 }
 
+/// What [`extract_lnk_info`] read from a Windows `.lnk` file (MS-SHLLINK).
+#[derive(Default, Debug)]
+pub struct LnkInfo {
+    /// Target path, string data and environment-variable blocks, each trimmed, joined by spaces.
+    pub text: String,
+    /// `text` names a command interpreter or a system binary used to proxy execution.
+    pub suspicious: bool,
+    /// LinkInfo local base path, relative path and environment-variable target, joined by spaces.
+    pub target: String,
+    /// NAME_STRING (the description shown as tooltip).
+    pub name: String,
+    /// COMMAND_LINE_ARGUMENTS as stored (not trimmed: leading whitespace is kept).
+    pub args: String,
+    /// ICON_LOCATION.
+    pub icon: String,
+}
+
 /// Extract target paths, arguments, and environment-variable command blocks from a Windows `.lnk`
-/// file, returning `(extracted_text, suspicious_lolbin)`.
-pub fn extract_lnk_info(data: &[u8], max_out: usize) -> (String, bool) {
+/// file, with the string fields kept apart for the file heuristics (`heur`).
+pub fn extract_lnk_info(data: &[u8], max_out: usize) -> LnkInfo {
+    let mut info = LnkInfo::default();
     if !is_lnk(data) {
-        return (String::new(), false);
+        return info;
     }
     let flags = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
     let has_idlist = (flags & 0x01) != 0;
@@ -1191,7 +1705,9 @@ pub fn extract_lnk_info(data: &[u8], max_out: usize) -> (String, bool) {
                 let base_off = u32::from_le_bytes([li[16], li[17], li[18], li[19]]) as usize;
                 if base_off < li.len() {
                     let end = memchr::memchr(0, &li[base_off..]).map_or(li.len(), |x| base_off + x);
-                    push_part(String::from_utf8_lossy(&li[base_off..end]).into_owned());
+                    let base = String::from_utf8_lossy(&li[base_off..end]).into_owned();
+                    info.target.push_str(&base);
+                    push_part(base);
                 }
             }
             pos += li_sz;
@@ -1201,7 +1717,7 @@ pub fn extract_lnk_info(data: &[u8], max_out: usize) -> (String, bool) {
     }
 
     // StringData section: counted strings (u16 char count; UTF-16LE if IsUnicode else ANSI)
-    for present in [has_name, has_relpath, has_workdir, has_args, has_icon] {
+    for (field, present) in [has_name, has_relpath, has_workdir, has_args, has_icon].into_iter().enumerate() {
         if !present {
             continue;
         }
@@ -1219,13 +1735,17 @@ pub fn extract_lnk_info(data: &[u8], max_out: usize) -> (String, bool) {
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            push_part(String::from_utf16_lossy(&u16s));
+            let v = String::from_utf16_lossy(&u16s);
+            keep_field(&mut info, field, &v);
+            push_part(v);
             pos += blen;
         } else {
             if pos + count > data.len() {
                 break;
             }
-            push_part(String::from_utf8_lossy(&data[pos..pos + count]).into_owned());
+            let v = String::from_utf8_lossy(&data[pos..pos + count]).into_owned();
+            keep_field(&mut info, field, &v);
+            push_part(v);
             pos += count;
         }
     }
@@ -1240,7 +1760,10 @@ pub fn extract_lnk_info(data: &[u8], max_out: usize) -> (String, bool) {
         if sig == 0xA000_0001 && bsz >= 268 {
             let ansi = &data[pos + 8..pos + 268];
             let end = memchr::memchr(0, ansi).unwrap_or(ansi.len());
-            push_part(String::from_utf8_lossy(&ansi[..end]).into_owned());
+            let env = String::from_utf8_lossy(&ansi[..end]).into_owned();
+            if !info.target.is_empty() { info.target.push(' '); }
+            info.target.push_str(&env);
+            push_part(env);
         }
         pos += bsz;
     }
@@ -1252,6 +1775,282 @@ pub fn extract_lnk_info(data: &[u8], max_out: usize) -> (String, bool) {
         "wscript", "cscript", "rundll32", "regsvr32", "certutil",
         "bitsadmin", "msiexec", "forfiles", "conhost", "wmic", "curl ", "wget ",
     ];
-    let suspicious = LOLBINS.iter().any(|k| lower.contains(k));
-    (joined, suspicious)
+    info.suspicious = LOLBINS.iter().any(|k| lower.contains(k));
+    info.text = joined;
+    info
+}
+
+/// Keep one StringData field of a `.lnk` (in MS-SHLLINK order: name, relative path, working
+/// directory, arguments, icon location); the relative path is part of the target.
+fn keep_field(info: &mut LnkInfo, field: usize, v: &str) {
+    match field {
+        0 => info.name = v.to_string(),
+        1 => {
+            if !info.target.is_empty() { info.target.push(' '); }
+            info.target.push_str(v);
+        }
+        3 => info.args = v.to_string(),
+        4 => info.icon = v.to_string(),
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Linux / Unix cloud package & archive unpackers: `ar`/`.deb`, `.rpm`, `.lz4`
+// ============================================================================
+
+/// Visit members of a Unix `ar` archive (`.deb` packages, `.a` static libraries).
+/// Handles standard, GNU long-name (`//` + `/offset`), and BSD (`#1/len`) headers.
+pub fn visit_ar(
+    data: &[u8],
+    max_one: usize,
+    max_total: usize,
+    max_files: usize,
+    mut visit: impl FnMut(&str, &[u8], u64) -> bool,
+) {
+    if data.len() < 8 || !data.starts_with(b"!<arch>\n") {
+        return;
+    }
+    let mut pos = 8usize;
+    let mut total = 0usize;
+    let mut count = 0usize;
+    let mut gnu_names: &[u8] = &[];
+    while pos.saturating_add(60) <= data.len() && count < max_files {
+        let hdr = &data[pos..pos + 60];
+        if &hdr[58..60] != b"`\n" {
+            break;
+        }
+        let Ok(sz_str) = std::str::from_utf8(&hdr[48..58]) else { break };
+        let Ok(sz) = sz_str.trim().parse::<usize>() else { break };
+        pos += 60;
+        let Some(end) = pos.checked_add(sz) else { break };
+        if end > data.len() {
+            break;
+        }
+        let mut payload = &data[pos..end];
+        let raw_name = std::str::from_utf8(&hdr[..16]).unwrap_or("").trim_end();
+        let name: String = if raw_name == "//" {
+            gnu_names = payload;
+            pos = end.saturating_add(sz & 1);
+            continue;
+        } else if raw_name == "/" || raw_name == "/SYM64/" || raw_name == "__.SYMDEF" || raw_name == "__.SYMDEF SORTED" {
+            pos = end.saturating_add(sz & 1);
+            continue;
+        } else if let Some(off_s) = raw_name.strip_prefix('/') {
+            let off = off_s.trim_end_matches('/').parse::<usize>().ok();
+            match off.and_then(|o| gnu_names.get(o..)) {
+                Some(tail) => {
+                    let cut = tail.iter().position(|&b| b == b'\n' || b == b'/').unwrap_or(tail.len());
+                    String::from_utf8_lossy(&tail[..cut.min(256)]).into_owned()
+                }
+                None => raw_name.to_string(),
+            }
+        } else if let Some(nlen_s) = raw_name.strip_prefix("#1/") {
+            if let Ok(nlen) = nlen_s.trim().parse::<usize>() {
+                if nlen <= payload.len() {
+                    let n = String::from_utf8_lossy(&payload[..nlen.min(256)]).trim_end_matches('\0').to_string();
+                    payload = &payload[nlen..];
+                    n
+                } else {
+                    break;
+                }
+            } else {
+                raw_name.to_string()
+            }
+        } else {
+            raw_name.trim_end_matches('/').to_string()
+        };
+        if !payload.is_empty() && payload.len() <= max_one && total.saturating_add(payload.len()) <= max_total {
+            total += payload.len();
+            count += 1;
+            if !visit(&name, payload, payload.len() as u64) {
+                break;
+            }
+        }
+        pos = end.saturating_add(sz & 1);
+    }
+}
+
+pub fn extract_ar(data: &[u8], max_one: usize, max_total: usize, max_files: usize) -> Vec<ExtractedItem> {
+    let mut out = Vec::new();
+    visit_ar(data, max_one, max_total, max_files, |name, bytes, csz| {
+        out.push(ExtractedItem { name: name.to_string(), data: bytes.to_vec(), compressed_size: csz, encrypted: false, crc32: None });
+        true
+    });
+    out
+}
+
+/// Return the compressed CPIO payload slice of an RPM v3/v4 package (`\xed\xab\xee\xdb`),
+/// skipping the 96-byte lead, 8-byte-aligned Signature header, and Main header.
+pub fn extract_rpm_payload(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 96 + 16 || !data.starts_with(&[0xED, 0xAB, 0xEE, 0xDB]) {
+        return None;
+    }
+    if !matches!(data[4], 3 | 4) {
+        return None;
+    }
+    let skip_header = |off: usize, align8: bool| -> Option<usize> {
+        let hdr = data.get(off..off.checked_add(16)?)?;
+        if &hdr[..8] != b"\x8e\xad\xe8\x01\x00\x00\x00\x00" {
+            return None;
+        }
+        let nindex = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        let hsize = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+        let body = nindex.checked_mul(16)?.checked_add(hsize)?;
+        let mut next = off.checked_add(16)?.checked_add(body)?;
+        if align8 {
+            let rem = body & 7;
+            if rem != 0 {
+                next = next.checked_add(8 - rem)?;
+            }
+        }
+        (next <= data.len()).then_some(next)
+    };
+    let main_off = skip_header(96, true)?;
+    let payload_off = skip_header(main_off, false)?;
+    let payload = &data[payload_off..];
+    (!payload.is_empty()).then_some(payload)
+}
+
+/// Decompress an LZ4 Frame Format stream (`04 22 4D 18`, concatenated frames supported)
+/// up to `max_out` bytes, in pure safe Rust.
+pub fn extract_lz4(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if data.len() < 7 || !data.starts_with(&[0x04, 0x22, 0x4D, 0x18]) || max_out == 0 {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    for _frame in 0..64 {
+        let Some(magic) = data.get(pos..pos.checked_add(4)?) else { break };
+        let m = u32::from_le_bytes([magic[0], magic[1], magic[2], magic[3]]);
+        // Skippable frame: 0x184D2A50..=0x184D2A5F
+        if (0x184D_2A50..=0x184D_2A5F).contains(&m) {
+            let sz_b = data.get(pos + 4..pos + 8)?;
+            let sz = u32::from_le_bytes([sz_b[0], sz_b[1], sz_b[2], sz_b[3]]) as usize;
+            pos = pos.checked_add(8)?.checked_add(sz)?;
+            continue;
+        }
+        if m != 0x184D_2204 {
+            break;
+        }
+        pos += 4;
+        let flg = *data.get(pos)?;
+        let _bd = *data.get(pos + 1)?;
+        if (flg >> 6) != 1 || (flg & 0x02) != 0 {
+            break;
+        }
+        let b_indep = (flg & 0x20) != 0;
+        let b_cksum = (flg & 0x10) != 0;
+        let c_size = (flg & 0x08) != 0;
+        let c_cksum = (flg & 0x04) != 0;
+        let has_dict = (flg & 0x01) != 0;
+        pos += 2;
+        if c_size {
+            pos = pos.checked_add(8)?;
+        }
+        if has_dict {
+            pos = pos.checked_add(4)?;
+        }
+        // Header checksum byte
+        pos = pos.checked_add(1)?;
+        if pos > data.len() {
+            break;
+        }
+        let frame_start = out.len();
+        for _blk in 0..4096 {
+            let Some(bs_b) = data.get(pos..pos.checked_add(4)?) else { break };
+            pos += 4;
+            let raw_sz = u32::from_le_bytes([bs_b[0], bs_b[1], bs_b[2], bs_b[3]]);
+            if raw_sz == 0 {
+                if c_cksum {
+                    pos = pos.saturating_add(4);
+                }
+                break;
+            }
+            let uncomp = (raw_sz & 0x8000_0000) != 0;
+            let bsz = (raw_sz & 0x7FFF_FFFF) as usize;
+            let Some(block) = data.get(pos..pos.checked_add(bsz)?) else { break };
+            pos += bsz;
+            if b_cksum {
+                pos = pos.saturating_add(4);
+            }
+            if uncomp {
+                let take = bsz.min(max_out.saturating_sub(out.len()));
+                out.extend_from_slice(&block[..take]);
+                if take < bsz {
+                    return Some(out);
+                }
+            } else {
+                let win_floor = if b_indep { out.len() } else { frame_start };
+                if !decode_lz4_block(block, &mut out, win_floor, max_out) {
+                    break;
+                }
+                if out.len() >= max_out {
+                    return Some(out);
+                }
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn decode_lz4_block(src: &[u8], out: &mut Vec<u8>, win_floor: usize, max_out: usize) -> bool {
+    let mut i = 0usize;
+    while i < src.len() {
+        let token = src[i];
+        i += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let Some(&b) = src.get(i) else { return false };
+                i += 1;
+                lit_len = lit_len.saturating_add(b as usize);
+                if b != 255 {
+                    break;
+                }
+                if lit_len > max_out {
+                    return false;
+                }
+            }
+        }
+        let Some(lits) = src.get(i..i.checked_add(lit_len).unwrap_or(usize::MAX)) else { return false };
+        i += lit_len;
+        let take = lits.len().min(max_out.saturating_sub(out.len()));
+        out.extend_from_slice(&lits[..take]);
+        if take < lits.len() {
+            return true;
+        }
+        if i == src.len() {
+            return true;
+        }
+        let Some(off_b) = src.get(i..i + 2) else { return false };
+        i += 2;
+        let off = u16::from_le_bytes([off_b[0], off_b[1]]) as usize;
+        if off == 0 || off > out.len().saturating_sub(win_floor) {
+            return false;
+        }
+        let mut match_len = ((token & 0x0f) as usize) + 4;
+        if (token & 0x0f) == 15 {
+            loop {
+                let Some(&b) = src.get(i) else { return false };
+                i += 1;
+                match_len = match_len.saturating_add(b as usize);
+                if b != 255 {
+                    break;
+                }
+                if match_len > max_out {
+                    return false;
+                }
+            }
+        }
+        let copy = match_len.min(max_out.saturating_sub(out.len()));
+        for _ in 0..copy {
+            let b = out[out.len() - off];
+            out.push(b);
+        }
+        if copy < match_len {
+            return true;
+        }
+    }
+    true
 }

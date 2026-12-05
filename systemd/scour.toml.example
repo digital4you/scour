@@ -1,6 +1,38 @@
 # Scour configuration (TOML)
 [server]
 db = "/var/lib/scour/sigs.scdb"
+# Optional URL database for POST /url, kept current by scour-url-update.timer
+# (scour update --url-only) or built once with scour url-compile. The file must exist
+# at startup; changes are picked up within check_interval.
+# url_db = "/var/lib/scour/urls.scurl"
+# URLs in scanned files are checked against url_db: "report" (default) lists listed URLs
+# in the /scan JSON without changing the verdict (alert_url=1 or policy=strict per request
+# raises it), "alert" counts them like heuristic detections (also clamd FOUND), "off" skips
+# URL extraction.
+# url_policy = "report"
+# Suspicious URLs that no feed lists (URL heuristics, score >= 4): "report" (default) shows
+# them in /scan JSON only, "alert" counts Url.Suspicious.* names as detections (also clamd
+# FOUND), "off" skips the heuristics. Independent of url_policy, which must not be "off".
+# url_heuristics = "report"
+# Scored behaviour heuristics of scanned files (auto-run macros that start processes,
+# shortcuts running encoded PowerShell, double extensions, ...; score >= 10 is suspicious):
+# "report" (default) shows the score and signals in /scan JSON only (alert_heur=1 or
+# policy=strict per request raises it), "alert" counts Suspicious.* names as detections
+# (also clamd FOUND), "off" computes nothing.
+# file_heuristics = "report"
+# Optional similarity database (scour sim-compile: import hashes, TLSH and ssdeep digests
+# of known-bad files). Each scanned file and each PE inside it is compared: "report"
+# (default) lists matches in the /scan JSON without changing the verdict (alert_sim=1 or
+# policy=strict per request raises it), "alert" counts Sim.* names as detections (also
+# clamd FOUND), "off" skips the comparison. A match is evidence of relation, not proof of
+# malice. Changes to the file are picked up within check_interval.
+# sim_db = "/var/lib/scour/known.scsim"
+# sim_policy = "report"
+# Thresholds follow the list size: sim_budget is the accepted number of false matches per
+# compared object and hash kind; sim_tlsh_max / sim_ssdeep_min set a threshold instead.
+# sim_budget = 0.001
+# sim_tlsh_max = 40
+# sim_ssdeep_min = 70
 http = "127.0.0.1:8080"
 # Optional Unix-socket HTTP API (for air-gapped / local IPC):
 # http_socket = "/run/scour/scour.sock"
@@ -10,10 +42,20 @@ socket_mode = "0660"
 sandbox = "auto"
 threads = 4
 cache_size = 65536
+# Keep clean all-match results across a reload that comes with a delta database
+# (sigs.scdb.delta, written by `scour update --delta`) and answer them by a scan with the
+# delta alone. Off by default.
+delta_cache = false
 stream_max = "100M"
 tmpdir = "/var/tmp"
 check_interval = 60
 read_timeout = 120
+# Budget for concurrent image decodes; an image above the budget runs alone.
+# image_work_memory = "64M"
+# Skip fuzzy image hashing (fuzzy_img signatures) for images with more pixels
+# than this. Detection trade: those signatures cannot match larger images.
+# 0 = no cap (default).
+# image_max_pixels = 16000000
 
 # Optional stateless clamd compatibility adapter (INSTREAM/FILDES/PING/VERSION)
 # for Nextcloud, Postfix, Rspamd, Amavis, etc.
@@ -26,6 +68,10 @@ max_file_size = "100M"
 max_scan_size = "400M"
 max_recursion = 17
 max_files = 10000
+# Ignore file and PE section hash signatures without a file size. Detection
+# trade: most files then skip MD5/SHA-256 hashing, but files that only those
+# signatures detect are missed. Startup logs how many signatures it disables.
+skip_unsized_hashes = false
 
 [alerts]
 encrypted = false
@@ -35,3 +81,11 @@ pdf_js = false
 svg_script = false
 polyglot = false
 lnk = false
+# Phishing links in mail, from the .pdb/.wdb lines of the signature feeds (ClamAV's
+# Heuristics.Phishing.Email.* check): "alert" (default, as ClamAV) counts them as detections,
+# "report" lists them in the /scan JSON without changing the verdict, "off" skips the check.
+phishing = "alert"
+# Optional extra checks, off by default as in ClamAV: any shown https:// link whose target is not
+# https (SSL-Spoof), any link with %00 in the target host (Cloaked.Null).
+phishing_ssl = false
+phishing_cloak = false

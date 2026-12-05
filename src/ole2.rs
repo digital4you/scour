@@ -13,6 +13,9 @@ const MAX_DIR_BYTES: usize = 4 << 20;
 pub struct OleStream {
     pub name: String,
     pub data: Vec<u8>,
+    /// Directory entry of the storage holding the stream; `u32::MAX` for data taken out of a stream
+    /// and for entries outside the directory tree.
+    pub storage: u32,
 }
 
 fn rd16(b: &[u8], o: usize) -> Option<u16> {
@@ -183,7 +186,8 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
     let mut total = 0usize;
     let mut vba_offsets: Vec<(String, usize)> = Vec::new();
 
-    for entry in dir_bytes.chunks_exact(128).skip(1) {
+    let storages = parent_storages(&dir_bytes);
+    for (index, entry) in dir_bytes.chunks_exact(128).enumerate().skip(1) {
         if streams.len() >= MAX_STREAMS || total >= max_total_size {
             break;
         }
@@ -226,7 +230,7 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
             if let Some((emb_name, emb_data)) = extract_ole10native(&content) {
                 if !emb_data.is_empty() && total + emb_data.len() <= max_total_size {
                     total += emb_data.len();
-                    streams.push(OleStream { name: emb_name, data: emb_data });
+                    streams.push(OleStream { name: emb_name, data: emb_data, storage: u32::MAX });
                 }
             }
         }
@@ -235,7 +239,7 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         if name.eq_ignore_ascii_case("PowerPoint Document") {
             for emb in extract_ppt_exole(&content, max_stream_size, max_total_size.saturating_sub(total)) {
                 total += emb.len();
-                streams.push(OleStream { name: "ppt_ole.bin".into(), data: emb });
+                streams.push(OleStream { name: "ppt_ole.bin".into(), data: emb, storage: u32::MAX });
             }
         }
 
@@ -245,12 +249,12 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
                 let cab = &content[cab_off..];
                 if cab.len() <= max_stream_size && total + cab.len() <= max_total_size {
                     total += cab.len();
-                    streams.push(OleStream { name: format!("{name}.cab"), data: cab.to_vec() });
+                    streams.push(OleStream { name: format!("{name}.cab"), data: cab.to_vec(), storage: u32::MAX });
                 }
             }
         }
 
-        streams.push(OleStream { name, data: content });
+        streams.push(OleStream { name, data: content, storage: storages.get(index).copied().unwrap_or(u32::MAX) });
     }
 
     // 6. Decompress MS-OVBA VBA macro module streams!
@@ -275,12 +279,42 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         if let Some(vba) = decompressed {
             if !vba.is_empty() {
                 total += vba.len();
-                extra_vba.push(OleStream { name: format!("{}.vba", s.name), data: vba });
+                extra_vba.push(OleStream { name: format!("{}.vba", s.name), data: vba, storage: u32::MAX });
             }
         }
     }
     streams.extend(extra_vba);
     streams
+}
+
+/// For every directory entry, the storage whose child tree holds it (`u32::MAX` when unreachable from
+/// the root entry). Each entry is visited once, so cycles and shared subtrees end the walk.
+fn parent_storages(dir: &[u8]) -> Vec<u32> {
+    let n = dir.len() / 128;
+    let mut parent = vec![u32::MAX; n];
+    let mut storages = vec![0usize];
+    let mut seen = vec![false; n];
+    if n > 0 {
+        seen[0] = true;
+    }
+    while let Some(s) = storages.pop() {
+        let mut stack = vec![rd32(dir, s * 128 + 76).unwrap_or(u32::MAX)];
+        while let Some(e) = stack.pop() {
+            let e = e as usize;
+            if e >= n || seen[e] {
+                continue;
+            }
+            seen[e] = true;
+            parent[e] = s as u32;
+            let ent = &dir[e * 128..e * 128 + 128];
+            stack.push(rd32(ent, 68).unwrap_or(u32::MAX));
+            stack.push(rd32(ent, 72).unwrap_or(u32::MAX));
+            if ent[66] == 1 {
+                storages.push(e);
+            }
+        }
+    }
+    parent
 }
 
 pub fn extract_ole10native_pub(b: &[u8]) -> Option<(String, Vec<u8>)> {

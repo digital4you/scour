@@ -1562,3 +1562,155 @@ fn test_apk_dex_padded_script_and_dos_limits() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_fuzz_v040_regressions_png_plte_and_trailing_gzip() {
+    // 1. 191-byte PNG from 5-hour ASan libFuzzer run (`fuzz_img`) with 52-byte PLTE chunk
+    //    (52 % 3 == 1): previously panicked in upstream `png 0.18.1` `palette.rs:74`.
+    let b64 = b"iVBORw0KGgoAAAANSUhEUgAAAAoAAAAgCAMAAAAc2xnfAAAANFBMVEX////I3fRlod9MktpSldtKkNlSlNvJ3vRkoN+qy+37/P6oyu1mod/6/P6oye3K3vQlZqLfKlCX4AAAAEZJREFUeAHlz7cVgDAQBNEz7Mmb/qtlHxGqQRP9dORIzd300wMWicwotTZ00lFFBpwEhAGX8Jw3tFonOqkBFktY6u6b+vUCDboDLPCIBe0AAAAASUVORK5CYII=";
+    let png = crate::mime::decode_base64(b64, 4096);
+    assert_eq!(png.len(), 191);
+    assert_eq!(crate::img::fuzzy_image_hash(&png), None);
+    crate::fuzzing::fuzz_all_parsers(&png);
+
+    // 2. Corrupt GZIP ending with trailing 3-byte `\x1f\x8b\x08` magic (found in Stage 3B
+    //    builtin `--profile fuzz` run at 3.4M iters): previously panicked OOB at `data[off + 3]`.
+    let mut bad_gz = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
+    bad_gz.extend_from_slice(b"\x1f\x8b\x08");
+    let dir = std::env::temp_dir().join(format!("scour_gz_oob_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("e.ndb"), "").unwrap();
+    let db_path = dir.join("e.scdb");
+    crate::compile::compile(std::slice::from_ref(&dir), &db_path).unwrap();
+    let db = crate::db::Db::open(&db_path).unwrap();
+    let _ = Scanner::new(&db, &Limits::default()).scan(&bad_gz);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_deterministic_eof_truncation_and_magic_suffix_sweep() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!("scour_eof_sweep_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Audit regression: non-ASCII UTF-8 strings with byte length 32 / 124 in .hdb / .idb must not panic
+    let utf8_32 = format!("a{}00000000000000000000000000000", "\u{00e9}"); // 1 + 2 + 29 = 32 bytes, non-ASCII at byte 1..3
+    assert_eq!(utf8_32.len(), 32);
+    std::fs::write(dir.join("bad.hdb"), format!("{utf8_32}:10:Bad.Utf8Hash\n")).unwrap();
+    let utf8_124 = format!("a{}{}", "\u{00e9}", "0".repeat(121));
+    assert_eq!(utf8_124.len(), 124);
+    std::fs::write(dir.join("bad.idb"), format!("Icon:g1:g2:{utf8_124}\n")).unwrap();
+    let db_path = dir.join("empty.scdb");
+    crate::compile::compile(std::slice::from_ref(&dir), &db_path).unwrap();
+    let db = crate::db::Db::open(&db_path).unwrap();
+    let lim = Limits {
+        max_file_size: 256 << 10,
+        max_scan_size: 512 << 10,
+        max_recursion: 6,
+        max_files: 32,
+        file_heuristics: crate::url::extract::Policy::Alert,
+        ..Limits::default()
+    };
+
+    // Build compact valid seeds across core formats so every byte prefix 0..=len is tested.
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(b"hello gzip world\n").unwrap();
+    let gz_seed = gz.finish().unwrap();
+
+    let mut zip_seed = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_seed));
+        zw.start_file("a.txt", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        zw.write_all(b"hello zip member").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut tar_seed = vec![0u8; 512];
+    tar_seed[..5].copy_from_slice(b"a.txt");
+    tar_seed[124..135].copy_from_slice(b"00000000005");
+    tar_seed[156] = b'0';
+    tar_seed[257..262].copy_from_slice(b"ustar");
+    tar_seed.extend_from_slice(b"hello");
+    tar_seed.resize(1024, 0);
+
+    let ar_seed = b"!<arch>\na.txt/          0           0     0     100644  5         `\nhello\n".to_vec();
+    let lz4_seed = vec![0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82, 0x05, 0x00, 0x00, 0x80, b'h', b'e', b'l', b'l', b'o', 0, 0, 0, 0];
+    let pdf_seed = b"%PDF-1.4\n1 0 obj\n<< /Length 5 >>\nstream\nhello\nendstream\nendobj\n%%EOF\n".to_vec();
+    let mime_seed = b"From: a@b.com\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: text/plain\r\n\r\nbegin 644 a.bin\n%:&5L;&\\`\n`\nend\n--X--\r\n".to_vec();
+    let rtf_seed = b"{\\rtf1{\\object\\objemb{\\*\\objdata 0105000002000000070000004141414100}}}".to_vec();
+    let screnc_seed = b"#@~^CAAAAA==r^+.\\r`J*I==^#~@".to_vec();
+    let svg_seed = b"<svg onload=\"eval(atob('QUFBQQ=='))\"><script>new Blob([])</script></svg>".to_vec();
+    let mut elf_seed = vec![0u8; 64];
+    elf_seed[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    let png_seed = crate::mime::decode_base64(
+        b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        256,
+    );
+
+    let seeds: Vec<&[u8]> = vec![
+        &gz_seed, &zip_seed, &tar_seed, &ar_seed, &lz4_seed, &pdf_seed,
+        &mime_seed, &rtf_seed, &screnc_seed, &svg_seed, &elf_seed, &png_seed,
+    ];
+
+    // 1. Every-byte EOF truncation sweep (0..=seed.len()) on all seeds
+    for seed in &seeds {
+        let cap = seed.len().min(300);
+        for cut in 0..=cap {
+            let prefix = &seed[..cut];
+            crate::fuzzing::fuzz_all_parsers(prefix);
+            let _ = Scanner::new(&db, &lim).scan_report(prefix, true);
+        }
+        // Also test the last 32 byte cuts for larger seeds (e.g., tar_seed)
+        if seed.len() > cap {
+            for cut in seed.len().saturating_sub(32)..=seed.len() {
+                let prefix = &seed[..cut];
+                crate::fuzzing::fuzz_all_parsers(prefix);
+                let _ = Scanner::new(&db, &lim).scan_report(prefix, true);
+            }
+        }
+    }
+
+    // 2. Magic-at-EOF suffix sweep (catches `memmem::find` + unchecked `data[off + k]` panics)
+    let magics: &[&[u8]] = &[
+        b"PK\x03\x04", b"PK\x01\x02", b"PK\x05\x06", b"PK\x07\x08",
+        b"\x1f\x8b\x08", b"BZh91AY&SY", b"\xfd7zXZ\x00", b"7z\xBC\xAF\x27\x1C",
+        b"Rar!\x1A\x07\x00", b"Rar!\x1A\x07\x01\x00", b"!<arch>\n", b"\xED\xAB\xEE\xDB",
+        b"\x04\x22\x4D\x18", b"\x28\xB5\x2F\xFD", b"MSCF", b"ITSF", b"-lh5-",
+        b"koly", b"xar!", b"UPX!", b"NullsoftInst", b"%PDF-", b"\x89PNG\r\n\x1a\n",
+        b"\xFF\xD8\xFF", b"#@~^", b"begin 644 ",
+    ];
+    let prefixes: &[&[u8]] = &[
+        b"",
+        &gz_seed[..gz_seed.len().saturating_sub(4)], // corrupt gzip prefix
+        &zip_seed[..zip_seed.len().saturating_sub(10)], // corrupt zip prefix
+        b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00",
+    ];
+    for pref in prefixes {
+        for m in magics {
+            for take in [m.len().saturating_sub(1), m.len()] {
+                if take == 0 { continue; }
+                let mut buf = Vec::with_capacity(pref.len() + take + 2);
+                buf.extend_from_slice(pref);
+                buf.extend_from_slice(&m[..take]);
+                crate::fuzzing::fuzz_all_parsers(&buf);
+                let _ = Scanner::new(&db, &lim).scan_report(&buf, true);
+                buf.push(0x00);
+                let _ = Scanner::new(&db, &lim).scan_report(&buf, true);
+            }
+        }
+    }
+
+    // 3. Agent quarantine restore path overlap regression (`POST /agent/quarantine/restore`)
+    let overlap = "/agent/quarantine/restore";
+    assert!(overlap.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/restore")).is_none());
+    assert_eq!(
+        "/agent/quarantine/abc123/restore".strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/restore")),
+        Some("abc123")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

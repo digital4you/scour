@@ -67,6 +67,9 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
     if format == Some(ImageFormat::Jpeg) && !jpeg_safe_for_zune(data) {
         return None;
     }
+    if format == Some(ImageFormat::Png) && !png_safe_for_decoder(data) {
+        return None;
+    }
     let is_tiff = format == Some(ImageFormat::Tiff);
     let mut limits = ImgLimits::default();
     limits.max_image_width = Some(MAX_IMG_DIM);
@@ -155,6 +158,33 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
         }
     }
     Some(hash)
+}
+
+/// Guard against an upstream panic in `png 0.18.1` (`decoder/transform/palette.rs:74` slices
+/// `&palette[idx*3 .. idx*3 + 3]` and panics when a malformed `PLTE` chunk length is not a
+/// multiple of 3, e.g. 52 bytes -> `52 % 3 == 1`). By ISO 15948 §11.2.3, valid `PLTE` chunks
+/// must have length in `3..=768` divisible by 3.
+fn png_safe_for_decoder(data: &[u8]) -> bool {
+    if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
+        return true;
+    }
+    let mut off = 8usize;
+    for _ in 0..128 {
+        if off + 12 > data.len() {
+            break;
+        }
+        let len = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let kind = &data[off + 4..off + 8];
+        if kind == b"PLTE" && (len == 0 || len > 768 || len % 3 != 0) {
+            return false;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            break;
+        }
+        let Some(next) = off.checked_add(12).and_then(|x| x.checked_add(len)) else { break };
+        off = next;
+    }
+    true
 }
 
 /// Guard against an upstream panic in `zune-jpeg 0.5.15` (`upsample_hv_avx2` asserts

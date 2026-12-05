@@ -271,12 +271,12 @@ impl Index {
     /// (registrable domain, its name, under a private suffix) of a canonical host name.
     pub fn registrable<'h>(&self, host: &'h str) -> Option<(&'h str, &'h str, bool)> {
         let (sfx, private) = self.psl.suffix(host, false);
-        if sfx >= host.len() {
+        if sfx == 0 || sfx >= host.len() {
             return None;
         }
-        let head = &host[..host.len() - sfx - 1];
+        let head = host.get(..host.len().checked_sub(sfx + 1)?)?;
         let start = head.rfind('.').map_or(0, |p| p + 1);
-        Some((&host[start..], &head[start..], private))
+        Some((host.get(start..)?, head.get(start..)?, private))
     }
 
     /// The popular name `name` imitates: the name its look-alike skeleton spells (other than

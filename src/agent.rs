@@ -945,8 +945,8 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             out.push(']');
             send_http(&mut stream, 200, "OK", "application/json", &out);
         }
-        ("POST", p) if p.starts_with("/agent/quarantine/") && p.ends_with("/restore") => {
-            let id = &p["/agent/quarantine/".len()..p.len() - "/restore".len()];
+        ("POST", p) if p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/restore")).is_some() => {
+            let id = p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/restore")).unwrap_or("");
             match st.vault.lock().unwrap().restore(id) {
                 Ok(dest) => {
                     st.suppressed.lock().unwrap().insert(dest.clone(), Instant::now() + Duration::from_secs(15));
@@ -966,8 +966,8 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                 }
             }
         }
-        ("DELETE", p) if p.starts_with("/agent/quarantine/") => {
-            let id = &p["/agent/quarantine/".len()..];
+        ("DELETE", p) if p.strip_prefix("/agent/quarantine/").is_some() => {
+            let id = p.strip_prefix("/agent/quarantine/").unwrap_or("");
             match st.vault.lock().unwrap().delete(id) {
                 Ok(true) => send_http(&mut stream, 200, "OK", "application/json", "{\"deleted\":true}"),
                 Ok(false) => send_http(&mut stream, 404, "Not Found", "application/json", "{\"error\":\"not found\"}"),

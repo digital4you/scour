@@ -107,7 +107,10 @@ pub mod fuzzing {
         let _ = containers::extract_lz4(data, FUZZ_ONE);
         let _ = containers::extract_ar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = containers::extract_rpm_payload(data);
-        let _ = crate::screnc::decode(data, FUZZ_ONE);
+        let _ = crate::screnc::decode(data, 0);
+        if let Some(pos) = memchr::memmem::find(data, b"#@~^") {
+            let _ = crate::screnc::decode(data, pos + 4);
+        }
         let _ = crate::rar::extract_rar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = crate::unpack::extract_upx(data, FUZZ_ONE);
         let _ = crate::unpack::extract_nsis(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
@@ -125,6 +128,34 @@ pub mod fuzzing {
         crate::url::phish::fuzz_phish(data);
         crate::sim::build::fuzz_lists(data);
         crate::heur::fuzz(data);
+    }
+
+    /// Exercise `engine::Scanner`'s archive recursion paths (`Gzip` multi-stream recovery, `Zip` +
+    /// orphan LFH + CD/LFH check, `Tar` GNU/PAX, `Xz`, `Bzip2`, trailing/prefix embedded archives)
+    /// against an empty DB without signature/URL/similarity overhead — high throughput for `fuzz_archives`.
+    pub fn fuzz_archive_engine(data: &[u8]) {
+        static EMPTY_DB: std::sync::OnceLock<crate::db::Db> = std::sync::OnceLock::new();
+        let db = EMPTY_DB.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("scour-fuzz-empty-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let ndb = dir.join("empty.ndb");
+            let scdb = dir.join("empty.scdb");
+            let _ = std::fs::write(&ndb, "");
+            crate::compile::compile(&[ndb], &scdb).expect("compile empty fuzz db");
+            crate::db::Db::open(&scdb).expect("open empty fuzz db")
+        });
+        let lim = engine::Limits {
+            max_file_size: 1 << 20,
+            max_scan_size: 2 << 20,
+            max_recursion: 6,
+            max_files: 32,
+            max_scan_ms: 0,
+            phishing: crate::url::extract::Policy::Off,
+            file_heuristics: crate::url::extract::Policy::Off,
+            ..engine::Limits::default()
+        };
+        let mut sc = engine::Scanner::new(db, &lim);
+        let _ = sc.scan(data);
     }
 
     /// Hammer the full recursive scanner with strict policy alerts enabled.

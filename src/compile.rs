@@ -1124,6 +1124,9 @@ impl Builder {
             64 => HA_SHA256,
             _ => return self.stats.skip(format!("{what}: bad hash length")),
         };
+        if !hex.is_ascii() {
+            return self.stats.skip(format!("{what}: bad hash"));
+        }
         let mut hash = [0u8; 32];
         for i in 0..hex.len() / 2 {
             match u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
@@ -1149,7 +1152,7 @@ impl Builder {
 
     fn add_idb(&mut self, line: &str) {
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 || f[3].len() != 124 {
+        if f.len() < 4 || f[3].len() != 124 || !f[3].is_ascii() {
             self.stats.skip("idb: malformed");
             return;
         }

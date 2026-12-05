@@ -262,7 +262,11 @@ fn decompress_upx_lzma(src: &[u8], expected_len: usize, max_out: usize) -> Optio
         memlimit: Some(max_out.min(32 << 20)),
         allow_incomplete: true,
     };
-    if lzma_rs::lzma_decompress_with_options(&mut cur, &mut cw, &opts).is_ok() && !cw.buf.is_empty() {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lzma_rs::lzma_decompress_with_options(&mut cur, &mut cw, &opts).is_ok()
+    }))
+    .unwrap_or(false);
+    if ok && !cw.buf.is_empty() {
         Some(cw.buf)
     } else {
         None
@@ -1107,8 +1111,11 @@ fn decompress_nsis_lzma(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
         hdr.extend_from_slice(&src[off + 5..]);
         let mut cw = CapWriter::new(max_out);
         let mut cur = Cursor::new(&hdr);
-        let res = lzma_rs::lzma_decompress(&mut cur, &mut cw);
-        if (res.is_ok() || cw.buf.len() >= 16) && !cw.buf.is_empty() {
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lzma_rs::lzma_decompress(&mut cur, &mut cw).is_ok()
+        }))
+        .unwrap_or(false);
+        if (ok || cw.buf.len() >= 16) && !cw.buf.is_empty() {
             Some(cw.buf)
         } else {
             None

@@ -1215,6 +1215,9 @@ impl<'a> Scanner<'a> {
                     while pos + 18 <= data.len() && tried < 8 && !self.done() {
                         let Some(rel) = memchr::memmem::find(&data[pos..], b"\x1f\x8b\x08") else { break };
                         let off = pos + rel;
+                        if off + 18 > data.len() {
+                            break;
+                        }
                         pos = off + 3;
                         if data[off + 3] <= 0x1f {
                             tried += 1;

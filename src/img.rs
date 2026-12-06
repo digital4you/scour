@@ -71,6 +71,9 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
         return None;
     }
     let is_tiff = format == Some(ImageFormat::Tiff);
+    if is_tiff && !tiff_safe_for_decoder(data) {
+        return None;
+    }
     let mut limits = ImgLimits::default();
     limits.max_image_width = Some(MAX_IMG_DIM);
     limits.max_image_height = Some(MAX_IMG_DIM);
@@ -158,6 +161,47 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
         }
     }
     Some(hash)
+}
+
+/// Guard against an upstream `u32` multiplication overflow in `tiff 0.11.3`
+/// (`decoder/image.rs:336`: `(height.saturating_sub(1) / rows_per_strip + 1) * planes as u32`)
+/// triggered inside `tiff::Decoder::new()` before `scour` can enforce `MAX_IMG_DIM`.
+/// Inspects IFD0 tags 256 (`ImageWidth`) and 257 (`ImageLength`) in classic TIFFs (`II\x2a\0` /
+/// `MM\0\x2a`) and rejects out-of-range dimensions (`0` or `> MAX_IMG_DIM`) upfront.
+fn tiff_safe_for_decoder(data: &[u8]) -> bool {
+    if data.len() < 8 {
+        return true;
+    }
+    let le = match &data[..4] {
+        [b'I', b'I', 42, 0] => true,
+        [b'M', b'M', 0, 42] => false,
+        _ => return true, // BigTIFF or non-classic header: let `tiff` + `catch_unwind` handle it
+    };
+    let rd16 = |o: usize| -> Option<u16> {
+        let s = data.get(o..o.checked_add(2)?)?;
+        Some(if le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) })
+    };
+    let rd32 = |o: usize| -> Option<u32> {
+        let s = data.get(o..o.checked_add(4)?)?;
+        Some(if le { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } else { u32::from_be_bytes([s[0], s[1], s[2], s[3]]) })
+    };
+    let Some(ifd) = rd32(4).map(|v| v as usize) else { return true };
+    let Some(n) = rd16(ifd).map(|v| v as usize) else { return true };
+    for i in 0..n.min(256) {
+        let Some(e) = ifd.checked_add(2).and_then(|x| x.checked_add(i * 12)) else { break };
+        let (Some(tag), Some(typ), Some(cnt)) = (rd16(e), rd16(e + 2), rd32(e + 4)) else { break };
+        if matches!(tag, 256 | 257) && cnt == 1 {
+            let dim = match typ {
+                3 => rd16(e + 8).map(u32::from), // SHORT
+                4 => rd32(e + 8),                // LONG
+                _ => None,
+            };
+            if let Some(d) = dim && (d == 0 || d > MAX_IMG_DIM) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Guard against an upstream panic in `png 0.18.1` (`decoder/transform/palette.rs:74` slices

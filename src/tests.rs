@@ -1585,6 +1585,16 @@ fn test_fuzz_v040_regressions_png_plte_and_trailing_gzip() {
     crate::compile::compile(std::slice::from_ref(&dir), &db_path).unwrap();
     let db = crate::db::Db::open(&db_path).unwrap();
     let _ = Scanner::new(&db, &Limits::default()).scan(&bad_gz);
+
+    // 3. 142-byte TIFF from 8-hour overnight ASan libFuzzer run (`fuzz_parsers`) with
+    //    ImageLength=0xfa000001 and PlanarConfiguration=2: previously overflowed u32 in
+    //    upstream `tiff 0.11.3` `decoder/image.rs:336` before `MAX_IMG_DIM` could be checked.
+    let tiff_b64 = b"SUkqAAgAAAAKAAABBAABAAAAAQAAAAEBBAABAAAAAQAA+gIBAwABAAAACAAAAAMBAwABAAAABwAAAAYBAwABAAAABgAAABEBBAABAAAAhgAAABUBAwABAAAAAwAAABYBBAABAAAAAQAAABcBBAABAAAACAAAABwBAwABAAAAAgAAAAAAAAAdo4Scp6H8Mw==";
+    let tiff = crate::mime::decode_base64(tiff_b64, 512);
+    assert_eq!(tiff.len(), 142);
+    assert_eq!(crate::img::fuzzy_image_hash(&tiff), None);
+    crate::fuzzing::fuzz_all_parsers(&tiff);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

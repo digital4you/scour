@@ -1254,13 +1254,34 @@ fn update_clamav(
     }
     if run_freshclam {
         std::fs::create_dir_all(dir)?;
+        let conf_path = dir.join(".freshclam.conf");
+        let dir_str = dir.to_string_lossy();
+        let conf = format!(
+            "DatabaseMirror database.clamav.net\n\
+             DNSDatabaseInfo current.cvd.clamav.net\n\
+             DatabaseDirectory {dir_str}\n\
+             Foreground yes\n"
+        );
+        let _ = write_atomic(&conf_path, conf.as_bytes());
         let st = std::process::Command::new("freshclam")
-            .arg(format!("--datadir={}", dir.display()))
+            .arg(format!("--config-file={}", conf_path.display()))
+            .arg(format!("--datadir={dir_str}"))
+            .arg("--stdout")
             .status();
         if let Ok(s) = st && s.success() {
             let (files, bytes) = count_sig_files(dir);
+            if files > 0 {
+                return Ok((
+                    FeedResult::ok("clamav", "updated via freshclam", files, bytes, true, Some("cvd")),
+                    Some(dir.to_path_buf()),
+                ));
+            }
+        }
+        // Keep previously downloaded CVDs if freshclam hit a transient error or rate limit
+        let (files, bytes) = count_sig_files(dir);
+        if files > 0 {
             return Ok((
-                FeedResult::ok("clamav", "updated via freshclam", files, bytes, true, Some("cvd")),
+                FeedResult::ok("clamav", "cached local CVDs", files, bytes, true, Some("cvd")),
                 Some(dir.to_path_buf()),
             ));
         }

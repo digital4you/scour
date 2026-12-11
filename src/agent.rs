@@ -468,7 +468,7 @@ fn find_bin_in_path(name: &str) -> Option<PathBuf> {
 fn detect_desktop_notify_capable() -> bool {
     #[cfg(target_os = "linux")]
     {
-        if find_bin_in_path("notify-send").is_none() {
+        if find_bin_in_path("notify-send").is_none() && find_bin_in_path("gdbus").is_none() {
             return false;
         }
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
@@ -486,6 +486,20 @@ fn detect_desktop_notify_capable() -> bool {
     {
         false
     }
+}
+
+fn gvariant_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
@@ -549,53 +563,100 @@ fn send_agent_notification(st: &AgentState, path: &Path, res: &ScanResult, quara
         let _guard = slot;
         #[cfg(target_os = "linux")]
         {
+            let in_flatpak = Path::new("/.flatpak-info").exists();
+            let desktop_id = if in_flatpak {
+                "ch.digital4you.Scour"
+            } else {
+                "scour-desktop"
+            };
+            let icon_arg = format!("--icon={desktop_id}");
+            let hint_arg = format!("string:desktop-entry:{desktop_id}");
+            let has_notify_send = find_bin_in_path("notify-send").is_some();
             let has_gui = find_bin_in_path("scour-desktop").is_some();
-            if quarantined && has_gui {
-                let out = Command::new("notify-send")
+
+            if has_notify_send {
+                if quarantined && has_gui {
+                    let out = Command::new("notify-send")
+                        .args([
+                            "--app-name=Scour",
+                            &icon_arg,
+                            "--urgency=critical",
+                            "--hint",
+                            &hint_arg,
+                            "--action=open=Open Quarantine",
+                            "--",
+                            &safe_title,
+                            &safe_body,
+                        ])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output();
+                    if let Ok(o) = out
+                        && o.status.success()
+                    {
+                        if String::from_utf8_lossy(&o.stdout).trim() == "open" {
+                            let _ = Command::new("scour-desktop")
+                                .args(["--tab", "quarantine"])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn();
+                        }
+                        return;
+                    }
+                }
+                // Fallback for non-quarantine alerts, headless GUIs, or libnotify < 0.8 without --action
+                if Command::new("notify-send")
                     .args([
                         "--app-name=Scour",
-                        "--icon=scour-desktop",
+                        &icon_arg,
                         "--urgency=critical",
                         "--hint",
-                        "string:desktop-entry:scour-desktop",
-                        "--action=open=Open Quarantine",
+                        &hint_arg,
                         "--",
                         &safe_title,
                         &safe_body,
                     ])
                     .stdin(Stdio::null())
+                    .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .output();
-                if let Ok(o) = out
-                    && o.status.success()
+                    .status()
+                    .is_ok_and(|s| s.success())
                 {
-                    if String::from_utf8_lossy(&o.stdout).trim() == "open" {
-                        let _ = Command::new("scour-desktop")
-                            .args(["--tab", "quarantine"])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn();
-                    }
                     return;
                 }
             }
-            // Fallback for non-quarantine alerts, headless GUIs, or libnotify < 0.8 without --action
-            let _ = Command::new("notify-send")
-                .args([
-                    "--app-name=Scour",
-                    "--icon=scour-desktop",
-                    "--urgency=critical",
-                    "--hint",
-                    "string:desktop-entry:scour-desktop",
-                    "--",
-                    &safe_title,
-                    &safe_body,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+
+            // Flatpak / minimal-runtime fallback via gdbus (preinstalled in org.freedesktop.Platform)
+            if find_bin_in_path("gdbus").is_some() {
+                let gv_icon = gvariant_quote(desktop_id);
+                let gv_title = gvariant_quote(&safe_title);
+                let gv_body = gvariant_quote(&safe_body);
+                let gv_hints = format!("{{'urgency': <byte 2>, 'desktop-entry': <{gv_icon}>}}");
+                let _ = Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.Notifications",
+                        "--object-path",
+                        "/org/freedesktop/Notifications",
+                        "--method",
+                        "org.freedesktop.Notifications.Notify",
+                        "'Scour'",
+                        "0",
+                        &gv_icon,
+                        &gv_title,
+                        &gv_body,
+                        "[]",
+                        &gv_hints,
+                        "0",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1703,6 +1764,7 @@ mod tests {
             sanitize_notification_text("<b>Eicar</b> & \n/tmp/a\x07b", 64),
             "&lt;b&gt;Eicar&lt;/b&gt; &amp;  /tmp/ab"
         );
+        assert_eq!(gvariant_quote("a'b\\c"), "'a\\'b\\\\c'");
         let items = vec![
             update::FeedResult::ok("yara-forge", "ok", 1, 100, true, Some("sha256")),
             update::FeedResult::missing_dep("clamav", "skipped", "freshclam missing"),

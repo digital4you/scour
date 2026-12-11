@@ -19,6 +19,7 @@
 use crate::compile::{self, CompileOptions};
 use crate::url::build::{self as urlbuild, FeedFormat, FeedSpec, Popular, Psl, POPULAR_MAX_BYTES, PSL_MAX_BYTES};
 use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::{BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -136,12 +137,69 @@ pub struct SimUpdateReport {
     pub ssdeep: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedResult {
     pub id: String,
     pub status: String,
     pub files: usize,
     pub bytes: u64,
+    pub verified: bool,
+    pub verification: Option<String>,
+    pub state: String,
+    pub detail: Option<String>,
+}
+
+impl FeedResult {
+    pub fn ok(
+        id: impl Into<String>,
+        status: impl Into<String>,
+        files: usize,
+        bytes: u64,
+        verified: bool,
+        verification: Option<&str>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            status: status.into(),
+            files,
+            bytes,
+            verified,
+            verification: verification.map(str::to_string),
+            state: "ok".into(),
+            detail: None,
+        }
+    }
+
+    pub fn missing_dep(
+        id: impl Into<String>,
+        status: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            status: status.into(),
+            files: 0,
+            bytes: 0,
+            verified: false,
+            verification: None,
+            state: "missing_dependency".into(),
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn err(id: impl Into<String>, status: impl Into<String>) -> Self {
+        let s = status.into();
+        Self {
+            id: id.into(),
+            detail: Some(s.clone()),
+            status: s,
+            files: 0,
+            bytes: 0,
+            verified: false,
+            verification: None,
+            state: "error".into(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -216,15 +274,233 @@ fn http_agent() -> ureq::Agent {
     cfg.into()
 }
 
-fn read_etag(dir: &Path, key: &str) -> Option<String> {
-    std::fs::read_to_string(dir.join(format!(".etag_{key}")))
+fn read_meta_token(dir: &Path, file: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(file))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
+fn write_meta_token(dir: &Path, file: &str, val: &str) {
+    let _ = write_atomic(&dir.join(file), val.trim().as_bytes());
+}
+
+fn read_etag(dir: &Path, key: &str) -> Option<String> {
+    read_meta_token(dir, &format!(".etag_{key}"))
+}
+
 fn write_etag(dir: &Path, key: &str, etag: &str) {
-    let _ = std::fs::write(dir.join(format!(".etag_{key}")), etag.trim());
+    write_meta_token(dir, &format!(".etag_{key}"), etag);
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Parse an upstream SHA-256 checksum sidecar (coreutils, binary `*`, Sanesecurity `?SHA256*`,
+/// BSD `SHA256 (file) = ...`, or bare 64-hex line).
+pub fn parse_sha256_sidecar(text: &str, expected_filename: Option<&str>) -> Option<String> {
+    let mut first_valid: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // BSD format: SHA256 (filename) = <hex>
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            let hex = rhs.trim();
+            if is_valid_hex_len(hex, 64) {
+                let low = hex.to_ascii_lowercase();
+                if let Some(fname) = expected_filename {
+                    if lhs.contains(fname) {
+                        return Some(low);
+                    }
+                } else {
+                    return Some(low);
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(low);
+                }
+                continue;
+            }
+        }
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        if !is_valid_hex_len(first, 64) {
+            continue;
+        }
+        let low = first.to_ascii_lowercase();
+        if let Some(fname) = expected_filename {
+            let rest = parts.next().unwrap_or("");
+            let cleaned = rest
+                .trim_start_matches("?SHA256*")
+                .trim_start_matches('*')
+                .trim_start_matches("./");
+            if cleaned == fname || cleaned.ends_with(&format!("/{fname}")) {
+                return Some(low);
+            }
+            if first_valid.is_none() {
+                first_valid = Some(low);
+            }
+        } else {
+            return Some(low);
+        }
+    }
+    first_valid
+}
+
+fn write_dir_manifest(dir: &Path, entries: &[(String, String)]) -> Result<()> {
+    let mut rows: Vec<_> = entries.to_vec();
+    rows.sort();
+    let mut out = String::new();
+    for (name, digest) in rows {
+        out.push_str(&digest);
+        out.push_str("  ");
+        out.push_str(&name);
+        out.push('\n');
+    }
+    write_atomic(&dir.join(".manifest.sha256"), out.as_bytes())
+}
+
+/// Verify every cached signature file in `dir` against `.manifest.sha256` on disk.
+/// Returns `true` only when the manifest exists, lists at least one file, and every listed
+/// file's on-disk SHA-256 matches its recorded digest.
+fn verify_dir_manifest(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(".manifest.sha256")) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((expected, name)) = line.split_once("  ") else {
+            return false;
+        };
+        if !is_valid_hex_len(expected, 64) || name.is_empty() || name.contains('/') || name.contains('\\') {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            return false;
+        };
+        if !sha256_hex(&bytes).eq_ignore_ascii_case(expected) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+fn rebuild_dir_manifest(dir: &Path) -> Result<()> {
+    let mut entries = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !p.is_file() {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&p) {
+                entries.push((name.to_string(), sha256_hex(&bytes)));
+            }
+        }
+    }
+    write_dir_manifest(dir, &entries)
+}
+
+/// Atomically stage validated signature files into `dir`, remove stale non-dot files no longer
+/// present in `staged`, and write `.manifest.sha256`. Existing cached files remain untouched
+/// if validation fails before this function is called.
+fn commit_staged_files(dir: &Path, staged: &[(String, Vec<u8>)]) -> Result<(usize, u64)> {
+    std::fs::create_dir_all(dir)?;
+    let mut keep = HashSet::with_capacity(staged.len());
+    let mut manifest = Vec::with_capacity(staged.len());
+    let mut total_bytes = 0u64;
+    for (name, bytes) in staged {
+        write_atomic(&dir.join(name), bytes)?;
+        keep.insert(name.as_str());
+        manifest.push((name.clone(), sha256_hex(bytes)));
+        total_bytes += bytes.len() as u64;
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || keep.contains(name) {
+                continue;
+            }
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    write_dir_manifest(dir, &manifest)?;
+    Ok((staged.len(), total_bytes))
+}
+
+fn sanitize_status_field(s: &str) -> String {
+    s.chars()
+        .map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c })
+        .collect()
+}
+
+/// Persist per-feed verification & status metadata to `feeds_dir/.feed_status` so `scour agent`
+/// can report accurate integrity badges even immediately after restart.
+pub fn write_feed_status_file(feeds_dir: &Path, results: &[FeedResult]) {
+    let mut out = String::new();
+    for r in results {
+        let ver = r.verification.as_deref().unwrap_or("");
+        let det = r.detail.as_deref().unwrap_or("");
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            sanitize_status_field(&r.id),
+            sanitize_status_field(&r.state),
+            if r.verified { 1 } else { 0 },
+            sanitize_status_field(ver),
+            r.files,
+            r.bytes,
+            sanitize_status_field(det),
+            sanitize_status_field(&r.status),
+        ));
+    }
+    let _ = write_atomic(&feeds_dir.join(".feed_status"), out.as_bytes());
+}
+
+pub fn load_feed_status_file(feeds_dir: &Path) -> Vec<FeedResult> {
+    let Ok(text) = std::fs::read_to_string(feeds_dir.join(".feed_status")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 8 || cols[0].is_empty() {
+            continue;
+        }
+        out.push(FeedResult {
+            id: cols[0].to_string(),
+            state: cols[1].to_string(),
+            verified: cols[2] == "1",
+            verification: (!cols[3].is_empty()).then(|| cols[3].to_string()),
+            files: cols[4].parse().unwrap_or(0),
+            bytes: cols[5].parse().unwrap_or(0),
+            detail: (!cols[6].is_empty()).then(|| cols[6].to_string()),
+            status: cols[7].to_string(),
+        });
+    }
+    out
 }
 
 enum FetchOutcome {
@@ -250,6 +526,24 @@ fn fetch_url(agent: &ureq::Agent, url: &str, prev_etag: Option<&str>) -> Result<
         .get("etag")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let content_encoding = resp
+        .headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let expected_len: Option<u64> = if content_encoding.as_deref().is_none_or(|ce| ce.is_empty() || ce == "identity") {
+        resp.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    } else {
+        None
+    };
+    if let Some(cl) = expected_len
+        && cl > MAX_DOWNLOAD_BYTES
+    {
+        bail!("download from {url} declared {cl} bytes (exceeds {} MiB limit)", MAX_DOWNLOAD_BYTES >> 20);
+    }
     let mut buf = Vec::new();
     resp.body_mut()
         .as_reader()
@@ -259,7 +553,149 @@ fn fetch_url(agent: &ureq::Agent, url: &str, prev_etag: Option<&str>) -> Result<
     if buf.len() as u64 > MAX_DOWNLOAD_BYTES {
         bail!("download from {url} exceeded {} MiB limit", MAX_DOWNLOAD_BYTES >> 20);
     }
+    if let Some(cl) = expected_len
+        && buf.len() as u64 != cl
+    {
+        bail!("truncated download from {url}: expected {cl} bytes, got {}", buf.len());
+    }
     Ok(FetchOutcome::Downloaded { bytes: buf, etag })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitHubAssetMeta {
+    download_url: String,
+    sha256: Option<String>,
+    size: Option<u64>,
+}
+
+fn json_extract_str_field(obj: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let pos = obj.find(&pat)? + pat.len();
+    let rest = obj[pos..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn json_extract_u64_field(obj: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\"");
+    let pos = obj.find(&pat)? + pat.len();
+    let rest = obj[pos..].trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
+/// Extract `browser_download_url`, `digest` (`sha256:...`), and `size` for `asset_name`
+/// from a GitHub Releases API JSON response (zero serde dependency).
+fn parse_github_release_asset(json: &str, asset_name: &str) -> Option<GitHubAssetMeta> {
+    let pos = json.find("\"assets\"")? + "\"assets\"".len();
+    let rest = json[pos..].trim_start().strip_prefix(':')?.trim_start();
+    let arr_start = rest.find('[')?;
+    let bytes = rest.as_bytes();
+    let mut i = arr_start + 1;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(st) = obj_start.take()
+                {
+                    let obj = &rest[st..=i];
+                    if json_extract_str_field(obj, "name").as_deref() == Some(asset_name)
+                        && let Some(url) = json_extract_str_field(obj, "browser_download_url")
+                    {
+                        let sha256 = json_extract_str_field(obj, "digest")
+                            .and_then(|d| d.strip_prefix("sha256:").map(|h| h.trim().to_ascii_lowercase()))
+                            .filter(|h| is_valid_hex_len(h, 64));
+                        let size = json_extract_u64_field(obj, "size");
+                        return Some(GitHubAssetMeta {
+                            download_url: url,
+                            sha256,
+                            size,
+                        });
+                    }
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn fetch_github_release_asset(agent: &ureq::Agent, owner_repo: &str, asset_name: &str) -> Option<GitHubAssetMeta> {
+    let url = format!("https://api.github.com/repos/{owner_repo}/releases/latest");
+    let mut resp = agent
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let mut body = Vec::new();
+    resp.body_mut().as_reader().take(2 << 20).read_to_end(&mut body).ok()?;
+    let text = std::str::from_utf8(&body).ok()?;
+    parse_github_release_asset(text, asset_name)
+}
+
+fn fetch_github_branch_sha(agent: &ureq::Agent, owner_repo: &str, branch: &str) -> Option<String> {
+    let url = format!("https://api.github.com/repos/{owner_repo}/commits/{branch}");
+    let mut resp = agent
+        .get(&url)
+        .header("Accept", "application/vnd.github.sha")
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let text = resp.body_mut().read_to_string().ok()?;
+    let sha = text.trim().to_ascii_lowercase();
+    is_valid_hex_len(&sha, 40).then_some(sha)
 }
 
 fn count_sig_files(dir: &Path) -> (usize, u64) {
@@ -284,25 +720,6 @@ fn count_sig_files(dir: &Path) -> (usize, u64) {
     (files, bytes)
 }
 
-fn clear_non_dot_files(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)?;
-        return Ok(());
-    }
-    for e in std::fs::read_dir(dir)? {
-        let p = e?.path();
-        if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
-            continue;
-        }
-        if p.is_dir() {
-            let _ = std::fs::remove_dir_all(&p);
-        } else {
-            let _ = std::fs::remove_file(&p);
-        }
-    }
-    Ok(())
-}
-
 fn is_valid_hex_len(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -323,46 +740,78 @@ fn update_malwarebazaar(agent: &ureq::Agent, dir: &Path, auth_key: Option<&str>)
     };
     std::fs::create_dir_all(dir)?;
     let url = format!("https://mb-api.abuse.ch/v2/files/exports/{}/recent.csv", key.trim());
-    let etag = read_etag(dir, "recent_csv");
+    let manifest_ok = verify_dir_manifest(dir);
+    let etag = manifest_ok.then(|| read_etag(dir, "recent_csv")).flatten();
     match fetch_url(agent, &url, etag.as_deref())? {
         FetchOutcome::NotModified => {
             let (files, bytes) = count_sig_files(dir);
-            Ok(FeedResult { id: "malwarebazaar".into(), status: "up-to-date (304)".into(), files, bytes })
+            Ok(FeedResult::ok("malwarebazaar", "up-to-date (304)", files, bytes, false, Some("tls-sha256")))
         }
         FetchOutcome::Downloaded { bytes, etag } => {
             if bytes.is_empty() {
                 bail!("malwarebazaar feed returned empty body");
             }
-            let dest = dir.join("malwarebazaar_recent.csv");
-            std::fs::write(&dest, &bytes)?;
+            let (files, total) = commit_staged_files(dir, &[("malwarebazaar_recent.csv".into(), bytes.clone())])?;
             if let Some(et) = etag {
                 write_etag(dir, "recent_csv", &et);
             }
             let lines = bytes.iter().filter(|&&b| b == b'\n').count();
-            Ok(FeedResult {
-                id: "malwarebazaar".into(),
-                status: format!("updated ({lines} rows)"),
-                files: 1,
-                bytes: bytes.len() as u64,
-            })
+            Ok(FeedResult::ok(
+                "malwarebazaar",
+                format!("updated ({lines} rows)"),
+                files,
+                total,
+                false,
+                Some("tls-sha256"),
+            ))
         }
     }
 }
 
 fn update_eset(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
     std::fs::create_dir_all(dir)?;
-    let url = "https://github.com/eset/malware-ioc/archive/refs/heads/master.zip";
-    let etag = read_etag(dir, "master");
-    match fetch_url(agent, url, etag.as_deref())? {
+    let manifest_ok = verify_dir_manifest(dir);
+    let remote_sha = fetch_github_branch_sha(agent, "eset/malware-ioc", "master");
+    let local_sha = read_meta_token(dir, ".commit_sha");
+    if manifest_ok
+        && let Some(ref rsha) = remote_sha
+        && local_sha.as_deref() == Some(rsha.as_str())
+    {
+        let (files, bytes) = count_sig_files(dir);
+        return Ok(FeedResult::ok("eset", "up-to-date (git-sha verified)", files, bytes, true, Some("git-sha")));
+    }
+
+    let url = match &remote_sha {
+        Some(sha) => format!("https://github.com/eset/malware-ioc/archive/{sha}.zip"),
+        None => "https://github.com/eset/malware-ioc/archive/refs/heads/master.zip".to_string(),
+    };
+    let etag = (manifest_ok && remote_sha.is_none()).then(|| read_etag(dir, "master")).flatten();
+    match fetch_url(agent, &url, etag.as_deref())? {
         FetchOutcome::NotModified => {
             let (files, bytes) = count_sig_files(dir);
-            Ok(FeedResult { id: "eset".into(), status: "up-to-date (304)".into(), files, bytes })
+            let verified = local_sha.is_some();
+            Ok(FeedResult::ok(
+                "eset",
+                "up-to-date (304)",
+                files,
+                bytes,
+                verified,
+                Some(if verified { "git-sha" } else { "zip-crc" }),
+            ))
         }
         FetchOutcome::Downloaded { bytes, etag } => {
-            clear_non_dot_files(dir)?;
             let mut za = zip::ZipArchive::new(Cursor::new(&bytes)).context("opening eset zip")?;
-            let mut nfiles = 0usize;
-            let mut total_bytes = 0u64;
+            let verified = if let Some(ref expected_sha) = remote_sha {
+                let comment = std::str::from_utf8(za.comment()).unwrap_or("").trim();
+                if !comment.eq_ignore_ascii_case(expected_sha) {
+                    bail!("eset zip commit mismatch: expected {expected_sha}, got {comment:?}");
+                }
+                true
+            } else {
+                false
+            };
+
+            let mut staged: Vec<(String, Vec<u8>)> = Vec::new();
             let mut hashes_sha256 = HashSet::new();
             let mut hashes_sha1 = HashSet::new();
             let mut hashes_md5 = HashSet::new();
@@ -373,15 +822,13 @@ fn update_eset(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
                     continue;
                 }
                 let name = f.name().map(|s| s.into_owned()).unwrap_or_default();
-                let lower = name.to_ascii_lowercase();
+                let stripped = name.split_once('/').map_or(name.as_str(), |(_, rest)| rest);
+                let lower = stripped.to_ascii_lowercase();
                 if lower.ends_with(".yar") || lower.ends_with(".yara") {
                     let mut buf = Vec::new();
                     f.by_ref().take(8 << 20).read_to_end(&mut buf)?;
-                    let flat = sanitize_flat_name(name.trim_start_matches("malware-ioc-master/"));
-                    let dest = dir.join(flat);
-                    std::fs::write(&dest, &buf)?;
-                    nfiles += 1;
-                    total_bytes += buf.len() as u64;
+                    let flat = sanitize_flat_name(stripped);
+                    staged.push((flat, buf));
                 } else if lower.contains("samples.sha256")
                     || lower.ends_with(".sha256")
                     || lower.contains("samples.sha1")
@@ -391,11 +838,7 @@ fn update_eset(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
                 {
                     let mut text = String::new();
                     f.by_ref().take(4 << 20).read_to_string(&mut text)?;
-                    let fam = name
-                        .trim_start_matches("malware-ioc-master/")
-                        .split('/')
-                        .next()
-                        .unwrap_or("Generic");
+                    let fam = stripped.split('/').next().unwrap_or("Generic");
                     let fam = sanitize_flat_name(fam);
                     for line in text.lines() {
                         let tok = line.split_whitespace().next().unwrap_or("").trim();
@@ -409,9 +852,13 @@ fn update_eset(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
                     }
                 }
             }
-            let write_hashes = |fname: &str, set: &HashSet<(String, String)>| -> Result<(usize, u64)> {
+            for (fname, set) in [
+                ("eset_iocs.sha256", &hashes_sha256),
+                ("eset_iocs.sha1", &hashes_sha1),
+                ("eset_iocs.md5", &hashes_md5),
+            ] {
                 if set.is_empty() {
-                    return Ok((0, 0));
+                    continue;
                 }
                 let mut rows: Vec<_> = set.iter().collect();
                 rows.sort();
@@ -422,51 +869,90 @@ fn update_eset(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
                     out.push_str(fam);
                     out.push('\n');
                 }
-                let p = dir.join(fname);
-                std::fs::write(&p, out.as_bytes())?;
-                Ok((1, out.len() as u64))
-            };
-            for (fname, set) in [
-                ("eset_iocs.sha256", &hashes_sha256),
-                ("eset_iocs.sha1", &hashes_sha1),
-                ("eset_iocs.md5", &hashes_md5),
-            ] {
-                let (c, b) = write_hashes(fname, set)?;
-                nfiles += c;
-                total_bytes += b;
+                staged.push((fname.to_string(), out.into_bytes()));
+            }
+            if staged.is_empty() {
+                bail!("eset archive contained no usable YARA or hash IOC files");
+            }
+            let (nfiles, total_bytes) = commit_staged_files(dir, &staged)?;
+            if let Some(sha) = remote_sha {
+                write_meta_token(dir, ".commit_sha", &sha);
             }
             if let Some(et) = etag {
                 write_etag(dir, "master", &et);
             }
-            Ok(FeedResult {
-                id: "eset".into(),
-                status: format!(
-                    "updated ({nfiles} files, {} sha256 / {} sha1 / {} md5)",
+            let vtag = if verified { "git-sha" } else { "zip-crc" };
+            Ok(FeedResult::ok(
+                "eset",
+                format!(
+                    "updated ({nfiles} files, {} sha256 / {} sha1 / {} md5, {vtag} verified)",
                     hashes_sha256.len(),
                     hashes_sha1.len(),
                     hashes_md5.len()
                 ),
-                files: nfiles,
-                bytes: total_bytes,
-            })
+                nfiles,
+                total_bytes,
+                verified,
+                Some(vtag),
+            ))
         }
     }
 }
 
 fn update_yara_forge_tier(agent: &ureq::Agent, dir: &Path, id: &str, tier: &str) -> Result<FeedResult> {
     std::fs::create_dir_all(dir)?;
-    let url = format!("https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-{tier}.zip");
-    let etag = read_etag(dir, tier);
+    let asset_name = format!("yara-forge-rules-{tier}.zip");
+    let manifest_ok = verify_dir_manifest(dir);
+    let release_meta = fetch_github_release_asset(agent, "YARAHQ/yara-forge", &asset_name);
+    let stored_sha = read_meta_token(dir, &format!(".sha256_{tier}"));
+
+    if manifest_ok
+        && let Some(ref meta) = release_meta
+        && let Some(ref remote_sha) = meta.sha256
+        && stored_sha.as_deref() == Some(remote_sha.as_str())
+    {
+        let (files, bytes) = count_sig_files(dir);
+        return Ok(FeedResult::ok(id, "up-to-date (sha256 verified)", files, bytes, true, Some("sha256")));
+    }
+
+    let url = release_meta
+        .as_ref()
+        .map(|m| m.download_url.clone())
+        .unwrap_or_else(|| format!("https://github.com/YARAHQ/yara-forge/releases/latest/download/{asset_name}"));
+    let etag = (manifest_ok && release_meta.as_ref().and_then(|m| m.sha256.as_ref()).is_none())
+        .then(|| read_etag(dir, tier))
+        .flatten();
     match fetch_url(agent, &url, etag.as_deref())? {
         FetchOutcome::NotModified => {
             let (files, bytes) = count_sig_files(dir);
-            Ok(FeedResult { id: id.into(), status: "up-to-date (304)".into(), files, bytes })
+            let verified = stored_sha.is_some();
+            Ok(FeedResult::ok(
+                id,
+                "up-to-date (304)",
+                files,
+                bytes,
+                verified,
+                Some(if verified { "sha256" } else { "zip-crc" }),
+            ))
         }
         FetchOutcome::Downloaded { bytes, etag } => {
-            clear_non_dot_files(dir)?;
+            let mut verified = false;
+            if let Some(ref meta) = release_meta {
+                if let Some(exp_size) = meta.size
+                    && bytes.len() as u64 != exp_size
+                {
+                    bail!("{id} size mismatch: expected {exp_size} bytes, got {}", bytes.len());
+                }
+                if let Some(ref expected_sha) = meta.sha256 {
+                    let got = sha256_hex(&bytes);
+                    if !got.eq_ignore_ascii_case(expected_sha) {
+                        bail!("{id} SHA-256 mismatch: expected {expected_sha}, got {got}");
+                    }
+                    verified = true;
+                }
+            }
             let mut za = zip::ZipArchive::new(Cursor::new(&bytes)).with_context(|| format!("opening {id} zip"))?;
-            let mut nfiles = 0usize;
-            let mut total_bytes = 0u64;
+            let mut staged: Vec<(String, Vec<u8>)> = Vec::new();
             for i in 0..za.len() {
                 let mut f = za.by_index(i)?;
                 if f.is_dir() {
@@ -482,24 +968,28 @@ fn update_yara_forge_tier(agent: &ureq::Agent, dir: &Path, id: &str, tier: &str)
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or(&fallback);
-                    let dest = dir.join(sanitize_flat_name(base));
-                    std::fs::write(&dest, &buf)?;
-                    nfiles += 1;
-                    total_bytes += buf.len() as u64;
+                    staged.push((sanitize_flat_name(base), buf));
                 }
             }
-            if nfiles == 0 {
+            if staged.is_empty() {
                 bail!("{id} archive contained no .yar files");
+            }
+            let (nfiles, total_bytes) = commit_staged_files(dir, &staged)?;
+            if let Some(sha) = release_meta.and_then(|m| m.sha256) {
+                write_meta_token(dir, &format!(".sha256_{tier}"), &sha);
             }
             if let Some(et) = etag {
                 write_etag(dir, tier, &et);
             }
-            Ok(FeedResult {
-                id: id.into(),
-                status: format!("updated ({nfiles} bundles, {:.1} MiB)", total_bytes as f64 / 1048576.0),
-                files: nfiles,
-                bytes: total_bytes,
-            })
+            let vtag = if verified { "sha256" } else { "zip-crc" };
+            Ok(FeedResult::ok(
+                id,
+                format!("updated ({nfiles} bundles, {:.1} MiB, {vtag} verified)", total_bytes as f64 / 1048576.0),
+                nfiles,
+                total_bytes,
+                verified,
+                Some(vtag),
+            ))
         }
     }
 }
@@ -518,11 +1008,13 @@ fn update_sanesecurity(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
         "junk.ndb",
         "winnow_malware.hdb",
     ];
+    let manifest_ok = verify_dir_manifest(dir);
     let mut updated = 0usize;
     let mut not_mod = 0usize;
     let mut failed = 0usize;
+    let mut verified_all = true;
     for fname in FILES {
-        let etag = read_etag(dir, fname);
+        let etag = (manifest_ok && dir.join(fname).is_file()).then(|| read_etag(dir, fname)).flatten();
         let mut ok = false;
         for m in MIRRORS {
             let url = format!("{m}/{fname}");
@@ -533,15 +1025,37 @@ fn update_sanesecurity(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
                     break;
                 }
                 Ok(FetchOutcome::Downloaded { bytes, etag }) => {
-                    if !bytes.is_empty() {
-                        std::fs::write(dir.join(fname), &bytes)?;
-                        if let Some(et) = etag {
-                            write_etag(dir, fname, &et);
-                        }
-                        updated += 1;
-                        ok = true;
-                        break;
+                    if bytes.is_empty() {
+                        continue;
                     }
+                    // Verify upstream .sha256 sidecar before accepting the downloaded database
+                    let sha_url = format!("{url}.sha256");
+                    match fetch_url(agent, &sha_url, None) {
+                        Ok(FetchOutcome::Downloaded { bytes: sha_bytes, .. }) => {
+                            let sidecar = String::from_utf8_lossy(&sha_bytes);
+                            if let Some(expected) = parse_sha256_sidecar(&sidecar, Some(fname)) {
+                                let got = sha256_hex(&bytes);
+                                if !got.eq_ignore_ascii_case(&expected) {
+                                    eprintln!(
+                                        "scour update: [sanesecurity] SHA-256 mismatch on {url} (expected {expected}, got {got}); trying next mirror"
+                                    );
+                                    continue;
+                                }
+                            } else {
+                                verified_all = false;
+                            }
+                        }
+                        _ => {
+                            verified_all = false;
+                        }
+                    }
+                    write_atomic(&dir.join(fname), &bytes)?;
+                    if let Some(et) = etag {
+                        write_etag(dir, fname, &et);
+                    }
+                    updated += 1;
+                    ok = true;
+                    break;
                 }
                 Err(_) => continue,
             }
@@ -550,30 +1064,68 @@ fn update_sanesecurity(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
             failed += 1;
         }
     }
+    let _ = rebuild_dir_manifest(dir);
     let (files, bytes) = count_sig_files(dir);
     if files == 0 && failed > 0 {
         bail!("all Sanesecurity mirrors failed");
     }
-    Ok(FeedResult {
-        id: "sanesecurity".into(),
-        status: format!("updated {updated}, unchanged {not_mod}, failed {failed}"),
+    let verified = verified_all && failed == 0 && files > 0;
+    Ok(FeedResult::ok(
+        "sanesecurity",
+        format!(
+            "updated {updated}, unchanged {not_mod}, failed {failed}{}",
+            if verified { " (sha256 verified)" } else { "" }
+        ),
         files,
         bytes,
-    })
+        verified,
+        verified.then_some("sha256"),
+    ))
 }
 
 fn update_amnesty(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
     std::fs::create_dir_all(dir)?;
-    let url = "https://github.com/AmnestyTech/investigations/archive/refs/heads/master.zip";
-    let etag = read_etag(dir, "master");
-    match fetch_url(agent, url, etag.as_deref())? {
+    let manifest_ok = verify_dir_manifest(dir);
+    let remote_sha = fetch_github_branch_sha(agent, "AmnestyTech/investigations", "master");
+    let local_sha = read_meta_token(dir, ".commit_sha");
+    if manifest_ok
+        && let Some(ref rsha) = remote_sha
+        && local_sha.as_deref() == Some(rsha.as_str())
+    {
+        let (files, bytes) = count_sig_files(dir);
+        return Ok(FeedResult::ok("amnesty", "up-to-date (git-sha verified)", files, bytes, true, Some("git-sha")));
+    }
+
+    let url = match &remote_sha {
+        Some(sha) => format!("https://github.com/AmnestyTech/investigations/archive/{sha}.zip"),
+        None => "https://github.com/AmnestyTech/investigations/archive/refs/heads/master.zip".to_string(),
+    };
+    let etag = (manifest_ok && remote_sha.is_none()).then(|| read_etag(dir, "master")).flatten();
+    match fetch_url(agent, &url, etag.as_deref())? {
         FetchOutcome::NotModified => {
             let (files, bytes) = count_sig_files(dir);
-            Ok(FeedResult { id: "amnesty".into(), status: "up-to-date (304)".into(), files, bytes })
+            let verified = local_sha.is_some();
+            Ok(FeedResult::ok(
+                "amnesty",
+                "up-to-date (304)",
+                files,
+                bytes,
+                verified,
+                Some(if verified { "git-sha" } else { "zip-crc" }),
+            ))
         }
         FetchOutcome::Downloaded { bytes, etag } => {
-            clear_non_dot_files(dir)?;
             let mut za = zip::ZipArchive::new(Cursor::new(&bytes)).context("opening amnesty zip")?;
+            let verified = if let Some(ref expected_sha) = remote_sha {
+                let comment = std::str::from_utf8(za.comment()).unwrap_or("").trim();
+                if !comment.eq_ignore_ascii_case(expected_sha) {
+                    bail!("amnesty zip commit mismatch: expected {expected_sha}, got {comment:?}");
+                }
+                true
+            } else {
+                false
+            };
+
             let mut sha256s: HashSet<(String, String)> = HashSet::new();
             for i in 0..za.len() {
                 let mut f = za.by_index(i)?;
@@ -581,7 +1133,8 @@ fn update_amnesty(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
                     continue;
                 }
                 let name = f.name().map(|s| s.into_owned()).unwrap_or_default();
-                let lower = name.to_ascii_lowercase();
+                let stripped = name.split_once('/').map_or(name.as_str(), |(_, rest)| rest);
+                let lower = stripped.to_ascii_lowercase();
                 if !(lower.ends_with(".csv") || lower.ends_with(".stix2") || lower.ends_with(".txt")) {
                     continue;
                 }
@@ -589,11 +1142,7 @@ fn update_amnesty(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
                 if f.by_ref().take(8 << 20).read_to_string(&mut text).is_err() {
                     continue;
                 }
-                let case_name = name
-                    .trim_start_matches("investigations-master/")
-                    .split('/')
-                    .next()
-                    .unwrap_or("Spyware");
+                let case_name = stripped.split('/').next().unwrap_or("Spyware");
                 let case_name = sanitize_flat_name(case_name);
                 for tok in text.split(|c: char| !c.is_ascii_hexdigit()) {
                     if is_valid_hex_len(tok, 64) {
@@ -610,17 +1159,25 @@ fn update_amnesty(agent: &ureq::Agent, dir: &Path) -> Result<FeedResult> {
                 out.push_str(case_name);
                 out.push('\n');
             }
-            let dest = dir.join("amnesty_iocs.sha256");
-            std::fs::write(&dest, out.as_bytes())?;
+            if rows.is_empty() {
+                bail!("amnesty archive contained no SHA-256 indicators");
+            }
+            let (nfiles, total_bytes) = commit_staged_files(dir, &[("amnesty_iocs.sha256".into(), out.into_bytes())])?;
+            if let Some(sha) = remote_sha {
+                write_meta_token(dir, ".commit_sha", &sha);
+            }
             if let Some(et) = etag {
                 write_etag(dir, "master", &et);
             }
-            Ok(FeedResult {
-                id: "amnesty".into(),
-                status: format!("updated ({} sha256)", rows.len()),
-                files: 1,
-                bytes: out.len() as u64,
-            })
+            let vtag = if verified { "git-sha" } else { "zip-crc" };
+            Ok(FeedResult::ok(
+                "amnesty",
+                format!("updated ({} sha256, {vtag} verified)", rows.len()),
+                nfiles,
+                total_bytes,
+                verified,
+                Some(vtag),
+            ))
         }
     }
 }
@@ -635,15 +1192,19 @@ fn update_clamav(
     if let Some(m) = mirror {
         std::fs::create_dir_all(dir)?;
         let base = m.trim_end_matches('/');
+        let manifest_ok = verify_dir_manifest(dir);
         let mut updated = 0usize;
         let mut not_mod = 0usize;
         for fname in ["main.cvd", "daily.cvd"] {
-            let etag = read_etag(dir, fname);
+            let etag = (manifest_ok && dir.join(fname).is_file()).then(|| read_etag(dir, fname)).flatten();
             let url = format!("{base}/{fname}");
             match fetch_url(agent, &url, etag.as_deref())? {
                 FetchOutcome::NotModified => not_mod += 1,
                 FetchOutcome::Downloaded { bytes, etag } => {
-                    std::fs::write(dir.join(fname), &bytes)?;
+                    if bytes.len() < 512 || !bytes.starts_with(b"ClamAV-VDB:") {
+                        bail!("invalid ClamAV CVD header from {url}");
+                    }
+                    write_atomic(&dir.join(fname), &bytes)?;
                     if let Some(et) = etag {
                         write_etag(dir, fname, &et);
                     }
@@ -651,14 +1212,17 @@ fn update_clamav(
                 }
             }
         }
+        let _ = rebuild_dir_manifest(dir);
         let (files, bytes) = count_sig_files(dir);
         return Ok((
-            FeedResult {
-                id: "clamav".into(),
-                status: format!("mirror updated {updated}, unchanged {not_mod}"),
+            FeedResult::ok(
+                "clamav",
+                format!("mirror updated {updated}, unchanged {not_mod}"),
                 files,
                 bytes,
-            },
+                files > 0,
+                Some("cvd"),
+            ),
             Some(dir.to_path_buf()),
         ));
     }
@@ -672,12 +1236,7 @@ fn update_clamav(
         }
         let (files, bytes) = count_sig_files(cd);
         return Ok((
-            FeedResult {
-                id: "clamav".into(),
-                status: format!("local dir ({})", cd.display()),
-                files,
-                bytes,
-            },
+            FeedResult::ok("clamav", format!("local dir ({})", cd.display()), files, bytes, files > 0, Some("cvd")),
             Some(cd.to_path_buf()),
         ));
     }
@@ -688,12 +1247,7 @@ fn update_clamav(
         let (files, bytes) = count_sig_files(sys_dir);
         if files > 0 {
             return Ok((
-                FeedResult {
-                    id: "clamav".into(),
-                    status: "system /var/lib/clamav".into(),
-                    files,
-                    bytes,
-                },
+                FeedResult::ok("clamav", "system /var/lib/clamav", files, bytes, true, Some("cvd")),
                 Some(sys_dir.to_path_buf()),
             ));
         }
@@ -706,23 +1260,17 @@ fn update_clamav(
         if let Ok(s) = st && s.success() {
             let (files, bytes) = count_sig_files(dir);
             return Ok((
-                FeedResult {
-                    id: "clamav".into(),
-                    status: "updated via freshclam".into(),
-                    files,
-                    bytes,
-                },
+                FeedResult::ok("clamav", "updated via freshclam", files, bytes, true, Some("cvd")),
                 Some(dir.to_path_buf()),
             ));
         }
     }
     Ok((
-        FeedResult {
-            id: "clamav".into(),
-            status: "skipped (no freshclam, --clamav-dir, or --clamav-mirror)".into(),
-            files: 0,
-            bytes: 0,
-        },
+        FeedResult::missing_dep(
+            "clamav",
+            "skipped (no freshclam, --clamav-dir, or --clamav-mirror)",
+            "freshclam missing",
+        ),
         None,
     ))
 }
@@ -784,7 +1332,7 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
                         r
                     }
                     Ok((r, None)) => r,
-                    Err(e) => FeedResult { id: id.clone(), status: format!("error: {e:#}"), files: 0, bytes: 0 },
+                    Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
                 }
             }
             "malwarebazaar" => match update_malwarebazaar(&agent, &fdir, opts.abusech_key.as_deref()) {
@@ -792,42 +1340,42 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
                     compile_inputs.push(fdir);
                     r
                 }
-                Err(e) => FeedResult { id: id.clone(), status: format!("error: {e:#}"), files: 0, bytes: 0 },
+                Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
             },
             "eset" => match update_eset(&agent, &fdir) {
                 Ok(r) => {
                     compile_inputs.push(fdir);
                     r
                 }
-                Err(e) => FeedResult { id: id.clone(), status: format!("error: {e:#}"), files: 0, bytes: 0 },
+                Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
             },
             "yara-forge" => match update_yara_forge_tier(&agent, &fdir, "yara-forge", "core") {
                 Ok(r) => {
                     compile_inputs.push(fdir);
                     r
                 }
-                Err(e) => FeedResult { id: id.clone(), status: format!("error: {e:#}"), files: 0, bytes: 0 },
+                Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
             },
             "yara-forge-extended" => match update_yara_forge_tier(&agent, &fdir, "yara-forge-extended", "extended") {
                 Ok(r) => {
                     compile_inputs.push(fdir);
                     r
                 }
-                Err(e) => FeedResult { id: id.clone(), status: format!("error: {e:#}"), files: 0, bytes: 0 },
+                Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
             },
             "sanesecurity" => match update_sanesecurity(&agent, &fdir) {
                 Ok(r) => {
                     compile_inputs.push(fdir);
                     r
                 }
-                Err(e) => FeedResult { id: id.clone(), status: format!("error: {e:#}"), files: 0, bytes: 0 },
+                Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
             },
             "amnesty" => match update_amnesty(&agent, &fdir) {
                 Ok(r) => {
                     compile_inputs.push(fdir);
                     r
                 }
-                Err(e) => FeedResult { id: id.clone(), status: format!("error: {e:#}"), files: 0, bytes: 0 },
+                Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
             },
             other => bail!("unknown feed '{other}' (run `scour update --list-feeds` to see available feeds)"),
         };
@@ -837,9 +1385,10 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
 
     compile_inputs.extend(opts.extra_inputs.iter().cloned());
 
-    // Record update timestamp metadata
+    // Record update timestamp and per-feed integrity status metadata
     if !opts.feeds.is_empty() {
-        let _ = std::fs::write(opts.feeds_dir.join(".last_update"), format!("{}\n", unix_now()));
+        let _ = write_atomic(&opts.feeds_dir.join(".last_update"), format!("{}\n", unix_now()).as_bytes());
+        write_feed_status_file(&opts.feeds_dir, &results);
     }
 
     let mut compiled_db = None;
@@ -1981,7 +2530,7 @@ fn update_urls(agent: &ureq::Agent, feeds_dir: &Path, abusech_key: Option<&str>,
         };
         eprintln!("scour update: [{:<25}] {status}", l.name);
         let bytes = std::fs::metadata(list_file(&dir, l)).map(|m| m.len());
-        results.push(FeedResult { id: l.name.to_string(), status, files: bytes.is_ok() as usize, bytes: bytes.unwrap_or(0) });
+        results.push(FeedResult::ok(l.name, status, bytes.is_ok() as usize, bytes.unwrap_or(0), false, None));
     };
 
     // The Public Suffix List first: the checks below and the compile use it.
@@ -2078,13 +2627,97 @@ fn update_urls(agent: &ureq::Agent, feeds_dir: &Path, abusech_key: Option<&str>,
 pub fn fuzz_url_feed(data: &[u8]) {
     static PSL: std::sync::OnceLock<Psl> = std::sync::OnceLock::new();
     let psl = PSL.get_or_init(Psl::embedded);
-    let _ = ListState::parse(&String::from_utf8_lossy(data));
-    let _ = http_date(&String::from_utf8_lossy(data));
+    let lossy = String::from_utf8_lossy(data);
+    let _ = ListState::parse(&lossy);
+    let _ = http_date(&lossy);
     let _ = content_hash(data);
+    let _ = parse_sha256_sidecar(&lossy, Some("foxhole_generic.cdb"));
+    let _ = parse_github_release_asset(&lossy, "yara-forge-rules-core.zip");
     for l in URL_FEEDS.iter().flat_map(|f| f.lists).chain([&PSL_LIST, &POPULAR_LIST]) {
         let small = UrlList { max_bytes: 1 << 20, ..*l };
         if let Ok(d) = unpack(&small, data.to_vec()) {
             let _ = check_list(&small, &d, Some("text/plain"), psl, 1000);
         }
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn parse_sha256_sidecar_formats() {
+        let h = "882d8650b4526f9395fbdb26b8370170bcd5df144be4718c97378fdcc69aeebd";
+        // Sanesecurity format
+        assert_eq!(
+            parse_sha256_sidecar(&format!("{h} ?SHA256*foxhole_generic.cdb\n"), Some("foxhole_generic.cdb")),
+            Some(h.into())
+        );
+        // Coreutils multi-line format
+        let other = "0000000000000000000000000000000000000000000000000000000000000000";
+        assert_eq!(
+            parse_sha256_sidecar(&format!("{other}  other.cdb\n{h}  rogue.hdb\n"), Some("rogue.hdb")),
+            Some(h.into())
+        );
+        // BSD format
+        assert_eq!(
+            parse_sha256_sidecar(&format!("SHA256 (rogue.hdb) = {}\n", h.to_ascii_uppercase()), Some("rogue.hdb")),
+            Some(h.into())
+        );
+        // Bare hash
+        assert_eq!(parse_sha256_sidecar(h, None), Some(h.into()));
+        // Garbage
+        assert_eq!(parse_sha256_sidecar("not-a-hash", Some("rogue.hdb")), None);
+    }
+
+    #[test]
+    fn parse_github_release_asset_extracts_digest_and_size() {
+        let sample = r#"{
+            "tag_name": "20261206",
+            "assets": [
+                {"name": "other.txt", "size": 10, "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "browser_download_url": "https://example.com/other.txt"},
+                {"name": "yara-forge-rules-core.zip", "uploader": {"login": "bot"}, "size": 1733965, "digest": "sha256:edcf7089d95c724bd878dd67f8465989ef081757ccf521e7138db6ec0fabd871", "browser_download_url": "https://github.com/YARAHQ/yara-forge/releases/download/20261206/yara-forge-rules-core.zip"}
+            ]
+        }"#;
+        let meta = parse_github_release_asset(sample, "yara-forge-rules-core.zip").expect("asset found");
+        assert_eq!(meta.size, Some(1733965));
+        assert_eq!(
+            meta.sha256.as_deref(),
+            Some("edcf7089d95c724bd878dd67f8465989ef081757ccf521e7138db6ec0fabd871")
+        );
+        assert!(meta.download_url.ends_with("yara-forge-rules-core.zip"));
+        assert!(parse_github_release_asset(sample, "missing.zip").is_none());
+    }
+
+    #[test]
+    fn manifest_detects_tampering_and_status_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("scour_integrity_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (n, b) = commit_staged_files(
+            &dir,
+            &[
+                ("rules.yar".into(), b"rule a { condition: true }\n".to_vec()),
+                ("iocs.sha256".into(), b"aaaa ESET.Test\n".to_vec()),
+            ],
+        )
+        .expect("commit staged");
+        assert_eq!(n, 2);
+        assert!(b > 0);
+        assert!(verify_dir_manifest(&dir));
+
+        // Tampering with a cached file must invalidate the manifest
+        std::fs::write(dir.join("rules.yar"), b"tampered").unwrap();
+        assert!(!verify_dir_manifest(&dir));
+
+        // Feed status roundtrip
+        let statuses = vec![
+            FeedResult::ok("yara-forge", "updated (1 bundles, 1.7 MiB, sha256 verified)", 1, 1733965, true, Some("sha256")),
+            FeedResult::missing_dep("clamav", "skipped (no freshclam)", "freshclam missing"),
+        ];
+        write_feed_status_file(&dir, &statuses);
+        let loaded = load_feed_status_file(&dir);
+        assert_eq!(loaded, statuses);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

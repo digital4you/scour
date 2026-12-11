@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const QUAR_MAGIC: &[u8; 8] = b"SCQR\x01\0\0\0";
 const MAX_RECENT_EVENTS: usize = 200;
 const MAX_WATCH_FILE_BYTES: u64 = 100 << 20;
+const MAX_ACTIVE_NOTIFICATIONS: usize = 8;
+const MAX_PENDING_WATCH_EVENTS: usize = 4096;
+const MAX_TEMP_SUBDIR_WATCHES: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -38,6 +41,7 @@ pub struct AgentConfig {
     pub clamav_dir: Option<PathBuf>,
     pub auto_quarantine: bool,
     pub policy_strict: bool,
+    pub desktop_notifications: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +70,7 @@ pub struct ScanResult {
 struct RuntimeSettings {
     auto_quarantine: bool,
     policy_strict: bool,
+    desktop_notifications: bool,
     watch_paths: Vec<PathBuf>,
     excludes: Vec<String>,
     feeds: Vec<String>,
@@ -99,6 +104,7 @@ struct AgentState {
     scanner_url: String,
     scanner_api_key: Option<String>,
     settings: RwLock<RuntimeSettings>,
+    feed_status: RwLock<Vec<update::FeedResult>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     vault: Mutex<QuarantineVault>,
     hub: Mutex<EventHub>,
@@ -106,6 +112,8 @@ struct AgentState {
     files_scanned: AtomicU64,
     threats_detected: AtomicU64,
     updating: AtomicBool,
+    notify_capable: bool,
+    active_notifs: Arc<AtomicUsize>,
     started: Instant,
     http: ureq::Agent,
 }
@@ -302,7 +310,7 @@ impl QuarantineVault {
     }
 
     pub fn quarantine_file(&mut self, path: &Path, res: &ScanResult) -> Result<QuarantineEntry> {
-        let mut raw = std::fs::read(path)
+        let mut raw = read_regular_file_nofollow(path, MAX_WATCH_FILE_BYTES)
             .with_context(|| format!("reading {} for quarantine", path.display()))?;
         let ts = now_unix();
         let short_hash = &res.blake3[..res.blake3.len().min(8)];
@@ -395,6 +403,274 @@ impl QuarantineEntry {
     }
 }
 
+/// Open and read a regular file without following symlinks (`O_NOFOLLOW` on Unix) so
+/// shared directories like `/tmp` are immune to symlink-swap TOCTOU races.
+fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut f = opts.open(path)?;
+    let md = f.metadata()?;
+    if !md.file_type().is_file() {
+        bail!("not a regular file");
+    }
+    if md.len() > max_bytes {
+        bail!("file exceeds size limit");
+    }
+    let mut buf = Vec::with_capacity((md.len() as usize).min(1 << 20));
+    std::io::Read::by_ref(&mut f).take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        bail!("file exceeded size limit while reading");
+    }
+    Ok(buf)
+}
+
+fn is_shared_temp_path(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if path == Path::new("/tmp")
+            || path == Path::new("/var/tmp")
+            || path.starts_with("/tmp/")
+            || path.starts_with("/var/tmp/")
+        {
+            return true;
+        }
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            if md.is_dir() && (md.permissions().mode() & 0o1000) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let tmp = std::env::temp_dir();
+        path == tmp || path.starts_with(&tmp)
+    }
+}
+
+fn find_bin_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn detect_desktop_notify_capable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if find_bin_in_path("notify-send").is_none() {
+            return false;
+        }
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            return true;
+        }
+        if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR")
+            && !rt.trim().is_empty()
+            && Path::new(&rt).join("bus").exists()
+        {
+            return true;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => continue,
+            c => out.push(c),
+        }
+        count += 1;
+    }
+    out
+}
+
+struct NotifSlot(Arc<AtomicUsize>);
+impl Drop for NotifSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn send_agent_notification(st: &AgentState, path: &Path, res: &ScanResult, quarantined: bool) {
+    if !st.notify_capable || !st.settings.read().unwrap().desktop_notifications {
+        return;
+    }
+    if st
+        .active_notifs
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_ACTIVE_NOTIFICATIONS).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    let slot = NotifSlot(Arc::clone(&st.active_notifs));
+    let title = if quarantined {
+        "Scour — Threat quarantined"
+    } else {
+        "Scour — Threat detected"
+    };
+    let label = if res.matches.is_empty() {
+        res.verdict.as_str()
+    } else {
+        res.matches[0].as_str()
+    };
+    let safe_title = sanitize_notification_text(title, 120);
+    let safe_body = sanitize_notification_text(
+        &format!("{label} in {}", path.to_string_lossy()),
+        280,
+    );
+    std::thread::spawn(move || {
+        let _guard = slot;
+        #[cfg(target_os = "linux")]
+        {
+            let has_gui = find_bin_in_path("scour-desktop").is_some();
+            if quarantined && has_gui {
+                let out = Command::new("notify-send")
+                    .args([
+                        "--app-name=Scour",
+                        "--icon=scour-desktop",
+                        "--urgency=critical",
+                        "--hint",
+                        "string:desktop-entry:scour-desktop",
+                        "--action=open=Open Quarantine",
+                        "--",
+                        &safe_title,
+                        &safe_body,
+                    ])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output();
+                if let Ok(o) = out
+                    && o.status.success()
+                {
+                    if String::from_utf8_lossy(&o.stdout).trim() == "open" {
+                        let _ = Command::new("scour-desktop")
+                            .args(["--tab", "quarantine"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    }
+                    return;
+                }
+            }
+            // Fallback for non-quarantine alerts, headless GUIs, or libnotify < 0.8 without --action
+            let _ = Command::new("notify-send")
+                .args([
+                    "--app-name=Scour",
+                    "--icon=scour-desktop",
+                    "--urgency=critical",
+                    "--hint",
+                    "string:desktop-entry:scour-desktop",
+                    "--",
+                    &safe_title,
+                    &safe_body,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (safe_title, safe_body, quarantined);
+        }
+    });
+}
+
+fn watch_path_resilient(watcher: &mut RecommendedWatcher, wp: &Path) -> Result<()> {
+    if is_shared_temp_path(wp) {
+        watcher
+            .watch(wp, RecursiveMode::NonRecursive)
+            .with_context(|| format!("watching {}", wp.display()))?;
+        #[cfg(unix)]
+        if let Ok(rd) = std::fs::read_dir(wp) {
+            use std::os::unix::fs::MetadataExt;
+            let my_uid = unsafe { libc::geteuid() };
+            let mut sub_count = 0usize;
+            for e in rd.flatten() {
+                if sub_count >= MAX_TEMP_SUBDIR_WATCHES {
+                    break;
+                }
+                let p = e.path();
+                if let Ok(md) = std::fs::symlink_metadata(&p)
+                    && md.file_type().is_dir()
+                    && md.uid() == my_uid
+                    && watcher.watch(&p, RecursiveMode::NonRecursive).is_ok()
+                {
+                    sub_count += 1;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if let Err(err) = watcher.watch(wp, RecursiveMode::Recursive) {
+        eprintln!(
+            "scour agent: recursive watch failed on {} ({err:#}); falling back to non-recursive watch",
+            wp.display()
+        );
+        watcher
+            .watch(wp, RecursiveMode::NonRecursive)
+            .with_context(|| format!("watching {}", wp.display()))?;
+    }
+    Ok(())
+}
+
+fn feed_status_to_json(items: &[update::FeedResult]) -> String {
+    let mut out = String::from("[");
+    for (i, f) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let ver_json = f
+            .verification
+            .as_deref()
+            .map(json_escape)
+            .unwrap_or_else(|| "null".into());
+        let det_json = f
+            .detail
+            .as_deref()
+            .map(json_escape)
+            .unwrap_or_else(|| "null".into());
+        out.push_str(&format!(
+            "{{\"id\":{},\"status\":{},\"verified\":{},\"verification\":{},\"detail\":{}}}",
+            json_escape(&f.id),
+            json_escape(&f.state),
+            f.verified,
+            ver_json,
+            det_json,
+        ));
+    }
+    out.push(']');
+    out
+}
+
 fn is_excluded(path: &Path, quarantine_dir: &Path, feeds_dir: &Path, excludes: &[String]) -> bool {
     if path.starts_with(quarantine_dir) || path.starts_with(feeds_dir) {
         return true;
@@ -406,6 +682,15 @@ fn is_excluded(path: &Path, quarantine_dir: &Path, feeds_dir: &Path, excludes: &
         || lower.ends_with(".tmp")
         || lower.ends_with(".quar")
         || lower.ends_with(".scdb")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".swx")
+        || lower.ends_with(".lock")
+        || lower.ends_with('~')
+    {
+        return true;
+    }
+    if let Some(fname) = path.file_name().and_then(|n| n.to_str())
+        && (fname.starts_with(".~lock.") || fname.starts_with("scour-"))
     {
         return true;
     }
@@ -431,9 +716,17 @@ fn scan_via_worker(st: &AgentState, path: &Path, strict: bool) -> Result<Option<
     if !smd.file_type().is_file() || smd.len() == 0 || smd.len() > MAX_WATCH_FILE_BYTES {
         return Ok(None);
     }
-    let data = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return Ok(None),
+    #[cfg(unix)]
+    if is_shared_temp_path(path) {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        if smd.uid() != my_uid {
+            return Ok(None);
+        }
+    }
+    let data = match read_regular_file_nofollow(path, MAX_WATCH_FILE_BYTES) {
+        Ok(b) if !b.is_empty() => b,
+        _ => return Ok(None),
     };
     let size = data.len() as u64;
     let url = if strict {
@@ -500,6 +793,7 @@ fn handle_detected_file(st: &AgentState, path: &Path, res: &ScanResult, do_quara
         now_unix()
     );
     st.hub.lock().unwrap().publish(ev);
+    send_agent_notification(st, path, res, quarantined_id.is_some());
 }
 
 struct WorkerHealth {
@@ -784,12 +1078,15 @@ fn trigger_background_update(st: &Arc<AgentState>) -> bool {
             sim: None,
         };
         let ev = match update::run_update(&opts) {
-            Ok(rep) => format!(
-                "{{\"type\":\"update_complete\",\"ok\":true,\"reloaded\":{},\"elapsed_ms\":{},\"timestamp\":{}}}",
-                rep.reloaded,
-                rep.elapsed_ms,
-                now_unix()
-            ),
+            Ok(rep) => {
+                *st2.feed_status.write().unwrap() = rep.feeds.clone();
+                format!(
+                    "{{\"type\":\"update_complete\",\"ok\":true,\"reloaded\":{},\"elapsed_ms\":{},\"timestamp\":{}}}",
+                    rep.reloaded,
+                    rep.elapsed_ms,
+                    now_unix()
+                )
+            }
             Err(e) => format!(
                 "{{\"type\":\"update_complete\",\"ok\":false,\"error\":{},\"timestamp\":{}}}",
                 json_escape(&format!("{e:#}")),
@@ -873,10 +1170,12 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
         ("GET", "/agent/status") => {
             let wh = check_worker_health(&st);
             let set = st.settings.read().unwrap();
+            let feeds_st = st.feed_status.read().unwrap();
             let qcount = st.vault.lock().unwrap().list().len();
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let desktop_notifs = st.notify_capable && set.desktop_notifications;
             let json = format!(
-                "{{\"status\":\"ok\",\"version\":{},\"uptime_s\":{},\"scanner_url\":{},\"scanner_healthy\":{},\"sandbox\":{},\"db_version\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"watching\":{},\"auto_quarantine\":{},\"policy_strict\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"updating\":{}}}",
+                "{{\"status\":\"ok\",\"version\":{},\"uptime_s\":{},\"scanner_url\":{},\"scanner_healthy\":{},\"sandbox\":{},\"db_version\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"watching\":{},\"auto_quarantine\":{},\"policy_strict\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"updating\":{},\"desktop_notifications\":{},\"feed_status\":{}}}",
                 json_escape(env!("CARGO_PKG_VERSION")),
                 st.started.elapsed().as_secs(),
                 json_escape(&st.scanner_url),
@@ -893,7 +1192,9 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                 st.files_scanned.load(Ordering::Relaxed),
                 st.threats_detected.load(Ordering::Relaxed),
                 qcount,
-                st.updating.load(Ordering::Relaxed)
+                st.updating.load(Ordering::Relaxed),
+                desktop_notifs,
+                feed_status_to_json(&feeds_st),
             );
             send_http(&mut stream, 200, "OK", "application/json", &json);
         }
@@ -1053,9 +1354,10 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             let set = st.settings.read().unwrap();
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let json = format!(
-                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
+                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
                 set.auto_quarantine,
                 set.policy_strict,
+                set.desktop_notifications,
                 json_str_array(&wp),
                 json_str_array(&set.excludes),
                 json_str_array(&set.feeds)
@@ -1069,6 +1371,9 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             }
             if let Some(v) = json_get_bool(&body, "policy_strict") {
                 set.policy_strict = v;
+            }
+            if let Some(v) = json_get_bool(&body, "desktop_notifications") {
+                set.desktop_notifications = v;
             }
             if let Some(ex) = json_get_str_array(&body, "excludes") {
                 set.excludes = ex;
@@ -1094,7 +1399,7 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                     }
                     for added in &next {
                         if !set.watch_paths.contains(added) {
-                            if let Err(e) = w.watch(added, RecursiveMode::Recursive) {
+                            if let Err(e) = watch_path_resilient(w, added) {
                                 eprintln!("scour agent: watch error on {}: {e:#}", added.display());
                             } else {
                                 eprintln!("scour agent: watching {}", added.display());
@@ -1106,9 +1411,10 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             }
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let json = format!(
-                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
+                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
                 set.auto_quarantine,
                 set.policy_strict,
+                set.desktop_notifications,
                 json_str_array(&wp),
                 json_str_array(&set.excludes),
                 json_str_array(&set.feeds)
@@ -1185,19 +1491,6 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         .build()
         .into();
 
-    let watch_paths: Vec<PathBuf> = cfg
-        .watch_paths
-        .iter()
-        .map(|p| clean_canonical_path(p))
-        .collect();
-    let settings = RuntimeSettings {
-        auto_quarantine: cfg.auto_quarantine,
-        policy_strict: cfg.policy_strict,
-        watch_paths: watch_paths.clone(),
-        excludes: cfg.excludes.clone(),
-        feeds: cfg.feeds.clone(),
-    };
-
     // Always initialize filesystem watcher so watch_paths can be added/removed live via PATCH /agent/config
     let (ev_tx, ev_rx) = mpsc::channel::<PathBuf>();
     let tx = ev_tx.clone();
@@ -1215,22 +1508,45 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         }
     })
     .context("initializing filesystem watcher")?;
-    for wp in &watch_paths {
-        if wp.exists() {
-            watcher
-                .watch(wp, RecursiveMode::Recursive)
-                .with_context(|| format!("watching {}", wp.display()))?;
-            eprintln!("scour agent: watching {}", wp.display());
-        } else {
-            eprintln!("scour agent: warning: watch path {} does not exist", wp.display());
+
+    let mut active_watch_paths: Vec<PathBuf> = Vec::new();
+    for raw_wp in &cfg.watch_paths {
+        let wp = clean_canonical_path(raw_wp);
+        if active_watch_paths.contains(&wp) {
+            continue;
+        }
+        if !wp.is_dir() {
+            eprintln!("scour agent: skipping non-existent watch path {}", wp.display());
+            continue;
+        }
+        match watch_path_resilient(&mut watcher, &wp) {
+            Ok(()) => {
+                eprintln!("scour agent: watching {}", wp.display());
+                active_watch_paths.push(wp);
+            }
+            Err(e) => {
+                eprintln!("scour agent: warning: could not watch {}: {e:#}", wp.display());
+            }
         }
     }
+
+    let settings = RuntimeSettings {
+        auto_quarantine: cfg.auto_quarantine,
+        policy_strict: cfg.policy_strict,
+        desktop_notifications: cfg.desktop_notifications,
+        watch_paths: active_watch_paths,
+        excludes: cfg.excludes.clone(),
+        feeds: cfg.feeds.clone(),
+    };
+    let initial_feed_status = update::load_feed_status_file(&cfg.feeds_dir);
+    let notify_capable = detect_desktop_notify_capable();
 
     let st = Arc::new(AgentState {
         scanner_api_key: cfg.scanner_api_key.clone(),
         cfg,
         scanner_url,
         settings: RwLock::new(settings),
+        feed_status: RwLock::new(initial_feed_status),
         watcher: Mutex::new(Some(watcher)),
         vault: Mutex::new(vault),
         hub: Mutex::new(EventHub::new()),
@@ -1238,6 +1554,8 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         files_scanned: AtomicU64::new(0),
         threats_detected: AtomicU64::new(0),
         updating: AtomicBool::new(false),
+        notify_capable,
+        active_notifs: Arc::new(AtomicUsize::new(0)),
         started: Instant::now(),
         http,
     });
@@ -1250,7 +1568,10 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
             loop {
                 match ev_rx.recv_timeout(Duration::from_millis(150)) {
                     Ok(p) => {
-                        pending.insert(p, Instant::now() + Duration::from_millis(250));
+                        if pending.len() < MAX_PENDING_WATCH_EVENTS || pending.contains_key(&p) {
+                            let delay_ms = if is_shared_temp_path(&p) { 500 } else { 250 };
+                            pending.insert(p, Instant::now() + Duration::from_millis(delay_ms));
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1373,6 +1694,43 @@ mod tests {
         let l2 = ControlListener::bind(&addr).expect("stale socket recovery");
         assert!(UnixStream::connect(&sock).is_ok());
         drop(l2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_sanitization_and_feed_status_json() {
+        assert_eq!(
+            sanitize_notification_text("<b>Eicar</b> & \n/tmp/a\x07b", 64),
+            "&lt;b&gt;Eicar&lt;/b&gt; &amp;  /tmp/ab"
+        );
+        let items = vec![
+            update::FeedResult::ok("yara-forge", "ok", 1, 100, true, Some("sha256")),
+            update::FeedResult::missing_dep("clamav", "skipped", "freshclam missing"),
+        ];
+        let json = feed_status_to_json(&items);
+        assert!(json.contains("\"id\":\"yara-forge\""));
+        assert!(json.contains("\"verified\":true"));
+        assert!(json.contains("\"verification\":\"sha256\""));
+        assert!(json.contains("\"status\":\"missing_dependency\""));
+        assert!(json.contains("\"detail\":\"freshclam missing\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_rejects_symlinks_in_shared_temp() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("scour_nofollow_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.txt");
+        let link = dir.join("evil.lnk");
+        std::fs::write(&target, b"hello").unwrap();
+        symlink(&target, &link).unwrap();
+
+        assert_eq!(read_regular_file_nofollow(&target, 1024).unwrap(), b"hello");
+        assert!(read_regular_file_nofollow(&link, 1024).is_err());
+        assert!(is_shared_temp_path(&dir));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -204,6 +204,7 @@ USAGE:
       --feeds LIST           comma-separated feeds for updates
       --clamav-dir DIR       ClamAV directory for updates
       --no-quarantine        detect & report without auto-quarantining
+      --no-notifications     disable desktop quarantine notifications
       --policy-strict        enable strict policy alerts (macros, PDF JS, .lnk, polyglot)
 
 LIMITS & POLICY ALERTS (scan and serve):
@@ -956,6 +957,7 @@ fn run() -> Result<()> {
                 };
                 let clamav_dir = args.take("--clamav-dir").map(PathBuf::from);
                 let auto_quarantine = !args.has("--no-quarantine");
+                let desktop_notifications = !args.has("--no-notifications");
                 let policy_strict = args.has("--policy-strict");
                 if !args.0.is_empty() {
                     bail!("unexpected arguments: {:?}", args.0);
@@ -974,6 +976,7 @@ fn run() -> Result<()> {
                     clamav_dir,
                     auto_quarantine,
                     policy_strict,
+                    desktop_notifications,
                 })?;
             }
         }

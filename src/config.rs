@@ -67,6 +67,8 @@ pub struct FileConfig {
     pub sim_tlsh_max: Option<u32>,
     pub sim_ssdeep_min: Option<u32>,
     pub sim_budget: Option<f64>,
+    pub ml_db_path: Option<PathBuf>,
+    pub ml_policy: Option<crate::url::extract::Policy>,
     pub http_addr: Option<String>,
     pub http_socket: Option<PathBuf>,
     pub socket_mode: Option<u32>,
@@ -155,6 +157,8 @@ pub fn load_config(path: &Path) -> Result<FileConfig> {
             ("" | "server", "sim_tlsh_max") => cfg.sim_tlsh_max = Some(crate::sim::parse_tlsh_max(val)?),
             ("" | "server", "sim_ssdeep_min") => cfg.sim_ssdeep_min = Some(crate::sim::parse_ssdeep_min(val)?),
             ("" | "server", "sim_budget") => cfg.sim_budget = Some(crate::sim::parse_budget(val)?),
+            ("" | "server", "ml_db") => cfg.ml_db_path = Some(PathBuf::from(val)),
+            ("" | "server", "ml_policy") => cfg.ml_policy = Some(crate::ml::parse_policy(val)?),
             ("" | "server", "http" | "http_addr") => cfg.http_addr = Some(val.to_string()),
             ("" | "server", "http_socket") => cfg.http_socket = Some(PathBuf::from(val)),
             ("" | "server", "socket_mode") => {

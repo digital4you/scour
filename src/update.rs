@@ -87,12 +87,20 @@ pub const FEEDS: &[FeedDef] = &[
         description: "Commercial spyware SHA-256 indicators (github.com/AmnestyTech/investigations)",
         default_enabled: false,
     },
+    FeedDef {
+        id: "ember-ml",
+        name: "EMBER2024 Static ML Models",
+        license: "Apache-2.0",
+        description: "6-specialist zero-day static ML GBDT models (Win32, Win64, .NET, ELF, PDF, APK)",
+        default_enabled: true,
+    },
 ];
 
 pub struct UpdateOptions {
     pub feeds: Vec<String>,
     pub feeds_dir: PathBuf,
     pub out_db: Option<PathBuf>,
+    pub ml_out: Option<PathBuf>,
     pub clamav_dir: Option<PathBuf>,
     pub clamav_mirror: Option<String>,
     pub run_freshclam: bool,
@@ -1296,6 +1304,105 @@ fn update_clamav(
     ))
 }
 
+/// Pinned official Apache-2.0 EMBER2024 specialist LightGBM models from
+/// `https://huggingface.co/joyce8/EMBER2024-benchmark-models`.
+const EMBER_ML_BASE_URL: &str = "https://huggingface.co/joyce8/EMBER2024-benchmark-models/resolve/main";
+const EMBER_ML_MODELS: &[(crate::ml::ModelKind, &str, &str)] = &[
+    (
+        crate::ml::ModelKind::Win32,
+        "EMBER2024_Win32.model",
+        "b1e9fc174e4fcc6c0aba3ff29eb6d96ee9e240057f76940a8a1d6009ac0a4267",
+    ),
+    (
+        crate::ml::ModelKind::Win64,
+        "EMBER2024_Win64.model",
+        "8eddddc26eb346d74810a0dfcc672342eca5709ece4da259934d6d3c77ca971b",
+    ),
+    (
+        crate::ml::ModelKind::DotNet,
+        "EMBER2024_Dot_Net.model",
+        "cbd91b4a823d5dac3f56f38640a5599836501ccbd4fcce273d28c9aed0afc24c",
+    ),
+    (
+        crate::ml::ModelKind::Elf,
+        "EMBER2024_ELF.model",
+        "8e4072938955ac6020f80bca6cff7c12e97865102d578b3099e2011048eb9c43",
+    ),
+    (
+        crate::ml::ModelKind::Pdf,
+        "EMBER2024_PDF.model",
+        "a7e30eb883f8918cf28aaa98b6124cf2eb25a98ea3d58f3053a4fb49e24c3161",
+    ),
+    (
+        crate::ml::ModelKind::Apk,
+        "EMBER2024_APK.model",
+        "a13274463201e7d3ddec74b098350051266fcf0812aff302617397f1765cbc90",
+    ),
+];
+
+fn update_ember_ml(agent: &ureq::Agent, dir: &Path, ml_out: &Path) -> Result<(FeedResult, bool)> {
+    std::fs::create_dir_all(dir)?;
+    if let Some(parent) = ml_out.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut downloaded = 0usize;
+    let mut cached = 0usize;
+    let mut specs = Vec::with_capacity(EMBER_ML_MODELS.len());
+
+    for &(kind, fname, expected_sha256) in EMBER_ML_MODELS {
+        let local_path = dir.join(fname);
+        let cache_valid = std::fs::read(&local_path)
+            .ok()
+            .is_some_and(|b| sha256_hex(&b).eq_ignore_ascii_case(expected_sha256));
+
+        if cache_valid {
+            cached += 1;
+        } else {
+            let url = format!("{EMBER_ML_BASE_URL}/{fname}");
+            match fetch_url(agent, &url, None)? {
+                FetchOutcome::Downloaded { bytes, .. } => {
+                    let got = sha256_hex(&bytes);
+                    if !got.eq_ignore_ascii_case(expected_sha256) {
+                        bail!("ember-ml SHA-256 mismatch for {fname}: expected {expected_sha256}, got {got}");
+                    }
+                    write_atomic(&local_path, &bytes)?;
+                    downloaded += 1;
+                }
+                FetchOutcome::NotModified => {
+                    bail!("unexpected 304 for {fname} without local cache");
+                }
+            }
+        }
+        specs.push(crate::ml::CompileSpec {
+            kind,
+            path: local_path,
+            threshold_report: crate::ml::default_report_threshold(kind),
+            threshold_alert: crate::ml::default_alert_threshold(kind),
+        });
+    }
+
+    let need_compile = downloaded > 0 || !ml_out.is_file() || crate::ml::MlBundle::load_file(ml_out).is_err();
+    let bundle_bytes = if need_compile {
+        crate::ml::compile_bundle(&specs, "scour-ml v1 (EMBER2024 Apache-2.0, 6 specialists)", ml_out)? as u64
+    } else {
+        std::fs::metadata(ml_out).map(|m| m.len()).unwrap_or(0)
+    };
+
+    let status = if downloaded > 0 {
+        format!("downloaded {downloaded}, cached {cached}, compiled ml.scml (sha256 verified)")
+    } else if need_compile {
+        format!("compiled {cached} cached models into ml.scml (sha256 verified)")
+    } else {
+        format!("up-to-date ({cached} specialists, sha256 verified)")
+    };
+
+    Ok((
+        FeedResult::ok("ember-ml", status, EMBER_ML_MODELS.len(), bundle_bytes, true, Some("sha256")),
+        need_compile,
+    ))
+}
+
 fn remove_if_present(p: &Path) -> Result<()> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", p.display())),
@@ -1335,6 +1442,17 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
     let _lock = if opts.feeds.is_empty() && opts.out_db.is_none() { None } else { Some(lock_dir(&opts.feeds_dir, "signature feeds")?) };
     let mut results = Vec::new();
     let mut compile_inputs: Vec<PathBuf> = Vec::new();
+    let mut ml_updated = false;
+    let default_ml_out = opts
+        .ml_out
+        .clone()
+        .or_else(|| {
+            opts.out_db
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|d| d.join("ml.scml"))
+        })
+        .unwrap_or_else(|| opts.feeds_dir.join("ml.scml"));
 
     for feed_id in &opts.feeds {
         let id = feed_id.trim().to_ascii_lowercase();
@@ -1398,6 +1516,13 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
                 }
                 Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
             },
+            "ember-ml" => match update_ember_ml(&agent, &fdir, &default_ml_out) {
+                Ok((r, updated)) => {
+                    ml_updated |= updated;
+                    r
+                }
+                Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
+            },
             other => bail!("unknown feed '{other}' (run `scour update --list-feeds` to see available feeds)"),
         };
         eprintln!("scour update: [{:<19}] {} ({} files)", res.id, res.status, res.files);
@@ -1414,9 +1539,10 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
 
     let mut compiled_db = None;
     if let Some(out) = &opts.out_db {
-        if compile_inputs.is_empty() {
+        if compile_inputs.is_empty() && !ml_updated && !results.iter().any(|r| r.id == "ember-ml" && r.state == "ok") {
             bail!("no signature feeds available to compile");
         }
+        if !compile_inputs.is_empty() {
         if let Some(parent) = out.parent() && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1457,13 +1583,27 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
             std::fs::rename(&index_tmp, &index_path).with_context(|| format!("renaming {}", index_tmp.display()))?;
         }
         compiled_db = Some(out.clone());
+        }
     }
 
     let mut reloaded = false;
     if let Some(url) = &opts.reload_url {
-        trigger_reload(&agent, url, opts.api_key.as_deref())?;
-        eprintln!("scour update: triggered live reload at {url}");
-        reloaded = true;
+        if compiled_db.is_some() {
+            trigger_reload(&agent, url, opts.api_key.as_deref())?;
+            eprintln!("scour update: triggered live reload at {url}");
+            reloaded = true;
+        }
+        if ml_updated || default_ml_out.is_file() {
+            let ml_reload_url = if let Some(base) = url.strip_suffix("/reload") {
+                format!("{base}/ml/reload")
+            } else {
+                format!("{}/ml/reload", url.trim_end_matches('/'))
+            };
+            if trigger_reload(&agent, &ml_reload_url, opts.api_key.as_deref()).is_ok() {
+                eprintln!("scour update: triggered live ML reload at {ml_reload_url}");
+                reloaded = true;
+            }
+        }
     }
 
     Ok(UpdateReport {

@@ -19,6 +19,7 @@ pub mod img;
 pub mod lzh;
 pub mod lzx;
 pub mod mime;
+pub mod ml;
 pub mod model;
 pub mod ole2;
 pub mod pattern;

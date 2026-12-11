@@ -1,0 +1,521 @@
+//! Pure-Rust static machine-learning zero-day malware detection engine (`scour-ml`).
+//!
+//! Loads a compact, BLAKE3-verified `.scml` multi-specialist GBDT bundle (`Win32`, `Win64`,
+//! `DotNet`, `ELF`, `PDF`, `APK`, plus optional `PE`/`All` fallbacks), extracts bit-faithful
+//! EMBER-v3 static features in pure Rust (zero C dependencies), evaluates the matching
+//! specialist ensemble in microseconds, and produces calibrated probabilities with exact
+//! Saabas feature-group explainability.
+
+pub mod authenticode;
+pub mod features;
+pub mod gbdt;
+pub mod ordlookup;
+pub mod pe;
+
+use crate::filetype::Kind;
+use crate::url::extract::Policy;
+use anyhow::{bail, Context, Result};
+pub use gbdt::{EvalOutput, FeatureGroup, GbdtModel, MlBundle, ModelKind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Instant, SystemTime};
+
+/// Files smaller than this cannot carry meaningful binary/document structure for ML scoring.
+const MIN_ML_BYTES: usize = 256;
+/// Skip ML feature extraction on giant blobs (e.g. ISOs/media) to preserve scan latency budgets.
+const MAX_ML_BYTES: usize = 32 << 20;
+
+/// Parse ML policy (`off | report | alert`).
+pub fn parse_policy(s: &str) -> Result<Policy> {
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
+        "off" => Policy::Off,
+        "report" => Policy::Report,
+        "alert" => Policy::Alert,
+        other => bail!("ML policy {other:?}: use off, report or alert"),
+    })
+}
+
+/// Result of scoring one scanned file (or top-level object) with the ML engine.
+#[derive(Clone, Debug)]
+pub struct MlReport {
+    pub model: ModelKind,
+    pub score: f32,
+    pub logit: f32,
+    pub threshold_report: f32,
+    pub threshold_alert: f32,
+    pub suspicious: bool,
+    pub malicious: bool,
+    pub indicator: String,
+    /// Top positively contributing feature groups `(group_name, logit_delta)` from Saabas attribution.
+    pub top_signals: Vec<(&'static str, f32)>,
+    pub elapsed_us: u64,
+}
+
+impl MlReport {
+    /// Format `"ml"` JSON object matching `scour`'s hand-rolled JSON style.
+    pub fn json(&self) -> String {
+        let q = crate::http::json_escape;
+        let mut sigs = String::from("[");
+        for (i, (name, delta)) in self.top_signals.iter().enumerate() {
+            if i > 0 {
+                sigs.push(',');
+            }
+            sigs.push_str(&format!("{{\"group\":{},\"contribution\":{delta:.3}}}", q(name)));
+        }
+        sigs.push(']');
+        format!(
+            "{{\"model\":{},\"score\":{:.4},\"threshold_report\":{:.3},\"threshold_alert\":{:.3},\"suspicious\":{},\"malicious\":{},\"indicator\":{},\"elapsed_us\":{},\"top_signals\":{sigs}}}",
+            q(self.model.name()),
+            self.score,
+            self.threshold_report,
+            self.threshold_alert,
+            self.suspicious,
+            self.malicious,
+            q(&self.indicator),
+            self.elapsed_us,
+        )
+    }
+
+    /// Short human-readable explanation of top signals (e.g. `"pe_imports +3.4, pe_sections +1.9"`).
+    pub fn signals_summary(&self) -> String {
+        self.top_signals
+            .iter()
+            .map(|(g, d)| format!("{g} +{d:.2}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Format one `ml-score --json` output line.
+pub fn format_score_json(path: &str, rep: Option<&MlReport>) -> String {
+    let q = crate::http::json_escape;
+    match rep {
+        Some(r) => format!("{{\"path\":{},\"ml\":{}}}", q(path), r.json()),
+        None => format!("{{\"path\":{},\"ml\":null}}", q(path)),
+    }
+}
+
+/// Loaded `.scml` bundle with a monotonic `load_id` for result-cache invalidation.
+pub struct LoadedMlDb {
+    pub load_id: u64,
+    pub bundle: MlBundle,
+}
+
+static NEXT_ML_LOAD_ID: AtomicU64 = AtomicU64::new(1);
+
+impl LoadedMlDb {
+    pub fn load(path: &Path) -> Result<Arc<Self>> {
+        let bundle = MlBundle::load_file(path)?;
+        Ok(Arc::new(Self {
+            load_id: NEXT_ML_LOAD_ID.fetch_add(1, Ordering::Relaxed),
+            bundle,
+        }))
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Arc<Self>> {
+        let bundle = MlBundle::from_bytes(bytes)?;
+        Ok(Arc::new(Self {
+            load_id: NEXT_ML_LOAD_ID.fetch_add(1, Ordering::Relaxed),
+            bundle,
+        }))
+    }
+}
+
+/// Hot-reloadable ML bundle slot for `scour serve` (mirrors `SimDbSlot` / `UrlDbSlot`).
+pub struct MlDbSlot {
+    path: Option<PathBuf>,
+    state: RwLock<(Option<Arc<LoadedMlDb>>, Option<SystemTime>)>,
+}
+
+impl MlDbSlot {
+    pub fn open(path: Option<PathBuf>) -> Result<Self> {
+        let (db, mtime) = match &path {
+            Some(p) if p.exists() => {
+                let mt = std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+                (Some(LoadedMlDb::load(p)?), mt)
+            }
+            Some(p) => bail!("ML model bundle {} does not exist", p.display()),
+            None => (None, None),
+        };
+        Ok(Self {
+            path,
+            state: RwLock::new((db, mtime)),
+        })
+    }
+
+    /// Open optional bundle if present on disk; returns empty slot if missing.
+    pub fn open_optional(path: Option<PathBuf>) -> Self {
+        let (db, mtime) = match &path {
+            Some(p) if p.exists() => match LoadedMlDb::load(p) {
+                Ok(d) => (Some(d), std::fs::metadata(p).ok().and_then(|m| m.modified().ok())),
+                Err(e) => {
+                    eprintln!("scour: warning: failed to load ML bundle {}: {e:#}", p.display());
+                    (None, None)
+                }
+            },
+            _ => (None, None),
+        };
+        Self {
+            path,
+            state: RwLock::new((db, mtime)),
+        }
+    }
+
+    pub fn current(&self) -> Option<Arc<LoadedMlDb>> {
+        self.state.read().unwrap().0.clone()
+    }
+
+    pub fn describe(&self) -> String {
+        match self.current() {
+            Some(d) => format!("{} ({})", d.bundle.summary(), d.bundle.metadata),
+            None => "not loaded".to_string(),
+        }
+    }
+
+    pub fn health_json(&self) -> String {
+        let q = crate::http::json_escape;
+        match self.current() {
+            Some(d) => {
+                let models = d
+                    .bundle
+                    .models
+                    .iter()
+                    .map(|m| q(m.kind.name()))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{{\"loaded\":true,\"models\":[{models}],\"metadata\":{},\"blake3\":{}}}",
+                    q(&d.bundle.metadata),
+                    q(&crate::cvd::hex(&d.bundle.blake3)[..16]),
+                )
+            }
+            None => "{\"loaded\":false,\"models\":[]}".to_string(),
+        }
+    }
+
+    pub fn reload(&self, force: bool) -> Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        if !path.exists() {
+            return Ok(false);
+        }
+        let mt = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if !force {
+            let g = self.state.read().unwrap();
+            if g.1.is_some() && g.1 == mt {
+                return Ok(false);
+            }
+        }
+        let loaded = LoadedMlDb::load(path)?;
+        let mut g = self.state.write().unwrap();
+        *g = (Some(loaded), mt);
+        Ok(true)
+    }
+}
+
+/// Fast heuristic check for Android APK ZIP packages without decompressing entries.
+#[inline]
+pub fn looks_like_apk(data: &[u8]) -> bool {
+    if data.len() < 64 || !data.starts_with(b"PK\x03\x04") {
+        return false;
+    }
+    let head = &data[..data.len().min(65536)];
+    let tail = if data.len() > 65536 {
+        &data[data.len() - 65536..]
+    } else {
+        &[]
+    };
+    let has_manifest = memchr::memmem::find(head, b"AndroidManifest.xml").is_some()
+        || memchr::memmem::find(tail, b"AndroidManifest.xml").is_some();
+    if has_manifest {
+        return true;
+    }
+    let has_dex = memchr::memmem::find(head, b"classes.dex").is_some()
+        || memchr::memmem::find(tail, b"classes.dex").is_some();
+    has_dex
+}
+
+/// Route raw file bytes to the best available specialist model in `bundle` and evaluate it.
+/// Returns `None` for unsupported file types or files outside `[MIN_ML_BYTES, MAX_ML_BYTES]`.
+pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) -> Option<MlReport> {
+    if data.len() < MIN_ML_BYTES || data.len() > MAX_ML_BYTES {
+        return None;
+    }
+    let t0 = Instant::now();
+
+    // 1. PE files (Win32 / Win64 / DotNet)
+    let is_pe = matches!(kind_hint, Some(Kind::Pe)) || (data.len() >= 64 && data.starts_with(b"MZ"));
+    if is_pe {
+        if let Some(sub_kind) = pe::classify_pe(data) {
+            let model = bundle
+                .get(sub_kind)
+                .or_else(|| bundle.get(ModelKind::PeFallback))
+                .or_else(|| bundle.get(ModelKind::AllFallback))?;
+            let (feats, _) = pe::extract_pe_features(data);
+            return Some(build_report(model, &feats, t0));
+        }
+    }
+
+    // 2. Linux/Unix ELF executables and shared objects
+    let is_elf = matches!(kind_hint, Some(Kind::Elf)) || data.starts_with(b"\x7fELF");
+    if is_elf {
+        let model = bundle
+            .get(ModelKind::Elf)
+            .or_else(|| bundle.get(ModelKind::AllFallback))?;
+        let feats = features::extract_generic(data);
+        return Some(build_report(model, &feats, t0));
+    }
+
+    // 3. PDF documents
+    let is_pdf = matches!(kind_hint, Some(Kind::Pdf))
+        || data.get(..1024).is_some_and(|h| memchr::memmem::find(h, b"%PDF-").is_some());
+    if is_pdf {
+        let model = bundle
+            .get(ModelKind::Pdf)
+            .or_else(|| bundle.get(ModelKind::AllFallback))?;
+        let feats = features::extract_generic(data);
+        return Some(build_report(model, &feats, t0));
+    }
+
+    // 4. Android APK packages
+    if looks_like_apk(data) {
+        let model = bundle
+            .get(ModelKind::Apk)
+            .or_else(|| bundle.get(ModelKind::AllFallback))?;
+        let feats = features::extract_generic(data);
+        return Some(build_report(model, &feats, t0));
+    }
+
+    None
+}
+
+fn build_report(model: &GbdtModel, feats: &[f32], t0: Instant) -> MlReport {
+    let eval = model.evaluate_explained(feats);
+    let suspicious = eval.score >= model.threshold_report;
+    let malicious = eval.score >= model.threshold_alert;
+    let indicator = format!("ML.ZeroDay.{}", model.kind.indicator_family());
+    let top_signals = eval.top_positive_groups(4);
+    MlReport {
+        model: model.kind,
+        score: eval.score,
+        logit: eval.logit as f32,
+        threshold_report: model.threshold_report,
+        threshold_alert: model.threshold_alert,
+        suspicious,
+        malicious,
+        indicator,
+        top_signals,
+        elapsed_us: t0.elapsed().as_micros() as u64,
+    }
+}
+
+/// Apply ML alert policy to a scan's `matches` vector (mirrors `sim::apply_alerts`).
+pub fn apply_alerts(rep: &MlReport, policy: Policy, matches: &mut Vec<String>, all_match: bool) {
+    if policy == Policy::Alert && rep.malicious && (all_match || matches.is_empty()) {
+        if !matches.iter().any(|m| m == &rep.indicator) {
+            matches.push(rep.indicator.clone());
+        }
+    }
+}
+
+/// Specification for one specialist passed to `scour ml-compile`: `KIND=PATH[:REPORT[:ALERT]]`.
+#[derive(Clone, Debug)]
+pub struct CompileSpec {
+    pub kind: ModelKind,
+    pub path: PathBuf,
+    pub threshold_report: f32,
+    pub threshold_alert: f32,
+}
+
+impl CompileSpec {
+    pub fn parse(spec: &str) -> Result<Self> {
+        let Some((k_str, rest)) = spec.split_once('=') else {
+            bail!("bad --model spec {spec:?}: expected KIND=PATH[:REPORT_THR[:ALERT_THR]]");
+        };
+        let kind = ModelKind::parse(k_str)?;
+        // Parse optional trailing `:REPORT[:ALERT]` without breaking Windows drive letters (`C:\...`).
+        let parts: Vec<&str> = rest.rsplitn(3, ':').collect();
+        let (path_str, report_thr, alert_thr) = match parts.as_slice() {
+            [a, r, p] if a.parse::<f32>().is_ok() && r.parse::<f32>().is_ok() => {
+                (*p, r.parse::<f32>().unwrap(), a.parse::<f32>().unwrap())
+            }
+            [r, p] if r.parse::<f32>().is_ok() => {
+                let rv = r.parse::<f32>().unwrap();
+                (*p, rv, rv.max(0.90))
+            }
+            _ => (rest, default_report_threshold(kind), default_alert_threshold(kind)),
+        };
+        Ok(Self {
+            kind,
+            path: PathBuf::from(path_str),
+            threshold_report: report_thr,
+            threshold_alert: alert_thr,
+        })
+    }
+}
+
+pub fn default_report_threshold(kind: ModelKind) -> f32 {
+    match kind {
+        ModelKind::Win32 | ModelKind::Win64 | ModelKind::DotNet | ModelKind::PeFallback => 0.65,
+        ModelKind::Elf => 0.70,
+        ModelKind::Pdf => 0.75,
+        ModelKind::Apk => 0.75,
+        ModelKind::AllFallback => 0.80,
+    }
+}
+
+pub fn default_alert_threshold(kind: ModelKind) -> f32 {
+    match kind {
+        ModelKind::Win32 => 0.93,
+        ModelKind::Win64 => 0.93,
+        ModelKind::DotNet => 0.92,
+        ModelKind::Elf => 0.96,
+        ModelKind::Pdf => 0.97,
+        ModelKind::Apk => 0.96,
+        ModelKind::PeFallback => 0.93,
+        ModelKind::AllFallback => 0.98,
+    }
+}
+
+/// Compile one or more LightGBM `.model` text files into a compact, BLAKE3-verified `.scml` bundle.
+pub fn compile_bundle(specs: &[CompileSpec], metadata: &str, out_path: &Path) -> Result<usize> {
+    if specs.is_empty() {
+        bail!("ml-compile requires at least one --model KIND=FILE.model");
+    }
+    let mut models = Vec::with_capacity(specs.len());
+    for sp in specs {
+        let text = std::fs::read_to_string(&sp.path)
+            .with_context(|| format!("reading LightGBM model {}", sp.path.display()))?;
+        let m = GbdtModel::from_lgbm_text(&text, sp.kind, sp.threshold_report, sp.threshold_alert)
+            .with_context(|| format!("parsing LightGBM model {}", sp.path.display()))?;
+        models.push(m);
+    }
+    let bundle = MlBundle::new(metadata, models);
+    bundle.write_file(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn murmurhash3_matches_sklearn_vectors() {
+        // Verified directly against sklearn.utils.murmurhash3_32(s, seed=0, positive=False)
+        assert_eq!(features::murmurhash3_x86_32(b".text", 0), -2097954141);
+        assert_eq!(features::murmurhash3_x86_32(b".rdata", 0), 2109480414);
+        assert_eq!(features::murmurhash3_x86_32(b"kernel32.dll", 0), 814237301);
+        assert_eq!(features::murmurhash3_x86_32(b"kernel32.dll:CreateFileA", 0), 1443906363);
+        assert_eq!(features::murmurhash3_x86_32(b".text:MEM_EXECUTE", 0), -1798241538);
+        assert_eq!(features::murmurhash3_x86_32(b"123456", 0), -1084167496);
+
+        let mut v = [0.0f32; 50];
+        features::feature_hasher_add(&mut v, b".text", 1.0, true);
+        features::feature_hasher_add(&mut v, b".rdata", 1.0, true);
+        assert_eq!(v[14], 1.0);
+        assert_eq!(v[41], -1.0);
+    }
+
+    #[test]
+    fn scml_roundtrip_and_saabas_attribution() {
+        let lgb = "\
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=695
+objective=binary sigmoid:1
+
+Tree=0
+num_leaves=3
+num_cat=0
+split_feature=1 519
+threshold=6.5 10.5
+decision_type=2 2
+left_child=-1 -2
+right_child=1 -3
+leaf_value=-1.0 0.5 2.0
+leaf_count=100 50 50
+shrinkage=1
+end of trees
+";
+        let m = GbdtModel::from_lgbm_text(lgb, ModelKind::Elf, 0.7, 0.95).unwrap();
+        let bundle = MlBundle::new("unit-test", vec![m]);
+        let bytes = bundle.serialize().unwrap();
+        let loaded = MlBundle::from_bytes(&bytes).unwrap();
+        assert_eq!(loaded.metadata, "unit-test");
+        let lm = loaded.get(ModelKind::Elf).unwrap();
+
+        let mut x = vec![0.0f32; 696];
+        x[1] = 7.2; // > 6.5 -> node 1
+        x[519] = 20.0; // > 10.5 -> leaf 2 = 2.0
+        let ev = lm.evaluate_explained(&x);
+        assert!((ev.logit - 2.0).abs() < 1e-6);
+        let contrib_sum: f32 = ev.group_contribs.iter().sum::<f32>() + lm.base_logit;
+        assert!((contrib_sum as f64 - ev.logit).abs() < 1e-4, "Saabas sum {contrib_sum} != logit {}", ev.logit);
+
+        // Corrupt a byte -> BLAKE3 integrity error
+        let mut bad = bytes.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert!(MlBundle::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn evaluate_routing_and_alert_policy() {
+        let lgb = "\
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=695
+objective=binary sigmoid:1
+
+Tree=0
+num_leaves=2
+num_cat=0
+split_feature=0
+threshold=500.0
+decision_type=2
+left_child=-1
+right_child=-2
+leaf_value=-4.0 4.0
+leaf_count=50 50
+shrinkage=1
+end of trees
+";
+        let m = GbdtModel::from_lgbm_text(lgb, ModelKind::Elf, 0.70, 0.95).unwrap();
+        let bundle = MlBundle::new("routing-test", vec![m]);
+
+        // Synthetic ELF > 500 bytes -> leaf 1 (+4.0 -> sigmoid = 0.982 >= 0.95)
+        let mut big_elf = vec![0x90u8; 1024];
+        big_elf[..4].copy_from_slice(b"\x7fELF");
+        let rep = evaluate_file(&bundle, &big_elf, None).expect("ELF routed");
+        assert_eq!(rep.model, ModelKind::Elf);
+        assert!(rep.malicious);
+        assert!(rep.suspicious);
+        assert_eq!(rep.indicator, "ML.ZeroDay.ELF");
+        assert!(rep.json().contains("\"model\":\"elf\""));
+
+        // Report policy leaves matches untouched; Alert policy adds ML.ZeroDay.ELF
+        let mut hits = Vec::new();
+        apply_alerts(&rep, Policy::Report, &mut hits, false);
+        assert!(hits.is_empty());
+        apply_alerts(&rep, Policy::Alert, &mut hits, false);
+        assert_eq!(hits, vec!["ML.ZeroDay.ELF".to_string()]);
+
+        // Small ELF (300 bytes <= 500) -> leaf 0 (-4.0 -> sigmoid = 0.018 < 0.70)
+        let mut small_elf = vec![0x00u8; 300];
+        small_elf[..4].copy_from_slice(b"\x7fELF");
+        let rep2 = evaluate_file(&bundle, &small_elf, None).expect("small ELF routed");
+        assert!(!rep2.suspicious);
+        assert!(!rep2.malicious);
+
+        // Plain text file is not routed to ELF specialist
+        let txt = vec![b'A'; 1024];
+        assert!(evaluate_file(&bundle, &txt, None).is_none());
+    }
+}

@@ -66,6 +66,14 @@ USAGE:
       --no-default-exclude     drop the built-in generic import hashes (see --list-defaults)
       --list-defaults          print the built-in exclusions
 
+  scour ml-compile -o OUT.scml [--meta TEXT] --model KIND=FILE.model[:REPORT[:ALERT]]...
+      Compile one or more LightGBM binary-classification text models into a compact,
+      BLAKE3-verified .scml specialist bundle. KIND: win32 | win64 | dotnet | elf | pdf | apk | pe | all.
+
+  scour ml-score --ml-db FILE.scml [--json] [--dump-features] FILE...
+      Score files directly with a compiled .scml static ML bundle (with Saabas feature-group
+      explainability). Exit status 1 if any file exceeds the specialist's alert threshold.
+
   scour scan --db FILE.scdb [OPTIONS] [LIMITS] PATH...
       Scan local files or directories in parallel.
       Exit status: 0 nothing found, 1 at least one detection, 2 nothing found but a path could
@@ -89,6 +97,9 @@ USAGE:
                              chosen from the number of listed digests
       --sim-tlsh-max N       TLSH match: distance at most N (instead of the budget)
       --sim-ssdeep-min N     ssdeep match: score at least N (instead of the budget)
+      --ml-db FILE.scml      static ML zero-day model bundle (reloaded on change / POST /ml/reload)
+      --ml-policy POLICY     report (default: in /scan JSON; alert_ml=1, ml=alert or policy=strict
+                             per request raises it), alert (also over clamd) or off
       --file-heuristics MODE scored behaviour heuristics (auto-run macros starting processes,
                              shortcuts with encoded commands, double extensions, ...): report
                              (default: PATH: Suspicious.FAMILY.SIGNAL SUSPICIOUS (score ...)
@@ -96,6 +107,10 @@ USAGE:
                              detections, exit status 1) or off (nothing computed)
       --explain-heuristics   print every heuristic signal of each file with weight, meaning,
                              detail and object path
+      --ml-db FILE.scml      evaluate supported files (PE, ELF, PDF, APK) with a compiled static
+                             ML zero-day bundle
+      --ml-policy POLICY     report (default: log suspicious ML scores to stderr, verdict unchanged),
+                             alert (ML.ZeroDay.* detections count as FOUND, exit status 1), or off
       --hashes               also print PATH: HASHES sha256 .. md5 .. imphash .. tlsh .. ssdeep ..
       --skip-unsized-hashes  ignore hash signatures without a file size (fewer detections, less CPU)
       --image-max-pixels N   skip fuzzy image hashing above N pixels (default 0 = no cap)
@@ -124,6 +139,9 @@ USAGE:
       --sim-budget X         expected false matches per object and hash kind (default 0.001)
       --sim-tlsh-max N       TLSH match: distance at most N (instead of the budget)
       --sim-ssdeep-min N     ssdeep match: score at least N (instead of the budget)
+      --ml-db FILE.scml      static ML zero-day model bundle (reloaded on change / POST /ml/reload)
+      --ml-policy POLICY     report (default: in /scan JSON; alert_ml=1, ml=alert or policy=strict
+                             per request raises it), alert (also over clamd) or off
       --clamd-socket PATH    optional stateless clamd INSTREAM/FILDES Unix socket
       --clamd-tcp ADDR       optional stateless clamd INSTREAM TCP address
       --socket-mode OCTAL    Unix socket permissions (e.g. 0660)
@@ -390,6 +408,98 @@ fn run() -> Result<()> {
             eprint!("{}", scour::sim::build::summary(&compiled, &out));
             eprintln!("Similarity compile took {:.1}s; peak memory {}", t.elapsed().as_secs_f64(), memstats());
         }
+        "ml-compile" => {
+            let out = args.take("-o").context("missing -o OUT.scml")?;
+            let meta = args.take("--meta").unwrap_or_else(|| "scour-ml v1 (EMBER2024 Apache-2.0)".to_string());
+            let raw_specs = args.take_all("--model");
+            if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
+                bail!("unknown option {flag}");
+            }
+            let mut specs = Vec::new();
+            for s in raw_specs.iter().chain(args.0.iter()) {
+                specs.push(scour::ml::CompileSpec::parse(s)?);
+            }
+            let t = Instant::now();
+            let out_p = PathBuf::from(&out);
+            let bytes = scour::ml::compile_bundle(&specs, &meta, &out_p)?;
+            let loaded = scour::ml::MlBundle::load_file(&out_p)?;
+            eprintln!(
+                "Compiled {} -> {} ({:.1} KiB, blake3 {}) in {:.2}s",
+                loaded.summary(),
+                out,
+                bytes as f64 / 1024.0,
+                &scour::cvd::hex(&loaded.blake3)[..16],
+                t.elapsed().as_secs_f64()
+            );
+        }
+        "ml-score" => {
+            let dbp = args.take("--ml-db").or_else(|| args.take("--db"));
+            let json = args.has("--json");
+            let dump_features = args.has("--dump-features");
+            if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
+                bail!("unknown option {flag}");
+            }
+            if args.0.is_empty() {
+                bail!("ml-score requires one or more FILE arguments");
+            }
+            let bundle = if dump_features && dbp.is_none() {
+                None
+            } else {
+                let p = dbp.context("missing --ml-db FILE.scml")?;
+                Some(scour::ml::MlBundle::load_file(&PathBuf::from(p))?)
+            };
+            let mut any_malicious = false;
+            for path in &args.0 {
+                let data = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+                if dump_features {
+                    let feats = if scour::ml::pe::classify_pe(&data).is_some() {
+                        scour::ml::pe::extract_pe_features(&data).0
+                    } else {
+                        scour::ml::features::extract_generic(&data)
+                    };
+                    let mut line = String::with_capacity(feats.len() * 8);
+                    line.push('[');
+                    for (i, v) in feats.iter().enumerate() {
+                        if i > 0 { line.push(','); }
+                        use std::fmt::Write;
+                        let _ = write!(&mut line, "{v}");
+                    }
+                    line.push(']');
+                    println!("{line}");
+                    continue;
+                }
+                let b = bundle.as_ref().unwrap();
+                match scour::ml::evaluate_file(b, &data, None) {
+                    Some(rep) => {
+                        if rep.malicious { any_malicious = true; }
+                        if json {
+                            println!("{}", scour::ml::format_score_json(path, Some(&rep)));
+                        } else {
+                            let label = if rep.malicious { "MALICIOUS" } else if rep.suspicious { "SUSPICIOUS" } else { "CLEAN" };
+                            println!(
+                                "{path}: {label} {} score={:.4} (thr={:.2}/{:.2}, {} us) [{}]",
+                                rep.indicator,
+                                rep.score,
+                                rep.threshold_report,
+                                rep.threshold_alert,
+                                rep.elapsed_us,
+                                rep.signals_summary()
+                            );
+                        }
+                    }
+                    None => {
+                        if json {
+                            println!("{}", scour::ml::format_score_json(path, None));
+                        } else {
+                            println!("{path}: UNSUPPORTED");
+                        }
+                    }
+                }
+            }
+            if any_malicious {
+                std::process::exit(1);
+            }
+        }
         "url" => {
             let dbp = args.take("--db").context("missing --db FILE")?;
             let json = args.has("--json");
@@ -420,6 +530,8 @@ fn run() -> Result<()> {
                 ssdeep_min: args.take("--sim-ssdeep-min").map(|v| scour::sim::parse_ssdeep_min(&v)).transpose()?,
                 budget: args.take("--sim-budget").map(|v| scour::sim::parse_budget(&v)).transpose()?.unwrap_or(scour::sim::DEFAULT_BUDGET),
             };
+            let ml_db_path = args.take("--ml-db").map(PathBuf::from);
+            let ml_policy = args.take("--ml-policy").map(|v| scour::ml::parse_policy(&v)).transpose()?.unwrap_or_default();
             let show_hashes = args.has("--hashes");
             let explain_heur = args.has("--explain-heuristics");
             let file_heuristics = match args.take("--file-heuristics").map(|v| scour::heur::parse_policy(&v)).transpose()?.unwrap_or_default() {
@@ -445,6 +557,13 @@ fn run() -> Result<()> {
                 Some(p) if sim_opts.policy != scour::url::extract::Policy::Off => Some(scour::sim::db::SimDb::open(p)?),
                 _ => None,
             };
+            let ml_db = match &ml_db_path {
+                Some(p) if ml_policy != scour::url::extract::Policy::Off => Some(scour::ml::MlBundle::load_file(p)?),
+                _ => None,
+            };
+            if let Some(m) = &ml_db {
+                eprintln!("ML zero-day bundle: {} ({}, policy {})", m.summary(), m.metadata, ml_policy.name());
+            }
             if let Some(d) = &sim_db {
                 let (m, i, t, s) = d.counts();
                 eprintln!("Similarity database: {i} import hashes, {t} TLSH, {s} ssdeep from {m} samples; {}", sim_opts.thresholds(d).describe());
@@ -542,6 +661,12 @@ fn run() -> Result<()> {
                                 if let Some(r) = &sim_report {
                                     scour::sim::apply_alerts(r, &mut hits, allmatch);
                                 }
+                                let ml_report = ml_db
+                                    .as_ref()
+                                    .and_then(|b| scour::ml::evaluate_file(b, slice, None));
+                                if let Some(r) = &ml_report {
+                                    scour::ml::apply_alerts(r, ml_policy, &mut hits, allmatch);
+                                }
                                 if !hits.is_empty() {
                                     total_found.fetch_add(1, Ordering::Relaxed);
                                     for name in hits {
@@ -549,6 +674,18 @@ fn run() -> Result<()> {
                                     }
                                 } else if !quiet {
                                     lines.push(format!("{}: OK", p.display()));
+                                }
+                                if let Some(r) = &ml_report
+                                    && r.suspicious
+                                    && ml_policy == scour::url::extract::Policy::Report
+                                {
+                                    elines.push(format!(
+                                        "{}: {} SUSPICIOUS (score {:.4}, {})",
+                                        p.display(),
+                                        r.indicator,
+                                        r.score,
+                                        r.signals_summary()
+                                    ));
                                 }
                                 // In alert mode the names are detections (FOUND); report mode lists the links.
                                 let phishing = scanner.take_phishing();
@@ -675,6 +812,8 @@ fn run() -> Result<()> {
                 ssdeep_min: args.take("--sim-ssdeep-min").map(|v| scour::sim::parse_ssdeep_min(&v)).transpose()?.or(fcfg.sim_ssdeep_min),
                 budget: args.take("--sim-budget").map(|v| scour::sim::parse_budget(&v)).transpose()?.or(fcfg.sim_budget).unwrap_or(scour::sim::DEFAULT_BUDGET),
             };
+            let ml_db_path = args.take("--ml-db").map(PathBuf::from).or(fcfg.ml_db_path);
+            let ml_policy = args.take("--ml-policy").map(|v| scour::ml::parse_policy(&v)).transpose()?.or(fcfg.ml_policy).unwrap_or_default();
             let http = args.take("--http").or(fcfg.http_addr);
             let http_socket = args.take("--http-socket").map(PathBuf::from).or(fcfg.http_socket);
             let socket_mode = match args.take("--socket-mode") {
@@ -733,6 +872,8 @@ fn run() -> Result<()> {
                 url_heuristics,
                 sim_db_path,
                 sim,
+                ml_db_path,
+                ml_policy,
                 http,
                 http_socket,
                 socket_mode,
@@ -765,6 +906,7 @@ fn run() -> Result<()> {
                 let feeds_arg = args.take("--feeds");
                 let feeds_dir = args.take("--feeds-dir").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./feeds"));
                 let out_db = args.take("-o").map(PathBuf::from);
+                let ml_out = args.take("--ml-out").map(PathBuf::from);
                 let url_only = args.has("--url-only");
                 let url_db = args.take("--url-db").map(PathBuf::from);
                 let url_feeds = args.take("--url-feeds").map(list);
@@ -891,6 +1033,7 @@ fn run() -> Result<()> {
                     feeds,
                     feeds_dir,
                     out_db,
+                    ml_out,
                     clamav_dir,
                     clamav_mirror,
                     run_freshclam,
@@ -945,6 +1088,8 @@ fn run() -> Result<()> {
                 let listen_addr = args.take("--listen").unwrap_or_else(|| "127.0.0.1:8081".into());
                 let api_key = args.take("--api-key");
                 let db_path = args.take("--db").map(PathBuf::from);
+                let ml_db_path = args.take("--ml-db").map(PathBuf::from);
+                let ml_enabled = !args.has("--no-ml");
                 let scanner_url = args.take("--scanner-url");
                 let scanner_api_key = args.take("--scanner-api-key");
                 let watch_paths: Vec<PathBuf> = args.take_all("--watch").into_iter().map(PathBuf::from).collect();
@@ -968,6 +1113,8 @@ fn run() -> Result<()> {
                     scanner_url,
                     scanner_api_key,
                     db_path,
+                    ml_db_path,
+                    ml_enabled,
                     watch_paths,
                     excludes,
                     quarantine_dir,

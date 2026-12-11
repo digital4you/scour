@@ -115,6 +115,8 @@ pub struct ScanReport {
     pub phishing: Vec<crate::url::phish::Finding>,
     /// File heuristics result (see [`Limits::file_heuristics`]).
     pub heuristics: Option<crate::heur::Report>,
+    /// Static ML zero-day classification result (when an `.scml` model bundle is loaded).
+    pub ml: Option<crate::ml::MlReport>,
 }
 
 pub struct AttachmentFinding {
@@ -672,6 +674,7 @@ impl<'a> Scanner<'a> {
             similarity: None,
             phishing: std::mem::take(&mut self.phishing),
             heuristics: self.heur_report.take(),
+            ml: None,
         }
     }
 

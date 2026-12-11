@@ -1,0 +1,536 @@
+//! Fast, bit-faithful pure-Rust EMBER-v3 (`thrember`) format-agnostic feature extractor
+//! (dimensions `0..696`) plus exact `scikit-learn` MurmurHash3_x86_32 `FeatureHasher`.
+//!
+//! Layout:
+//! - `0..7`     : GeneralFileInfo (`size`, `entropy`, `is_pe`, `b0..b3`)
+//! - `7..263`   : ByteHistogram (normalized 256-bin byte frequency)
+//! - `263..519` : ByteEntropyHistogram (Saxe & Berlin 16x16 local byte-entropy map)
+//! - `519..696` : StringExtractor (`numstrings`, `avlength`, `printables`, `printabledist[96]`, `entropy`, `regex_counts[77]`)
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use regex::bytes::Regex;
+use std::sync::OnceLock;
+
+pub const GENERIC_DIM: usize = 696;
+pub const FULL_PE_DIM: usize = 2568;
+
+const ENT_WINDOW: usize = 2048;
+const ENT_STEP: usize = 1024;
+
+/// Exact `sklearn.utils.murmurhash3_32(key, seed=0, positive=False)` (MurmurHash3_x86_32).
+#[inline]
+pub fn murmurhash3_x86_32(data: &[u8], seed: u32) -> i32 {
+    const C1: u32 = 0xcc9e_2d51;
+    const C2: u32 = 0x1b87_3593;
+
+    let len = data.len();
+    let nblocks = len / 4;
+    let mut h1 = seed;
+
+    for i in 0..nblocks {
+        let off = i * 4;
+        let mut k1 = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+        k1 = k1.wrapping_mul(C1);
+        k1 = k1.rotate_left(15);
+        k1 = k1.wrapping_mul(C2);
+
+        h1 ^= k1;
+        h1 = h1.rotate_left(13);
+        h1 = h1.wrapping_mul(5).wrapping_add(0xe654_6b64);
+    }
+
+    let tail = &data[nblocks * 4..];
+    let mut k1 = 0u32;
+    match tail.len() {
+        3 => {
+            k1 ^= (tail[2] as u32) << 16;
+            k1 ^= (tail[1] as u32) << 8;
+            k1 ^= tail[0] as u32;
+            k1 = k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        2 => {
+            k1 ^= (tail[1] as u32) << 8;
+            k1 ^= tail[0] as u32;
+            k1 = k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        1 => {
+            k1 ^= tail[0] as u32;
+            k1 = k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        _ => {}
+    }
+
+    h1 ^= len as u32;
+    h1 ^= h1 >> 16;
+    h1 = h1.wrapping_mul(0x85eb_ca6b);
+    h1 ^= h1 >> 13;
+    h1 = h1.wrapping_mul(0xc2b2_ae35);
+    h1 ^= h1 >> 16;
+
+    h1 as i32
+}
+
+/// Exact `sklearn.feature_extraction.FeatureHasher` update into `out` (length `n_features`).
+#[inline]
+pub fn feature_hasher_add(out: &mut [f32], key: &[u8], value: f64, alternate_sign: bool) {
+    let h = murmurhash3_x86_32(key, 0);
+    // Match sklearn `_hashing_fast.pyx`:
+    //   if h == INT32_MIN: h = 2147483647 - (n_features - 1) ... (standard abs in u32)
+    let abs_h = if h == i32::MIN {
+        (2147483647u32).wrapping_sub((out.len() as u32).wrapping_sub(1)) as usize
+    } else {
+        h.unsigned_abs() as usize
+    };
+    let idx = abs_h % out.len();
+    let delta = if alternate_sign && h < 0 { -value } else { value };
+    out[idx] += delta as f32;
+}
+
+/// Compute Shannon entropy in bits matching `thrember`'s `GeneralFileInfo`.
+#[inline]
+pub fn shannon_entropy_bytes(data: &[u8]) -> f32 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    count_bytes_fast(data, &mut counts);
+    entropy_from_counts(&counts, data.len())
+}
+
+#[inline]
+fn count_bytes_fast(data: &[u8], counts: &mut [u32; 256]) {
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    let chunks = data.chunks_exact(4);
+    let rem = chunks.remainder();
+    for ch in chunks {
+        c0[ch[0] as usize] += 1;
+        c1[ch[1] as usize] += 1;
+        c0[ch[2] as usize] += 1;
+        c1[ch[3] as usize] += 1;
+    }
+    for &b in rem {
+        c0[b as usize] += 1;
+    }
+    for i in 0..256 {
+        counts[i] = c0[i] + c1[i];
+    }
+}
+
+#[inline]
+fn entropy_from_counts(counts: &[u32; 256], len: usize) -> f32 {
+    if len == 0 {
+        return 0.0;
+    }
+    let inv = 1.0f64 / (len as f64);
+    let mut h = 0.0f64;
+    for &c in counts {
+        if c > 0 {
+            let p = (c as f64) * inv;
+            h -= p * p.log2();
+        }
+    }
+    h as f32
+}
+
+/// Precomputed `-p * log2(p)` for `p = c / 2048.0` (`c in 0..=2048`) to avoid calling `log2` inside the hot sliding window loop.
+fn ent_lut() -> &'static [f32; ENT_WINDOW + 1] {
+    static LUT: OnceLock<[f32; ENT_WINDOW + 1]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; ENT_WINDOW + 1];
+        for c in 1..=ENT_WINDOW {
+            let p = (c as f32) / (ENT_WINDOW as f32);
+            t[c] = -p * p.log2();
+        }
+        t
+    })
+}
+
+/// Exact `ByteEntropyHistogram` (`window=2048`, `step=1024`, 16x16 = 256 bins).
+/// Uses non-overlapping 1024-byte half-block nibble histograms so every byte is read once.
+fn extract_byte_entropy(data: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), 256);
+    if data.is_empty() {
+        return;
+    }
+    let lut = ent_lut();
+    let mut hist = [0u64; 256];
+
+    let accumulate_block = |c: &[u32; 16], hist: &mut [u64; 256]| {
+        let mut h = 0.0f32;
+        for &cnt in c {
+            if cnt > 0 {
+                h += lut[cnt as usize];
+            }
+        }
+        // Match thrember: H = sum(-p * log2(p)) * 2; Hbin = int(H * 2); clamp to 15.
+        let mut hbin = ((h * 2.0) * 2.0) as usize;
+        if hbin >= 16 {
+            hbin = 15;
+        }
+        let base = hbin * 16;
+        for i in 0..16 {
+            hist[base + i] += c[i] as u64;
+        }
+    };
+
+    if data.len() < ENT_WINDOW {
+        let mut c = [0u32; 16];
+        for &b in data {
+            c[(b >> 4) as usize] += 1;
+        }
+        accumulate_block(&c, &mut hist);
+    } else {
+        let n_windows = (data.len() - ENT_WINDOW) / ENT_STEP + 1;
+        let mut prev = [0u32; 16];
+        for &b in &data[..ENT_STEP] {
+            prev[(b >> 4) as usize] += 1;
+        }
+        for w in 0..n_windows {
+            let start = (w + 1) * ENT_STEP;
+            let mut next = [0u32; 16];
+            for &b in &data[start..start + ENT_STEP] {
+                next[(b >> 4) as usize] += 1;
+            }
+            let mut combined = [0u32; 16];
+            for i in 0..16 {
+                combined[i] = prev[i] + next[i];
+            }
+            accumulate_block(&combined, &mut hist);
+            prev = next;
+        }
+    }
+
+    let total: u64 = hist.iter().sum();
+    if total > 0 {
+        let inv = 1.0f32 / (total as f32);
+        for i in 0..256 {
+            out[i] = (hist[i] as f32) * inv;
+        }
+    }
+}
+
+/// Precompiled matchers for `StringExtractor`'s 77 sorted regexes.
+struct StringMatchers {
+    /// Case-sensitive literal patterns -> target regex index in `0..77`.
+    cs_ac: AhoCorasick,
+    cs_ids: Vec<u8>,
+    /// Case-insensitive literal patterns -> target regex index in `0..77`.
+    ci_ac: AhoCorasick,
+    ci_ids: Vec<u8>,
+    /// Structured regexes guarded by cheap ASCII byte prefilters.
+    re_base64string: Regex,
+    re_btc_wallet: Regex,
+    re_mac_addr: Regex,
+    re_ipv4: Regex,
+    re_ipv6: Regex,
+    re_registry: Regex,
+    re_url: Regex,
+}
+
+fn string_matchers() -> &'static StringMatchers {
+    static M: OnceLock<StringMatchers> = OnceLock::new();
+    M.get_or_init(|| {
+        // Exact sorted indices 0..77 matching thrember_features.py StringExtractor._regexes!
+        const CS_PATS: &[(&str, u8)] = &[
+            ("/EmbeddedFile", 1),
+            ("/FlateDecode", 2),
+            ("/URI", 3),
+            ("/bin/", 4),
+            ("/dev/", 5),
+            ("/proc/", 6),
+            ("/tmp/", 7),
+            ("/usr/", 8),
+            ("Invoke-Command", 10),
+            ("Invoke-Expression", 11),
+            ("Start-process", 12),
+            ("crypt", 23),
+            ("!This program ", 30),
+        ];
+
+        const CI_PATS: &[(&str, u8)] = &[
+            // idx 0 (".click" with IGNORECASE) handled via "click" with start >= 1 check!
+            ("click", 0),
+            ("<script", 9),
+            ("base64", 13),
+            ("cache", 16),
+            ("certificate", 17),
+            ("clipboard", 18),
+            ("command", 19),
+            ("connect", 20),
+            ("cookie", 21),
+            ("create", 22),
+            ("debug", 24),
+            ("decode", 25),
+            ("delete", 26),
+            ("desktop", 27),
+            ("directory", 28),
+            ("disk", 29),
+            ("download", 31),
+            ("encode", 33),
+            ("enum", 34),
+            ("environment", 35),
+            ("exit", 36),
+            ("file", 37),
+            ("ftp:", 39),
+            ("GET /", 40),
+            ("hidden", 41),
+            ("hostname", 42),
+            ("html", 43),
+            ("HTTP/", 44),
+            ("http://", 45),
+            ("https://", 46),
+            ("install", 47),
+            ("internet", 48),
+            ("javascript", 51),
+            ("keyboard", 52),
+            ("memory", 54),
+            ("module", 55),
+            ("mutex", 56),
+            ("onclick", 57),
+            ("password", 58),
+            ("POST /", 59),
+            ("powershell", 60),
+            ("privilege", 61),
+            ("process", 62),
+            ("remote", 64),
+            ("resource", 65),
+            ("security", 66),
+            ("service", 67),
+            ("shell", 68),
+            ("snapshot", 69),
+            ("system", 70),
+            ("thread", 71),
+            ("token", 72),
+            ("User-Agent", 74),
+            ("wallet", 75),
+            ("window", 76),
+        ];
+
+        let cs_ac = AhoCorasickBuilder::new()
+            .match_kind(MatchKind::Standard)
+            .build(CS_PATS.iter().map(|p| p.0))
+            .expect("cs string ac");
+        let cs_ids = CS_PATS.iter().map(|p| p.1).collect();
+
+        let ci_ac = AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .build(CI_PATS.iter().map(|p| p.0))
+            .expect("ci string ac");
+        let ci_ids = CI_PATS.iter().map(|p| p.1).collect();
+
+        StringMatchers {
+            cs_ac,
+            cs_ids,
+            ci_ac,
+            ci_ids,
+            // Exact thrember regex patterns:
+            re_base64string: Regex::new(r"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/").unwrap(),
+            re_btc_wallet: Regex::new(r"[13][a-km-zA-HJ-NP-Z1-9]{25,34}").unwrap(),
+            re_mac_addr: Regex::new(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}(?:[0-9A-Fa-f]{2})\b").unwrap(),
+            re_ipv4: Regex::new(r"\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b").unwrap(),
+            re_ipv6: Regex::new(r"\b(?:[A-Fa-f0-9]{1,4}:){7}[A-Fa-f0-9]{1,4}\b|\b(?:[A-Fa-f0-9]{1,4}:){1,7}:\b|\b:[A-Fa-f0-9]{1,4}(?::[A-Fa-f0-9]{1,4}){1,6}\b").unwrap(),
+            re_registry: Regex::new(r"\b(?:KHEY_|KHLM|HKCU)").unwrap(),
+            re_url: Regex::new(r"\b(?:http|https|ftp)://[a-zA-Z0-9\-._~:?#\[\]@!$&'()*+,;=]+").unwrap(),
+        }
+    })
+}
+
+#[inline]
+fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Fast exact check for `\bC:/` (index 38).
+#[inline]
+fn has_win_file_path(s: &[u8]) -> bool {
+    if s.len() < 3 {
+        return false;
+    }
+    let mut off = 0;
+    while let Some(pos) = memchr::memmem::find(&s[off..], b"C:/") {
+        let idx = off + pos;
+        if idx == 0 || !is_ascii_word(s[idx - 1]) {
+            return true;
+        }
+        off = idx + 1;
+    }
+    false
+}
+
+/// Extract `StringExtractor` (177 floats at `out[0..177]`).
+fn extract_strings(data: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), 177);
+    let m = string_matchers();
+
+    let mut numstrings = 0u64;
+    let mut printables = 0u64;
+    let mut char_dist = [0u64; 96];
+    let mut regex_counts = [0u32; 77];
+
+    let mut i = 0usize;
+    let n = data.len();
+    while i < n {
+        // Skip non-printable bytes quickly.
+        let b = data[i];
+        if !(0x20..=0x7f).contains(&b) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < n && (0x20..=0x7f).contains(&data[i]) {
+            i += 1;
+        }
+        let len = i - start;
+        if len < 5 {
+            continue;
+        }
+        let s = &data[start..i];
+        numstrings += 1;
+        printables += len as u64;
+
+        // Track cheap character presence flags in the same pass as char_dist!
+        let mut has_colon = false;
+        let mut has_dash = false;
+        let mut dot_count = 0u32;
+        let mut has_slash = false;
+        let mut has_1_or_3 = false;
+        let mut has_c_upper = false;
+        let mut has_k_or_h = false;
+
+        for &ch in s {
+            char_dist[(ch - 0x20) as usize] += 1;
+            match ch {
+                b':' => has_colon = true,
+                b'-' => has_dash = true,
+                b'.' => dot_count += 1,
+                b'/' => has_slash = true,
+                b'1' | b'3' => has_1_or_3 = true,
+                b'C' => has_c_upper = true,
+                b'K' | b'H' => has_k_or_h = true,
+                _ => {}
+            }
+        }
+
+        // Single bitmask per string so each regex counts at most +1 per string (matches Python re.search).
+        let mut hit: u128 = 0;
+
+        // Case-sensitive literals (Aho-Corasick overlapping handles shared substrings like /dev/ + /tmp/)
+        for mat in m.cs_ac.find_overlapping_iter(s) {
+            let idx = m.cs_ids[mat.pattern().as_usize()];
+            hit |= 1u128 << idx;
+        }
+
+        // Case-insensitive literals
+        for mat in m.ci_ac.find_overlapping_iter(s) {
+            let idx = m.ci_ids[mat.pattern().as_usize()];
+            if idx == 0 {
+                // thrember pattern is `.click` (IGNORECASE): requires >= 1 char before `click`!
+                if mat.start() >= 1 {
+                    hit |= 1u128 << 0;
+                }
+            } else {
+                hit |= 1u128 << idx;
+            }
+        }
+
+        // Fast prefiltered structured regexes:
+        if len >= 64 && has_slash && memchr::memmem::find(s, b"ABCDEF").is_some() && m.re_base64string.is_match(s) {
+            hit |= 1u128 << 14;
+        }
+        if len >= 26 && has_1_or_3 && m.re_btc_wallet.is_match(s) {
+            hit |= 1u128 << 15;
+        }
+        if len >= 17 && (has_colon || has_dash) && m.re_mac_addr.is_match(s) {
+            // Note: thrember_features.py uses the exact same MAC regex for both email_addr (32) and mac_addr (53).
+            hit |= (1u128 << 32) | (1u128 << 53);
+        }
+        if has_c_upper && has_colon && has_slash && has_win_file_path(s) {
+            hit |= 1u128 << 38;
+        }
+        if len >= 7 && dot_count >= 3 && m.re_ipv4.is_match(s) {
+            hit |= 1u128 << 49;
+        }
+        if has_colon && m.re_ipv6.is_match(s) {
+            hit |= 1u128 << 50;
+        }
+        if has_k_or_h && m.re_registry.is_match(s) {
+            hit |= 1u128 << 63;
+        }
+        if has_colon && has_slash && memchr::memmem::find(s, b"://").is_some() && m.re_url.is_match(s) {
+            hit |= 1u128 << 73;
+        }
+
+        while hit != 0 {
+            let bit = hit.trailing_zeros() as usize;
+            regex_counts[bit] += 1;
+            hit &= hit - 1;
+        }
+    }
+
+    out[0] = numstrings as f32;
+    out[1] = if numstrings > 0 { (printables as f64 / numstrings as f64) as f32 } else { 0.0 };
+    out[2] = printables as f32;
+
+    if printables > 0 {
+        let div = printables as f32;
+        let mut h = 0.0f32;
+        for k in 0..96 {
+            let p = (char_dist[k] as f32) / div;
+            out[3 + k] = p;
+            if char_dist[k] > 0 {
+                h -= p * p.log2();
+            }
+        }
+        out[99] = h;
+    }
+
+    for k in 0..77 {
+        out[100 + k] = regex_counts[k] as f32;
+    }
+}
+
+/// Extract the 696 format-agnostic EMBER-v3 features into `out[0..696]`.
+/// `is_pe` should be `true` when the caller successfully parsed PE headers.
+pub fn extract_generic_into(data: &[u8], is_pe: bool, out: &mut [f32]) {
+    debug_assert!(out.len() >= GENERIC_DIM);
+    if data.is_empty() {
+        return;
+    }
+
+    // 1. GeneralFileInfo (0..7) + ByteHistogram (7..263) in one pass
+    let mut counts = [0u32; 256];
+    count_bytes_fast(data, &mut counts);
+    let entropy = entropy_from_counts(&counts, data.len());
+
+    out[0] = data.len() as f32;
+    out[1] = entropy;
+    out[2] = if is_pe { 1.0 } else { 0.0 };
+    out[3] = data[0] as f32;
+    out[4] = if data.len() >= 2 { data[1] as f32 } else { 0.0 };
+    out[5] = if data.len() >= 3 { data[2] as f32 } else { 0.0 };
+    out[6] = if data.len() >= 4 { data[3] as f32 } else { 0.0 };
+
+    let inv_len = 1.0f32 / (data.len() as f32);
+    for i in 0..256 {
+        out[7 + i] = (counts[i] as f32) * inv_len;
+    }
+
+    // 2. ByteEntropyHistogram (263..519)
+    extract_byte_entropy(data, &mut out[263..519]);
+
+    // 3. StringExtractor (519..696)
+    extract_strings(data, &mut out[519..696]);
+}
+
+/// Extract a 696-element generic vector (for ELF, PDF, APK, etc.).
+pub fn extract_generic(data: &[u8]) -> Vec<f32> {
+    let mut v = vec![0.0f32; GENERIC_DIM];
+    extract_generic_into(data, false, &mut v);
+    v
+}

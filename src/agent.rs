@@ -33,6 +33,8 @@ pub struct AgentConfig {
     pub scanner_url: Option<String>,
     pub scanner_api_key: Option<String>,
     pub db_path: Option<PathBuf>,
+    pub ml_db_path: Option<PathBuf>,
+    pub ml_enabled: bool,
     pub watch_paths: Vec<PathBuf>,
     pub excludes: Vec<String>,
     pub quarantine_dir: PathBuf,
@@ -65,12 +67,15 @@ pub struct ScanResult {
     pub detected_type: String,
     pub blake3: String,
     pub size: u64,
+    pub ml_model: Option<String>,
+    pub ml_score: Option<f32>,
 }
 
 struct RuntimeSettings {
     auto_quarantine: bool,
     policy_strict: bool,
     desktop_notifications: bool,
+    ml_enabled: bool,
     watch_paths: Vec<PathBuf>,
     excludes: Vec<String>,
     feeds: Vec<String>,
@@ -204,6 +209,16 @@ fn json_get_u64(body: &str, key: &str) -> Option<u64> {
     let pos = body.find(&pat)? + pat.len();
     let rest = body[pos..].trim_start().strip_prefix(':')?.trim_start();
     let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn json_get_f32(body: &str, key: &str) -> Option<f32> {
+    let pat = format!("\"{key}\"");
+    let pos = body.find(&pat)? + pat.len();
+    let rest = body[pos..].trim_start().strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(rest.len());
     rest[..end].parse().ok()
 }
 
@@ -790,10 +805,12 @@ fn scan_via_worker(st: &AgentState, path: &Path, strict: bool) -> Result<Option<
         _ => return Ok(None),
     };
     let size = data.len() as u64;
+    let ml_enabled = st.settings.read().unwrap().ml_enabled;
+    let ml_param = if ml_enabled { "ml=alert" } else { "ml=off" };
     let url = if strict {
-        format!("{}/scan?policy=strict", st.scanner_url.trim_end_matches('/'))
+        format!("{}/scan?policy=strict&{ml_param}", st.scanner_url.trim_end_matches('/'))
     } else {
-        format!("{}/scan", st.scanner_url.trim_end_matches('/'))
+        format!("{}/scan?{ml_param}", st.scanner_url.trim_end_matches('/'))
     };
     let mut req = st.http.post(&url).header("Content-Type", "application/octet-stream");
     if let Some(k) = &st.scanner_api_key {
@@ -810,11 +827,17 @@ fn scan_via_worker(st: &AgentState, path: &Path, strict: bool) -> Result<Option<
     let matches = json_get_str_array(&body, "matches").unwrap_or_default();
     let detected_type = json_get_str(&body, "detected_type").unwrap_or_else(|| "binary".into());
     let blake3 = json_get_str(&body, "blake3").unwrap_or_else(|| blake3::hash(&data).to_hex().to_string());
+    let (ml_model, ml_score) = if let Some(pos) = body.find("\"ml\":{") {
+        let sub = &body[pos..];
+        (json_get_str(sub, "model"), json_get_f32(sub, "score"))
+    } else {
+        (None, None)
+    };
     st.files_scanned.fetch_add(1, Ordering::Relaxed);
     if !clean {
         st.threats_detected.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(Some(ScanResult { clean, verdict, matches, detected_type, blake3, size }))
+    Ok(Some(ScanResult { clean, verdict, matches, detected_type, blake3, size, ml_model, ml_score }))
 }
 
 fn handle_detected_file(st: &AgentState, path: &Path, res: &ScanResult, do_quarantine: bool, source: &str) {
@@ -841,8 +864,12 @@ fn handle_detected_file(st: &AgentState, path: &Path, res: &ScanResult, do_quara
         .as_deref()
         .map(json_escape)
         .unwrap_or_else(|| "null".into());
+    let ml_fields = match (&res.ml_model, res.ml_score) {
+        (Some(m), Some(sc)) => format!(",\"ml_model\":{},\"ml_score\":{sc:.4}", json_escape(m)),
+        _ => String::new(),
+    };
     let ev = format!(
-        "{{\"type\":\"detection\",\"source\":{},\"path\":{},\"verdict\":{},\"matches\":{},\"detected_type\":{},\"blake3\":{},\"size\":{},\"quarantine_id\":{},\"timestamp\":{}}}",
+        "{{\"type\":\"detection\",\"source\":{},\"path\":{},\"verdict\":{},\"matches\":{},\"detected_type\":{},\"blake3\":{},\"size\":{},\"quarantine_id\":{}{},\"timestamp\":{}}}",
         json_escape(source),
         json_escape(&path.to_string_lossy()),
         json_escape(&res.verdict),
@@ -851,6 +878,7 @@ fn handle_detected_file(st: &AgentState, path: &Path, res: &ScanResult, do_quara
         json_escape(&res.blake3),
         res.size,
         qid_json,
+        ml_fields,
         now_unix()
     );
     st.hub.lock().unwrap().publish(ev);
@@ -865,6 +893,8 @@ struct WorkerHealth {
     rule_count: u64,
     hash_count: u64,
     db_bytes: u64,
+    ml_loaded: bool,
+    ml_models: Vec<String>,
 }
 
 fn check_worker_health(st: &AgentState) -> WorkerHealth {
@@ -872,6 +902,15 @@ fn check_worker_health(st: &AgentState) -> WorkerHealth {
     match st.http.get(&url).call() {
         Ok(mut r) if r.status().as_u16() == 200 => {
             let body = r.body_mut().read_to_string().unwrap_or_default();
+            let (ml_loaded, ml_models) = if let Some(pos) = body.find("\"ml_db\":{") {
+                let sub = &body[pos..];
+                (
+                    json_get_bool(sub, "loaded").unwrap_or(false),
+                    json_get_str_array(sub, "models").unwrap_or_default(),
+                )
+            } else {
+                (false, Vec::new())
+            };
             WorkerHealth {
                 healthy: true,
                 sandbox: json_get_str(&body, "sandbox").unwrap_or_else(|| "unknown".into()),
@@ -880,6 +919,8 @@ fn check_worker_health(st: &AgentState) -> WorkerHealth {
                 rule_count: json_get_u64(&body, "rule_count").unwrap_or(0),
                 hash_count: json_get_u64(&body, "hash_count").unwrap_or(0),
                 db_bytes: json_get_u64(&body, "db_bytes").unwrap_or(0),
+                ml_loaded,
+                ml_models,
             }
         }
         _ => WorkerHealth {
@@ -890,6 +931,8 @@ fn check_worker_health(st: &AgentState) -> WorkerHealth {
             rule_count: 0,
             hash_count: 0,
             db_bytes: 0,
+            ml_loaded: false,
+            ml_models: Vec::new(),
         },
     }
 }
@@ -902,7 +945,7 @@ impl Drop for WorkerGuard {
     }
 }
 
-fn spawn_local_worker(db: &Path, api_key: Option<&str>) -> Result<(WorkerGuard, String)> {
+fn spawn_local_worker(db: &Path, ml_db: Option<&Path>, api_key: Option<&str>) -> Result<(WorkerGuard, String)> {
     // Pick an ephemeral loopback port cleanly
     let probe = TcpListener::bind("127.0.0.1:0")?;
     let port = probe.local_addr()?.port();
@@ -915,6 +958,9 @@ fn spawn_local_worker(db: &Path, api_key: Option<&str>) -> Result<(WorkerGuard, 
         .args(["--http", &addr, "--sandbox", "auto"])
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    if let Some(mp) = ml_db {
+        cmd.arg("--ml-db").arg(mp).args(["--ml-policy", "report"]);
+    }
     if let Some(k) = api_key {
         cmd.args(["--api-key", k]);
     }
@@ -1124,6 +1170,7 @@ fn trigger_background_update(st: &Arc<AgentState>) -> bool {
             feeds,
             feeds_dir: st2.cfg.feeds_dir.clone(),
             out_db: st2.cfg.db_path.clone(),
+            ml_out: st2.cfg.ml_db_path.clone(),
             clamav_dir: st2.cfg.clamav_dir.clone(),
             clamav_mirror: None,
             run_freshclam: true,
@@ -1236,7 +1283,7 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let desktop_notifs = st.notify_capable && set.desktop_notifications;
             let json = format!(
-                "{{\"status\":\"ok\",\"version\":{},\"uptime_s\":{},\"scanner_url\":{},\"scanner_healthy\":{},\"sandbox\":{},\"db_version\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"watching\":{},\"auto_quarantine\":{},\"policy_strict\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"updating\":{},\"desktop_notifications\":{},\"feed_status\":{}}}",
+                "{{\"status\":\"ok\",\"version\":{},\"uptime_s\":{},\"scanner_url\":{},\"scanner_healthy\":{},\"sandbox\":{},\"db_version\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"watching\":{},\"auto_quarantine\":{},\"policy_strict\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"updating\":{},\"desktop_notifications\":{},\"ml_enabled\":{},\"ml_loaded\":{},\"ml_models\":{},\"feed_status\":{}}}",
                 json_escape(env!("CARGO_PKG_VERSION")),
                 st.started.elapsed().as_secs(),
                 json_escape(&st.scanner_url),
@@ -1255,6 +1302,9 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                 qcount,
                 st.updating.load(Ordering::Relaxed),
                 desktop_notifs,
+                set.ml_enabled,
+                wh.ml_loaded,
+                json_str_array(&wh.ml_models),
                 feed_status_to_json(&feeds_st),
             );
             send_http(&mut stream, 200, "OK", "application/json", &json);
@@ -1415,10 +1465,11 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             let set = st.settings.read().unwrap();
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let json = format!(
-                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
+                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"ml_enabled\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
                 set.auto_quarantine,
                 set.policy_strict,
                 set.desktop_notifications,
+                set.ml_enabled,
                 json_str_array(&wp),
                 json_str_array(&set.excludes),
                 json_str_array(&set.feeds)
@@ -1435,6 +1486,9 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             }
             if let Some(v) = json_get_bool(&body, "desktop_notifications") {
                 set.desktop_notifications = v;
+            }
+            if let Some(v) = json_get_bool(&body, "ml_enabled") {
+                set.ml_enabled = v;
             }
             if let Some(ex) = json_get_str_array(&body, "excludes") {
                 set.excludes = ex;
@@ -1472,10 +1526,11 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             }
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let json = format!(
-                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
+                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"ml_enabled\":{},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
                 set.auto_quarantine,
                 set.policy_strict,
                 set.desktop_notifications,
+                set.ml_enabled,
                 json_str_array(&wp),
                 json_str_array(&set.excludes),
                 json_str_array(&set.feeds)
@@ -1537,7 +1592,12 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
             crate::compile::write_empty_db(db)?;
             bootstrapped_empty_db = true;
         }
-        let (child, url) = spawn_local_worker(db, cfg.scanner_api_key.as_deref())?;
+        let resolved_ml = cfg.ml_db_path.clone().or_else(|| {
+            db.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("ml.scml"))
+        });
+        let (child, url) = spawn_local_worker(db, resolved_ml.as_deref(), cfg.scanner_api_key.as_deref())?;
         eprintln!("scour agent: spawned sandboxed worker at {url}");
         _child_worker = Some(child);
         url
@@ -1595,6 +1655,7 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         auto_quarantine: cfg.auto_quarantine,
         policy_strict: cfg.policy_strict,
         desktop_notifications: cfg.desktop_notifications,
+        ml_enabled: cfg.ml_enabled,
         watch_paths: active_watch_paths,
         excludes: cfg.excludes.clone(),
         feeds: cfg.feeds.clone(),

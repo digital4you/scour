@@ -381,7 +381,7 @@ fn test_cache_and_config() {
     use crate::engine::{ScanReport, ScanSignals};
     let cache = ResultCache::new(64);
     let h = ResultCache::hash_data(b"hello world");
-    let clean_rep = ScanReport { matches: Vec::new(), detected_type: "text", entropy: 2.8, signals: ScanSignals::default(), urls: None, similarity: None, phishing: Vec::new(), heuristics: None };
+    let clean_rep = ScanReport { matches: Vec::new(), detected_type: "text", entropy: 2.8, signals: ScanSignals::default(), urls: None, similarity: None, phishing: Vec::new(), heuristics: None, ml: None };
     assert!(cache.get(1, false, 11, h).is_none());
     cache.insert(1, false, 11, h, CachedResult::Report(clean_rep));
     assert!(matches!(cache.get(1, false, 11, h), Some(CachedResult::Report(ref r)) if r.matches.is_empty()));
@@ -913,6 +913,8 @@ fn test_quarantine_vault_roundtrip_and_feed_registry() {
         detected_type: "pe".into(),
         blake3: blake3::hash(payload).to_hex().to_string(),
         size: payload.len() as u64,
+        ml_model: None,
+        ml_score: None,
     };
     let entry = vault.quarantine_file(&sample, &res).unwrap();
     assert!(!sample.exists(), "original file should be removed after quarantine");
@@ -1296,6 +1298,7 @@ fn test_update_yara_forge_extended_and_sim_local() {
         feeds: Vec::new(),
         feeds_dir: feeds_dir.clone(),
         out_db: None,
+        ml_out: None,
         clamav_dir: None,
         clamav_mirror: None,
         run_freshclam: false,
@@ -1340,6 +1343,7 @@ fn test_update_yara_forge_extended_and_sim_local() {
         feeds: Vec::new(),
         feeds_dir: dir.join("feeds_keyless"),
         out_db: None,
+        ml_out: None,
         clamav_dir: None,
         clamav_mirror: None,
         run_freshclam: false,

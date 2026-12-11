@@ -74,6 +74,9 @@ pub struct Config {
     pub sim_db_path: Option<PathBuf>,
     /// Similarity matches (policy and thresholds) while a similarity database is loaded.
     pub sim: crate::sim::MatchOptions,
+    pub ml_db_path: Option<PathBuf>,
+    /// Static ML zero-day model policy (`off | report | alert`).
+    pub ml_policy: Policy,
     pub http: Option<String>,
     pub http_socket: Option<PathBuf>,
     pub socket_mode: Option<u32>,
@@ -113,6 +116,7 @@ pub(crate) struct Shared {
     pub db: RwLock<(u64, Arc<Db>, Option<Arc<Db>>)>,
     pub url_db: crate::url::UrlDbSlot,
     pub sim_db: crate::sim::SimDbSlot,
+    pub ml_db: crate::ml::MlDbSlot,
     pub cache: ResultCache,
     pub shutdown: AtomicBool,
     pub scans: AtomicU64,
@@ -501,12 +505,15 @@ pub fn tempfile(dir: &Path) -> Result<File> {
     bail!("could not create temp file")
 }
 
-pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, limits: &Limits, attachment_details: bool, url_policy: Policy, sim: crate::sim::MatchOptions) -> (ScanReport, String, Served, Vec<AttachmentFinding>) {
+pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, limits: &Limits, attachment_details: bool, url_policy: Policy, sim: crate::sim::MatchOptions, ml_policy: Policy) -> (ScanReport, String, Served, Vec<AttachmentFinding>) {
     let (db_gen, db, delta) = sh.db.read().unwrap().clone();
     let url_db = if url_policy == Policy::Off { None } else { sh.url_db.current() };
     let sim_db = if sim.policy == Policy::Off { None } else { sh.sim_db.current() };
-    // URL and similarity settings in one cache key (load ids stay far below 2^24).
-    let url_key = url_db.as_ref().map_or(0, |d| d.load_id << 2 | url_policy as u64) ^ sim_db.as_ref().map_or(0, |d| sim.key(d.load_id) << 26);
+    let ml_db = if ml_policy == Policy::Off { None } else { sh.ml_db.current() };
+    // URL, similarity, and ML settings in one cache key (load ids stay far below 2^20).
+    let url_key = url_db.as_ref().map_or(0, |d| d.load_id << 2 | url_policy as u64)
+        ^ sim_db.as_ref().map_or(0, |d| sim.key(d.load_id) << 26)
+        ^ ml_db.as_ref().map_or(0, |d| ((d.load_id & 0xfffff) << 42) | ((ml_policy as u64) << 62));
     // Numeric scan limits are immutable for the lifetime of this daemon/cache.
     let policy = limits.alert_encrypted as u16
         | (limits.alert_macros as u16) << 1 | (limits.alert_pdf_js as u16) << 2
@@ -553,6 +560,12 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
             crate::sim::apply_alerts(&r, &mut rep.matches, allmatch || detailed_mail);
             rep.similarity = Some(r);
         }
+        if let Some(m) = ml_db.as_deref() {
+            if let Some(ml_rep) = crate::ml::evaluate_file(&m.bundle, slice, None) {
+                crate::ml::apply_alerts(&ml_rep, ml_policy, &mut rep.matches, allmatch || detailed_mail);
+                rep.ml = Some(ml_rep);
+            }
+        }
         (rep, findings)
     }));
     let (rep, findings, panicked) = match scan_res {
@@ -573,6 +586,7 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
                 similarity: None,
                 phishing: Vec::new(),
                 heuristics: None,
+                ml: None,
             };
             (rep, Vec::new(), true)
         }
@@ -609,7 +623,8 @@ fn scan_data_impl(sh: &Shared, data: &Data, allmatch: bool) -> Vec<String> {
     if limits.file_heuristics != Policy::Alert {
         limits.file_heuristics = Policy::Off;
     }
-    scan_slice_with_limits(sh, data.as_slice(), allmatch, &limits, false, url_policy, sim).0.matches
+    let ml_policy = if sh.cfg.ml_policy == Policy::Alert { Policy::Alert } else { Policy::Off };
+    scan_slice_with_limits(sh, data.as_slice(), allmatch, &limits, false, url_policy, sim, ml_policy).0.matches
 }
 
 /// Read one clamd-compat command without read-ahead buffering so `FILDES` SCM_RIGHTS
@@ -782,6 +797,12 @@ fn reload_url_db(sh: &Shared, force: bool) {
         Ok(false) => {}
         Err(e) => log(&format!("similarity database reload failed, keeping the previous one: {e:#}")),
     }
+    let t = Instant::now();
+    match sh.ml_db.reload(force) {
+        Ok(true) => log(&format!("ML model bundle reloaded ({}) in {:?}", sh.ml_db.describe(), t.elapsed())),
+        Ok(false) => {}
+        Err(e) => log(&format!("ML model bundle reload failed, keeping the previous one: {e:#}")),
+    }
 }
 
 #[cfg(unix)]
@@ -822,6 +843,15 @@ pub fn serve(cfg: Config) -> Result<()> {
     let url_db = crate::url::UrlDbSlot::open(cfg.url_db_path.clone())?;
     // With the policy off the database is not even loaded.
     let sim_db = crate::sim::SimDbSlot::open(cfg.sim_db_path.clone().filter(|_| cfg.sim.policy != Policy::Off))?;
+    let ml_db = crate::ml::MlDbSlot::open_optional(cfg.ml_db_path.clone());
+    if let Some(p) = &cfg.ml_db_path {
+        log(&format!(
+            "ML zero-day model {} ({}, policy: {})",
+            p.display(),
+            ml_db.describe(),
+            cfg.ml_policy.name()
+        ));
+    }
     if let Some(p) = &cfg.sim_db_path {
         if cfg.sim.policy != Policy::Off {
             log(&format!("similarity database {} loaded ({})", p.display(), sim_db.describe(&cfg.sim)));
@@ -913,6 +943,12 @@ pub fn serve(cfg: Config) -> Result<()> {
         ro_paths.push(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")));
         ro_paths.push(p.as_path());
     }
+    if let Some(p) = &cfg.ml_db_path {
+        ro_paths.push(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")));
+        if p.exists() {
+            ro_paths.push(p.as_path());
+        }
+    }
     ro_paths.dedup();
     let rw_tmp: Vec<&Path> = vec![cfg.tmpdir.as_path()];
     let mut sock_dirs_owned: Vec<PathBuf> = Vec::new();
@@ -945,6 +981,7 @@ pub fn serve(cfg: Config) -> Result<()> {
         db: RwLock::new((1, db, None)),
         url_db,
         sim_db,
+        ml_db,
         cache,
         shutdown: AtomicBool::new(false),
         scans: AtomicU64::new(0),

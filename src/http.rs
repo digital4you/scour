@@ -399,8 +399,9 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
         let (v, d) = server::db_version(&db);
         let stats = db.signature_stats();
         let url_policy = if sh.cfg.url_db_path.is_some() { format!(",\"url_policy\":\"{}\",\"url_heuristics\":\"{}\"", sh.cfg.url_policy.name(), sh.cfg.url_heuristics.name()) } else { String::new() };
+        let ml_field = format!(",\"ml_db\":{},\"ml_policy\":\"{}\"", sh.ml_db.health_json(), sh.cfg.ml_policy.name());
         let body = format!(
-            "{{\"status\":\"ok\",\"engine\":\"scour\",\"version\":{},\"db_version\":{},\"db_date\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"url_db\":{}{},\"sandbox\":{},\"uptime_s\":{}}}",
+            "{{\"status\":\"ok\",\"engine\":\"scour\",\"version\":{},\"db_version\":{},\"db_date\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"url_db\":{}{}{},\"sandbox\":{},\"uptime_s\":{}}}",
             json_escape(env!("CARGO_PKG_VERSION")),
             json_escape(&v),
             json_escape(&d),
@@ -410,6 +411,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             stats.db_bytes,
             sh.url_db.health_json(),
             url_policy,
+            ml_field,
             json_escape(&sh.sandbox_status),
             sh.started.elapsed().as_secs()
         );
@@ -519,6 +521,16 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
                 send_json(&mut s, 500, "Internal Server Error", &body)?;
             }
         },
+        ("POST", "/ml/reload") => match sh.ml_db.reload(true) {
+            Ok(reloaded) => {
+                let body = format!("{{\"reloaded\":{reloaded},\"ml_db\":{}}}", sh.ml_db.health_json());
+                send_json(&mut s, 200, "OK", &body)?;
+            }
+            Err(e) => {
+                let body = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                send_json(&mut s, 500, "Internal Server Error", &body)?;
+            }
+        },
         ("POST", "/scan") => {
             let t0 = Instant::now();
             let allmatch = query_flag(query, "allmatch");
@@ -546,6 +558,18 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             if sim.policy == Policy::Report && (strict_policy || query_flag(query, "alert_sim")) {
                 sim.policy = Policy::Alert;
             }
+            let ml_policy = if query.split('&').any(|kv| kv == "ml=off") {
+                Policy::Off
+            } else if query.split('&').any(|kv| kv == "ml=alert") {
+                Policy::Alert
+            } else if query.split('&').any(|kv| kv == "ml=report") {
+                Policy::Report
+            } else {
+                match sh.cfg.ml_policy {
+                    Policy::Report if strict_policy || query_flag(query, "alert_ml") => Policy::Alert,
+                    p => p,
+                }
+            };
             let want_hashes = query_flag(query, "hashes");
 
             let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
@@ -601,7 +625,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             };
 
             let attachment_details = query_flag(query, "attachment_details");
-            let (mut rep, blake3_hex, served, findings) = server::scan_slice_with_limits(sh, payload, allmatch, &req_limits, attachment_details, url_policy, sim);
+            let (mut rep, blake3_hex, served, findings) = server::scan_slice_with_limits(sh, payload, allmatch, &req_limits, attachment_details, url_policy, sim, ml_policy);
             let cached = served == server::Served::Cache;
             let delta_field = if served == server::Served::Delta { ",\"delta_scan\":true" } else { "" };
 
@@ -641,6 +665,9 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             }
             if let Some(h) = &rep.heuristics {
                 urls_field.push_str(&format!(",\"heuristics\":{}", h.json()));
+            }
+            if let Some(m) = &rep.ml {
+                urls_field.push_str(&format!(",\"ml\":{}", m.json()));
             }
             if want_hashes {
                 urls_field.push_str(&format!(",\"hashes\":{}", crate::sim::Hashes::compute_with(payload, rep.similarity.as_ref()).json()));

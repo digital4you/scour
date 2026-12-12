@@ -123,9 +123,11 @@ def verify_parity(scour_bin: Path, scml_path: Path, models_dir: Path):
             logits.append(float(b.predict(vec, raw_score=True)[0]))
         py_prob = sigmoid(sum(logits) / len(logits))
 
+        rs_env = os.environ.copy()
+        rs_env["SCOUR_ML_EXACT"] = "1"
         rs_out = subprocess.run(
             [str(scour_bin), "ml-score", "--ml-db", str(scml_path), "--json", path],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=True, env=rs_env,
         ).stdout
         rs_prob = None
         for line in rs_out.splitlines():

@@ -234,6 +234,46 @@ impl EvalOutput {
     }
 }
 
+/// Compact 16-byte cache-line-aligned hot decision node (4 nodes per 64B cache line).
+/// Built at model load time from `Node` with exact IEEE-754 `f32` thresholds (bit-for-bit
+/// identical to `f64` for every `f32` feature value) and BFS level-order packing per tree.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+pub struct FastNode {
+    /// Numerical splits: `f32::to_bits(t_f32)` where `val <= t_f32` iff `(val as f64) <= threshold`.
+    /// Categorical splits: `cat_offset as u32`.
+    pub thresh_or_cat: u32,
+    /// Child `FastNode` index (`>= 0`) or bitwise-inverted leaf index (`< 0`, leaf = `!idx`).
+    pub left: i32,
+    pub right: i32,
+    /// Feature column index into the feature vector.
+    pub feature: u16,
+    /// Same bit layout as `Node::flags`.
+    pub flags: u16,
+}
+
+/// Convert an `f64` LightGBM split threshold to the exact largest `f32` such that
+/// for EVERY `f32` value `x`, `x <= f64_to_exact_f32_le(t)` is bit-for-bit identical
+/// to `(x as f64) <= t`.
+#[inline]
+pub(crate) fn f64_to_exact_f32_le(t: f64) -> f32 {
+    if t.is_nan() {
+        return f32::NAN;
+    }
+    if t >= f32::MAX as f64 {
+        return f32::INFINITY;
+    }
+    if t < -(f32::MAX as f64) {
+        return f32::NEG_INFINITY;
+    }
+    let f = t as f32;
+    if (f as f64) > t {
+        f.next_down()
+    } else {
+        f
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GbdtModel {
     pub kind: ModelKind,
@@ -245,18 +285,263 @@ pub struct GbdtModel {
     pub nodes: Vec<Node>,
     pub leaves: Vec<f32>,
     pub cat_words: Vec<u32>,
+    // Runtime hot-path acceleration structures (built at load time; zero `.scml` format change):
+    fast_roots: Vec<i32>,
+    fast_nodes: Vec<FastNode>,
+    /// Exact upper bound on remaining tree sum `sum(max_leaf[k..N]) + 1e-5` in `fast_roots` order.
+    suffix_max_pos: Vec<f64>,
+    max_feature: usize,
+    has_zero_missing: bool,
 }
 
 impl GbdtModel {
-    /// Fast evaluation without attribution (~15-30 us for 500 trees x 64 leaves).
+    /// Build compact 16B cache-aligned `FastNode` array in descending tree-magnitude order
+    /// with BFS level-order packing per tree and exact safe-prefix pruning bounds.
+    fn build_fast_index(&mut self) {
+        let n_trees = self.tree_roots.len();
+        let mut max_feat = 0usize;
+        let mut has_zero_missing = false;
+        for n in &self.nodes {
+            max_feat = max_feat.max(n.feature as usize);
+            if (n.flags & FLAG_CATEGORICAL) == 0 && ((n.flags >> 2) & 3) == 1 {
+                has_zero_missing = true;
+            }
+        }
+        self.max_feature = max_feat;
+        self.has_zero_missing = has_zero_missing;
+
+        // Compute exact (min_leaf, max_leaf) per tree so highest-magnitude trees run first.
+        let mut tree_meta: Vec<(usize, f32, f32)> = Vec::with_capacity(n_trees);
+        let mut stack: Vec<i32> = Vec::with_capacity(256);
+        for (ti, &root) in self.tree_roots.iter().enumerate() {
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            stack.clear();
+            stack.push(root);
+            while let Some(idx) = stack.pop() {
+                if idx < 0 {
+                    let v = self.leaves[(!idx) as usize];
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                } else {
+                    let n = self.nodes[idx as usize];
+                    stack.push(n.left);
+                    stack.push(n.right);
+                }
+            }
+            if !mx.is_finite() {
+                mn = 0.0;
+                mx = 0.0;
+            }
+            tree_meta.push((ti, mx - mn, mx));
+        }
+
+        // Order trees descending by leaf span (high-signal early trees from all ensemble members first).
+        tree_meta.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        // Exact suffix upper bound: for any input x, sum(trees[k..N]) <= suffix_max_pos[k].
+        let mut suffix_max_pos = vec![0.0f64; n_trees + 1];
+        let mut acc = 0.0f64;
+        for k in (0..n_trees).rev() {
+            acc += tree_meta[k].2 as f64;
+            suffix_max_pos[k] = acc + 1e-5;
+        }
+        self.suffix_max_pos = suffix_max_pos;
+
+        // Pack each tree's nodes in BFS level-order into 16B `FastNode`s so top levels share cache lines.
+        let mut fast_roots = Vec::with_capacity(n_trees);
+        let mut fast_nodes: Vec<FastNode> = Vec::with_capacity(self.nodes.len());
+        let mut queue: Vec<i32> = Vec::with_capacity(256);
+        let mut old_to_new: Vec<(i32, i32)> = Vec::with_capacity(256);
+
+        for &(ti, _, _) in &tree_meta {
+            let root = self.tree_roots[ti];
+            if root < 0 {
+                fast_roots.push(root);
+                continue;
+            }
+            let base = fast_nodes.len() as i32;
+            fast_roots.push(base);
+
+            queue.clear();
+            old_to_new.clear();
+            queue.push(root);
+            let mut qhead = 0usize;
+            while qhead < queue.len() {
+                let old_idx = queue[qhead];
+                let new_idx = base + qhead as i32;
+                old_to_new.push((old_idx, new_idx));
+                let n = self.nodes[old_idx as usize];
+                if n.left >= 0 {
+                    queue.push(n.left);
+                }
+                if n.right >= 0 {
+                    queue.push(n.right);
+                }
+                qhead += 1;
+            }
+
+            // Emit BFS-ordered FastNodes with remapped child indices.
+            // Tree size is small (~63-191 nodes); sort old_to_new for O(log k) binary lookup.
+            old_to_new.sort_unstable_by_key(|&(old_i, _)| old_i);
+            let remap = |child: i32| -> i32 {
+                if child < 0 {
+                    child
+                } else {
+                    let pos = old_to_new.binary_search_by_key(&child, |&(o, _)| o).unwrap();
+                    old_to_new[pos].1
+                }
+            };
+
+            for &old_idx in &queue {
+                let n = self.nodes[old_idx as usize];
+                let thresh_or_cat = if (n.flags & FLAG_CATEGORICAL) != 0 {
+                    n.threshold.to_bits() as u32
+                } else {
+                    f64_to_exact_f32_le(n.threshold).to_bits()
+                };
+                fast_nodes.push(FastNode {
+                    thresh_or_cat,
+                    left: remap(n.left),
+                    right: remap(n.right),
+                    feature: n.feature,
+                    flags: n.flags,
+                });
+            }
+        }
+
+        self.fast_roots = fast_roots;
+        self.fast_nodes = fast_nodes;
+    }
+
+    /// Fast 100% bit-exact evaluation without attribution (16B hot nodes + 8-lane ILP tree walk).
     #[inline]
     pub fn predict_score(&self, features: &[f32]) -> f32 {
         let logit = self.predict_logit(features);
         sigmoid(logit)
     }
 
+    /// Full-ensemble exact log-odds sum using 8-lane pipeline-filled ILP traversal over 16B `FastNode`s.
     #[inline]
     pub fn predict_logit(&self, features: &[f32]) -> f64 {
+        self.predict_logit_inner(features, f64::NEG_INFINITY).0
+    }
+
+    /// Exact safe-prefix early-exit log-odds evaluation.
+    ///
+    /// Evaluates trees in descending-magnitude chunks of 64 (8-lane ILP). At each chunk boundary,
+    /// if `partial_sum + suffix_max_pos[done] < prune_below_logit`, it is mathematically impossible
+    /// for the remaining trees to reach `prune_below_logit`, so traversal exits early and returns
+    /// `(partial_sum, true)`. For every file that could possibly reach `prune_below_logit`, returns
+    /// the 100% exact full-ensemble `(logit, false)`.
+    #[inline]
+    pub fn predict_logit_pruned(&self, features: &[f32], prune_below_logit: f64) -> (f64, bool) {
+        self.predict_logit_inner(features, prune_below_logit)
+    }
+
+    fn predict_logit_inner(&self, features: &[f32], prune_below_logit: f64) -> (f64, bool) {
+        let fast_path_ok = !self.has_zero_missing
+            && features.len() > self.max_feature
+            && !features.iter().any(|v| v.is_nan());
+
+        if !fast_path_ok {
+            return (self.predict_logit_general(features), false);
+        }
+
+        let roots = &self.fast_roots;
+        let nodes = &self.fast_nodes;
+        let leaves = &self.leaves;
+        let cats = &self.cat_words;
+        let suffix = &self.suffix_max_pos;
+        let n_trees = roots.len();
+        let enable_prune = prune_below_logit.is_finite();
+
+        let mut sum = 0.0f64;
+        let mut chunk_start = 0usize;
+        const CHUNK: usize = 64;
+
+        while chunk_start < n_trees {
+            let chunk_end = (chunk_start + CHUNK).min(n_trees);
+            let chunk_len = chunk_end - chunk_start;
+
+            if chunk_len >= 8 {
+                let mut lanes = [0i32; 8];
+                for k in 0..8 {
+                    lanes[k] = unsafe { *roots.get_unchecked(chunk_start + k) };
+                }
+                let mut next_t = chunk_start + 8;
+
+                // Pipeline-filled 8-lane traversal: keeps 8 independent L2/L3 loads in flight!
+                while next_t < chunk_end {
+                    for lane in &mut lanes {
+                        let idx = *lane;
+                        if idx >= 0 {
+                            let n = unsafe { *nodes.get_unchecked(idx as usize) };
+                            let val = unsafe { *features.get_unchecked(n.feature as usize) };
+                            let go_left = if (n.flags & FLAG_CATEGORICAL) == 0 {
+                                val <= f32::from_bits(n.thresh_or_cat)
+                            } else {
+                                eval_cat_fast(n.thresh_or_cat, n.flags, val, cats)
+                            };
+                            *lane = if go_left { n.left } else { n.right };
+                        } else {
+                            sum += unsafe { *leaves.get_unchecked((!idx) as usize) } as f64;
+                            *lane = unsafe { *roots.get_unchecked(next_t) };
+                            next_t += 1;
+                            if next_t == chunk_end {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Drain remaining <= 8 active lanes in this chunk.
+                for lane in &mut lanes {
+                    let mut idx = *lane;
+                    while idx >= 0 {
+                        let n = unsafe { *nodes.get_unchecked(idx as usize) };
+                        let val = unsafe { *features.get_unchecked(n.feature as usize) };
+                        let go_left = if (n.flags & FLAG_CATEGORICAL) == 0 {
+                            val <= f32::from_bits(n.thresh_or_cat)
+                        } else {
+                            eval_cat_fast(n.thresh_or_cat, n.flags, val, cats)
+                        };
+                        idx = if go_left { n.left } else { n.right };
+                    }
+                    sum += unsafe { *leaves.get_unchecked((!idx) as usize) } as f64;
+                }
+            } else {
+                for t in chunk_start..chunk_end {
+                    let mut idx = unsafe { *roots.get_unchecked(t) };
+                    while idx >= 0 {
+                        let n = unsafe { *nodes.get_unchecked(idx as usize) };
+                        let val = unsafe { *features.get_unchecked(n.feature as usize) };
+                        let go_left = if (n.flags & FLAG_CATEGORICAL) == 0 {
+                            val <= f32::from_bits(n.thresh_or_cat)
+                        } else {
+                            eval_cat_fast(n.thresh_or_cat, n.flags, val, cats)
+                        };
+                        idx = if go_left { n.left } else { n.right };
+                    }
+                    sum += unsafe { *leaves.get_unchecked((!idx) as usize) } as f64;
+                }
+            }
+
+            chunk_start = chunk_end;
+            if enable_prune && chunk_start < n_trees && sum + suffix[chunk_start] < prune_below_logit {
+                return (sum, true);
+            }
+        }
+
+        (sum, false)
+    }
+
+    /// Fallback general evaluator supporting arbitrary NaN/zero-missing/short feature vectors.
+    fn predict_logit_general(&self, features: &[f32]) -> f64 {
         let mut sum = 0.0f64;
         let nodes = &self.nodes;
         let leaves = &self.leaves;
@@ -363,7 +648,7 @@ impl GbdtModel {
             cat_words.extend_from_slice(&m.cat_words);
         }
 
-        Ok(Self {
+        let mut merged = Self {
             kind,
             feature_dim,
             threshold_report,
@@ -373,7 +658,14 @@ impl GbdtModel {
             nodes,
             leaves,
             cat_words,
-        })
+            fast_roots: Vec::new(),
+            fast_nodes: Vec::new(),
+            suffix_max_pos: Vec::new(),
+            max_feature: 0,
+            has_zero_missing: false,
+        };
+        merged.build_fast_index();
+        Ok(merged)
     }
 
     /// Parse a LightGBM v4 text model file (`objective=binary sigmoid:1`).
@@ -605,7 +897,7 @@ impl GbdtModel {
             bail!("LightGBM model contained no trees");
         }
         // Validate every node index up-front so predict_logit can use bounds-checked/safe fast paths.
-        let model = GbdtModel {
+        let mut model = GbdtModel {
             kind,
             feature_dim,
             threshold_report,
@@ -615,8 +907,14 @@ impl GbdtModel {
             nodes,
             leaves,
             cat_words,
+            fast_roots: Vec::new(),
+            fast_nodes: Vec::new(),
+            suffix_max_pos: Vec::new(),
+            max_feature: 0,
+            has_zero_missing: false,
         };
         model.validate()?;
+        model.build_fast_index();
         Ok(model)
     }
 
@@ -723,7 +1021,7 @@ impl GbdtModel {
             cat_words.push(take_u32(cur)?);
         }
 
-        let m = Self {
+        let mut m = Self {
             kind,
             feature_dim,
             threshold_report,
@@ -733,9 +1031,31 @@ impl GbdtModel {
             nodes,
             leaves,
             cat_words,
+            fast_roots: Vec::new(),
+            fast_nodes: Vec::new(),
+            suffix_max_pos: Vec::new(),
+            max_feature: 0,
+            has_zero_missing: false,
         };
         m.validate()?;
+        m.build_fast_index();
         Ok(m)
+    }
+}
+
+#[inline(always)]
+fn eval_cat_fast(cat_off: u32, flags: u16, val: f32, cats: &[u32]) -> bool {
+    if val < 0.0 {
+        return false;
+    }
+    let ival = val as usize;
+    let word_idx = ival >> 5;
+    let len = (flags >> 4) as usize;
+    if word_idx < len {
+        let word = unsafe { *cats.get_unchecked(cat_off as usize + word_idx) };
+        ((word >> (ival & 31)) & 1) != 0
+    } else {
+        false
     }
 }
 

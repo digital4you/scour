@@ -7,9 +7,46 @@
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use std::sync::OnceLock;
 
-pub const SCRIPT_DIM: usize = 96;
+pub const SCRIPT_V1_DIM: usize = 96;
+pub const SCRIPT_V2_DIM: usize = 128;
+pub const SCRIPT_DIM: usize = SCRIPT_V2_DIM;
 /// Maximum script prefix analyzed (256 KiB covers virtually all scripts & droppers without DoS).
 const MAX_SCRIPT_BYTES: usize = 256 << 10;
+
+/// 20 additional v2 supply-chain, AMSI bypass, webhook exfil & recon indicators (indices 96..116).
+const SCRIPT_V2_EXTRA_INDICATORS: [&str; 20] = [
+    "preinstall",
+    "postinstall",
+    "cmdclass",
+    "discord.com/api/webhooks",
+    "api.telegram.org/bot",
+    "os.environ",
+    "process.env",
+    "amsiinitfailed",
+    "reflection.assembly",
+    "memorystream",
+    "gzipstream",
+    "createthread",
+    "net.webclient",
+    "-executionpolicy bypass",
+    "-windowstyle hidden",
+    "whoami",
+    "uname -a",
+    "/etc/passwd",
+    "base64_decode",
+    "system(",
+];
+
+fn extra_v2_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .build(SCRIPT_V2_EXTRA_INDICATORS)
+            .expect("script v2 extra AC")
+    })
+}
 
 /// 64 curated behavioral script indicators matched in a single case-insensitive Aho-Corasick pass.
 const SCRIPT_INDICATORS: [&str; 64] = [
@@ -166,9 +203,16 @@ pub fn looks_like_script(data: &[u8]) -> bool {
     MARKERS.iter().any(|m| memchr::memmem::find(&lower, m).is_some())
 }
 
-/// Extract the 96-dimensional script ML feature vector.
+/// Extract a 128-dimensional Scour-Script v2 feature vector.
 pub fn extract_script_features(raw: &[u8]) -> Vec<f32> {
-    let mut out = vec![0.0f32; SCRIPT_DIM];
+    extract_script_features_dim(raw, SCRIPT_V2_DIM)
+}
+
+/// Extract script features matching either v1 (`96` dims) or v2 (`128` dims).
+pub fn extract_script_features_dim(raw: &[u8], dim: usize) -> Vec<f32> {
+    let want_v2 = dim >= SCRIPT_V2_DIM;
+    let out_len = if want_v2 { SCRIPT_V2_DIM } else { SCRIPT_V1_DIM };
+    let mut out = vec![0.0f32; out_len];
     if raw.is_empty() {
         return out;
     }
@@ -354,6 +398,46 @@ pub fn extract_script_features(raw: &[u8]) -> Vec<f32> {
     out[93] = if is_python { 1.0 } else { 0.0 };
     out[94] = if is_js { 1.0 } else { 0.0 };
     out[95] = if is_ps { 1.0 } else { 0.0 };
+
+    if want_v2 {
+        // 96..116: 20 v2 supply-chain, webhook, AMSI & recon indicators
+        let mut ex_counts = [0u32; 20];
+        for mat in extra_v2_ac().find_overlapping_iter(data) {
+            ex_counts[mat.pattern().as_usize()] += 1;
+        }
+        for i in 0..20 {
+            out[96 + i] = ex_counts[i] as f32;
+        }
+
+        // 116..128: 12 v2 interaction, obfuscation & language-context features
+        let total_v1_ind: f32 = ind_counts.iter().map(|&c| c as f32).sum();
+        let total_v2_ind: f32 = ex_counts.iter().map(|&c| c as f32).sum();
+        let distinct_ind = ind_counts.iter().filter(|&&c| c > 0).count()
+            + ex_counts.iter().filter(|&&c| c > 0).count();
+        let net_ind: f32 = ind_counts[0..19].iter().map(|&c| c as f32).sum();
+        let exec_ind: f32 = ind_counts[19..40].iter().map(|&c| c as f32).sum();
+        let cred_pers_ind: f32 = ind_counts[40..59].iter().map(|&c| c as f32).sum();
+
+        let is_php = count_ci(data, b"<?php") > 0 || count_ci(data, b"$_post") > 0 || count_ci(data, b"$_get") > 0;
+        let is_pkg_json = count_ci(data, b"\"scripts\"") > 0 && count_ci(data, b"\"name\"") > 0;
+        let non_ascii = data.iter().filter(|&&b| b >= 0x80).count() as f32 / n;
+        let upper_ratio = data.iter().filter(|b| b.is_ascii_uppercase()).count() as f32 / n;
+        let alpha_count = data.iter().filter(|b| b.is_ascii_alphabetic()).count().max(1) as f32;
+        let upper_of_alpha = data.iter().filter(|b| b.is_ascii_uppercase()).count() as f32 / alpha_count;
+
+        out[116] = (raw.len() as f32 + 1.0).ln();
+        out[117] = (total_v1_ind + total_v2_ind + 1.0).ln();
+        out[118] = distinct_ind as f32;
+        out[119] = (net_ind + 1.0).ln() * (exec_ind + 1.0).ln();
+        out[120] = (cred_pers_ind + 1.0).ln();
+        out[121] = (total_v1_ind + total_v2_ind) / (n_lines as f32);
+        out[122] = non_ascii;
+        out[123] = upper_ratio;
+        out[124] = upper_of_alpha;
+        out[125] = if is_php { 1.0 } else { 0.0 };
+        out[126] = if is_pkg_json { 1.0 } else { 0.0 };
+        out[127] = (max_tok as f32 + 1.0).ln() * (ent as f32);
+    }
 
     out
 }

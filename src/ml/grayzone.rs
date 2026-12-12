@@ -101,7 +101,14 @@ pub fn analyze_grayzone(data: &[u8]) -> GrayZoneResult {
         res.signals.push("extreme_4gram_surprise");
     }
 
+    // 4. Deep ELF32/ELF64 structural anomaly check (RWX PT_LOAD, stripped sections, UPX, overlay)
+    if sample.starts_with(b"\x7fELF") {
+        let es = super::elf_struct::analyze_elf_structure(data);
+        res.score_delta += es.score_delta;
+        res.signals.extend(es.signals);
+    }
+
     // Cap total Stage-2 boost so Stage-2 refines gray-zone decisions without dominating Stage-1
-    res.score_delta = res.score_delta.clamp(-0.05, 0.22);
+    res.score_delta = res.score_delta.clamp(-0.05, 0.24);
     res
 }

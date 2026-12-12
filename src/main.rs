@@ -192,7 +192,7 @@ USAGE:
       With --url-db, also download URL blocklist feeds (each at most as often as its
       provider allows) and compile them into a URL database.
       --list-feeds           list available signature and URL feeds & licenses
-      --feeds LIST           comma-separated feeds (default: clamav,eset,yara-forge)
+      --feeds LIST           comma-separated feeds (default: clamav,eset,yara-forge,scour-ml)
       --feeds-dir DIR        directory to cache downloaded feeds (default: ./feeds)
       -o FILE.scdb           compile downloaded feeds into this .scdb database
       --clamav-dir DIR       existing ClamAV database directory (e.g. /var/lib/clamav)
@@ -436,7 +436,7 @@ fn run() -> Result<()> {
         }
         "ml-compile" => {
             let out = args.take("-o").context("missing -o OUT.scml")?;
-            let meta = args.take("--meta").unwrap_or_else(|| "scour-ml v1 (EMBER2024 Apache-2.0)".to_string());
+            let meta = args.take("--meta").unwrap_or_else(|| "scour-ml v2 (Apache-2.0)".to_string());
             let raw_specs = args.take_all("--model");
             if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
                 bail!("unknown option {flag}");
@@ -462,6 +462,7 @@ fn run() -> Result<()> {
             let dbp = args.take("--ml-db").or_else(|| args.take("--db"));
             let json = args.has("--json");
             let dump_features = args.has("--dump-features");
+            let v2_features = args.has("--v2");
             if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
                 bail!("unknown option {flag}");
             }
@@ -477,9 +478,20 @@ fn run() -> Result<()> {
                 let data = std::fs::read(path).with_context(|| format!("reading {path}"))?;
                 if dump_features {
                     let feats = if scour::ml::pe::classify_pe(&data).is_some() {
-                        scour::ml::pe::extract_pe_features(&data).0
+                        let mut f = scour::ml::pe::extract_pe_features(&data).0;
+                        if v2_features {
+                            scour::ml::features::append_v2_pe_derived(&mut f);
+                        }
+                        f
                     } else if scour::ml::script_feat::looks_like_script(&data) {
-                        scour::ml::script_feat::extract_script_features(&data)
+                        let dim = if v2_features {
+                            scour::ml::script_feat::SCRIPT_V2_DIM
+                        } else {
+                            scour::ml::script_feat::SCRIPT_V1_DIM
+                        };
+                        scour::ml::script_feat::extract_script_features_dim(&data, dim)
+                    } else if v2_features {
+                        scour::ml::features::extract_generic_v2(&data)
                     } else {
                         scour::ml::features::extract_generic(&data)
                     };

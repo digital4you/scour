@@ -7,6 +7,7 @@
 //! Saabas feature-group explainability.
 
 pub mod authenticode;
+pub mod elf_struct;
 pub mod features;
 pub mod fusion;
 pub mod gbdt;
@@ -24,8 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
 
-/// Built-in 7th specialist: 80-tree pure-Rust Script & Supply-Chain LightGBM model (30.6 KiB,
-/// Apache-2.0, trained on real malicious/benign PowerShell, Bash, Python, JS, PHP, reverse shells).
+/// Built-in 7th specialist: 279-tree pure-Rust Scour-Script v2 bagged GBDT+ExtraTrees model
+/// (139.6 KiB, 128-dim, Apache-2.0, trained on 16,102 real PowerShell, Bash, Python, JS, PHP,
+/// reverse-shell & supply-chain scripts; ROC-AUC 0.9987, 0/585 Ubuntu `/usr/bin` FP).
 static EMBEDDED_SCRIPT_SCML: &[u8] = include_bytes!("script_model.scml");
 
 /// Lazily parsed embedded Script specialist bundle (available offline even without `ml.scml`).
@@ -49,7 +51,7 @@ pub fn evaluate_embedded_script(data: &[u8]) -> Option<MlReport> {
     }
     let model = embedded_script_model()?;
     let t0 = Instant::now();
-    let feats = script_feat::extract_script_features(data);
+    let feats = script_feat::extract_script_features_dim(data, model.feature_dim as usize);
     Some(build_report(model, &feats, data, t0))
 }
 
@@ -305,7 +307,10 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
                 .get(sub_kind)
                 .or_else(|| bundle.get(ModelKind::PeFallback))
                 .or_else(|| bundle.get(ModelKind::AllFallback))?;
-            let (feats, _) = pe::extract_pe_features(data);
+            let (mut feats, _) = pe::extract_pe_features(data);
+            if model.feature_dim as usize >= features::FULL_PE_V2_DIM {
+                features::append_v2_pe_derived(&mut feats);
+            }
             return Some(build_report(model, &feats, data, t0));
         }
 
@@ -315,7 +320,11 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
             let model = bundle
                 .get(ModelKind::Elf)
                 .or_else(|| bundle.get(ModelKind::AllFallback))?;
-            let feats = features::extract_generic(data);
+            let feats = if model.feature_dim as usize >= features::GENERIC_V2_DIM {
+                features::extract_generic_v2(data)
+            } else {
+                features::extract_generic(data)
+            };
             return Some(build_report(model, &feats, data, t0));
         }
 
@@ -326,7 +335,11 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
             let model = bundle
                 .get(ModelKind::Pdf)
                 .or_else(|| bundle.get(ModelKind::AllFallback))?;
-            let feats = features::extract_generic(data);
+            let feats = if model.feature_dim as usize >= features::GENERIC_V2_DIM {
+                features::extract_generic_v2(data)
+            } else {
+                features::extract_generic(data)
+            };
             return Some(build_report(model, &feats, data, t0));
         }
 
@@ -335,7 +348,11 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
             let model = bundle
                 .get(ModelKind::Apk)
                 .or_else(|| bundle.get(ModelKind::AllFallback))?;
-            let feats = features::extract_generic(data);
+            let feats = if model.feature_dim as usize >= features::GENERIC_V2_DIM {
+                features::extract_generic_v2(data)
+            } else {
+                features::extract_generic(data)
+            };
             return Some(build_report(model, &feats, data, t0));
         }
     }
@@ -348,7 +365,7 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
             None => embedded_script_model(),
         };
         if let Some(model) = model {
-            let feats = script_feat::extract_script_features(data);
+            let feats = script_feat::extract_script_features_dim(data, model.feature_dim as usize);
             return Some(build_report(model, &feats, data, t0));
         }
     }
@@ -437,41 +454,57 @@ impl CompileSpec {
 
 pub fn default_report_threshold(kind: ModelKind) -> f32 {
     match kind {
-        ModelKind::Win32 | ModelKind::Win64 | ModelKind::DotNet | ModelKind::PeFallback => 0.65,
-        ModelKind::Elf => 0.70,
-        ModelKind::Pdf => 0.75,
-        ModelKind::Apk => 0.75,
-        ModelKind::Script => 0.70,
-        ModelKind::AllFallback => 0.80,
+        ModelKind::Win32 => 0.77,
+        ModelKind::Win64 => 0.85,
+        ModelKind::DotNet => 0.90,
+        ModelKind::Elf => 0.90,
+        ModelKind::Pdf => 0.55,
+        ModelKind::Apk => 0.90,
+        ModelKind::Script => 0.81,
+        ModelKind::PeFallback => 0.75,
+        ModelKind::AllFallback => 0.85,
     }
 }
 
 pub fn default_alert_threshold(kind: ModelKind) -> f32 {
     match kind {
-        ModelKind::Win32 => 0.93,
-        ModelKind::Win64 => 0.93,
-        ModelKind::DotNet => 0.92,
-        ModelKind::Elf => 0.96,
-        ModelKind::Pdf => 0.97,
-        ModelKind::Apk => 0.96,
-        ModelKind::Script => 0.94,
-        ModelKind::PeFallback => 0.93,
-        ModelKind::AllFallback => 0.98,
+        ModelKind::Win32 => 0.943,
+        ModelKind::Win64 => 0.990,
+        ModelKind::DotNet => 0.995,
+        ModelKind::Elf => 0.995,
+        ModelKind::Pdf => 0.900,
+        ModelKind::Apk => 0.990,
+        ModelKind::Script => 0.920,
+        ModelKind::PeFallback => 0.950,
+        ModelKind::AllFallback => 0.985,
     }
 }
 
 /// Compile one or more LightGBM `.model` text files into a compact, BLAKE3-verified `.scml` bundle.
+/// Supports `+`-separated component paths per specialist (e.g. `elf=a.model+b.model`) to merge
+/// diverse bagged GBDT + ExtraTrees ensembles into one zero-overhead specialist.
 pub fn compile_bundle(specs: &[CompileSpec], metadata: &str, out_path: &Path) -> Result<usize> {
     if specs.is_empty() {
         bail!("ml-compile requires at least one --model KIND=FILE.model");
     }
     let mut models = Vec::with_capacity(specs.len());
     for sp in specs {
-        let text = std::fs::read_to_string(&sp.path)
-            .with_context(|| format!("reading LightGBM model {}", sp.path.display()))?;
-        let m = GbdtModel::from_lgbm_text(&text, sp.kind, sp.threshold_report, sp.threshold_alert)
-            .with_context(|| format!("parsing LightGBM model {}", sp.path.display()))?;
-        models.push(m);
+        let raw_str = sp.path.to_string_lossy();
+        let parts: Vec<&str> = if !sp.path.exists() && raw_str.contains('+') {
+            raw_str.split('+').filter(|s| !s.is_empty()).collect()
+        } else {
+            vec![raw_str.as_ref()]
+        };
+        let mut comps = Vec::with_capacity(parts.len());
+        for p_str in parts {
+            let p = Path::new(p_str);
+            let text = std::fs::read_to_string(p)
+                .with_context(|| format!("reading LightGBM model {}", p.display()))?;
+            let m = GbdtModel::from_lgbm_text(&text, sp.kind, sp.threshold_report, sp.threshold_alert)
+                .with_context(|| format!("parsing LightGBM model {}", p.display()))?;
+            comps.push(m);
+        }
+        models.push(GbdtModel::merge_average(comps)?);
     }
     let bundle = MlBundle::new(metadata, models);
     bundle.write_file(out_path)
@@ -613,5 +646,34 @@ end of trees
         let benign_py = b"#!/usr/bin/env python3\nimport json\ndef format_greeting(name: str) -> str:\n    return json.dumps({'hello': name})\nif __name__ == '__main__':\n    print(format_greeting('world'))\n";
         let rep_clean = evaluate_embedded_script(benign_py).expect("benign python scored");
         assert!(!rep_clean.malicious, "false positive on benign script: score={}", rep_clean.score);
+    }
+
+    #[test]
+    fn v2_derived_features_and_ensemble_merge_preserve_saabas() {
+        let mut elf = vec![0x90u8; 4096];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        let f_v2 = features::extract_generic_v2(&elf);
+        assert_eq!(f_v2.len(), features::GENERIC_V2_DIM);
+        assert!(f_v2[696] > 8.0); // ln(4097)
+
+        let m1 = GbdtModel::from_lgbm_text(
+            "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=727\nobjective=binary sigmoid:1\n\nTree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=696\nthreshold=5.0\ndecision_type=2\nleft_child=-1\nright_child=-2\nleaf_value=-2.0 4.0\nleaf_count=50 50\nshrinkage=1\nend of trees\n",
+            ModelKind::Elf,
+            0.70,
+            0.95,
+        ).unwrap();
+        let m2 = GbdtModel::from_lgbm_text(
+            "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=727\nobjective=binary sigmoid:1\n\nTree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=696\nthreshold=5.0\ndecision_type=2\nleft_child=-1\nright_child=-2\nleaf_value=-1.0 2.0\nleaf_count=50 50\nshrinkage=1\nend of trees\n",
+            ModelKind::Elf,
+            0.70,
+            0.95,
+        ).unwrap();
+        let merged = GbdtModel::merge_average(vec![m1, m2]).unwrap();
+        let ev = merged.evaluate_explained(&f_v2);
+        // Average of 4.0 and 2.0 == 3.0
+        assert!((ev.logit - 3.0).abs() < 1e-5, "got logit {}", ev.logit);
+        let saabas_sum: f32 = ev.group_contribs.iter().sum::<f32>() + merged.base_logit;
+        assert!((saabas_sum as f64 - ev.logit).abs() < 1e-4);
+        assert!(ev.group_contribs[FeatureGroup::DerivedStats as usize] > 0.0);
     }
 }

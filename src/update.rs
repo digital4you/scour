@@ -88,11 +88,18 @@ pub const FEEDS: &[FeedDef] = &[
         default_enabled: false,
     },
     FeedDef {
-        id: "ember-ml",
-        name: "EMBER2024 Static ML Models",
+        id: "scour-ml",
+        name: "Scour-ML v2 Static ML Suite",
         license: "Apache-2.0",
-        description: "6-specialist zero-day static ML GBDT models (Win32, Win64, .NET, ELF, PDF, APK)",
+        description: "Scour-trained 7-specialist zero-day static ML GBDT bundle (Win32, Win64, .NET, ELF, PDF, APK, Script)",
         default_enabled: true,
+    },
+    FeedDef {
+        id: "ember-ml",
+        name: "EMBER2024 Static ML v1 (Legacy)",
+        license: "Apache-2.0",
+        description: "Legacy upstream EMBER2024 6-specialist models from HuggingFace (superseded by scour-ml)",
+        default_enabled: false,
     },
 ];
 
@@ -1304,6 +1311,74 @@ fn update_clamav(
     ))
 }
 
+/// Pinned Scour-ML v2.0.0 7-specialist Apache-2.0 `.scml` bundle hosted on `digital4you/scour`.
+const SCOUR_ML_V2_URL: &str =
+    "https://github.com/digital4you/scour/releases/download/ml-v2.0.0/scour-ml-v2.scml";
+const SCOUR_ML_V2_FNAME: &str = "scour-ml-v2.scml";
+const SCOUR_ML_V2_SHA256: &str =
+    "1bacd640c0a40d371411ec2d3771c7a5648c9b4f5dbc49884606f225d5ebe897";
+
+fn update_scour_ml(agent: &ureq::Agent, dir: &Path, ml_out: &Path) -> Result<(FeedResult, bool)> {
+    std::fs::create_dir_all(dir)?;
+    if let Some(parent) = ml_out.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let cached_path = dir.join(SCOUR_ML_V2_FNAME);
+    let out_valid = std::fs::read(ml_out)
+        .ok()
+        .is_some_and(|b| sha256_hex(&b).eq_ignore_ascii_case(SCOUR_ML_V2_SHA256));
+    if out_valid {
+        let len = std::fs::metadata(ml_out).map(|m| m.len()).unwrap_or(0);
+        return Ok((
+            FeedResult::ok(
+                "scour-ml",
+                "up-to-date (Scour-ML v2.0.0, 7 specialists, sha256+blake3 verified)",
+                7,
+                len,
+                true,
+                Some("sha256"),
+            ),
+            false,
+        ));
+    }
+
+    let bytes = match std::fs::read(&cached_path) {
+        Ok(b) if sha256_hex(&b).eq_ignore_ascii_case(SCOUR_ML_V2_SHA256) => b,
+        _ => match fetch_url(agent, SCOUR_ML_V2_URL, None)? {
+            FetchOutcome::Downloaded { bytes, .. } => {
+                let got = sha256_hex(&bytes);
+                if !got.eq_ignore_ascii_case(SCOUR_ML_V2_SHA256) {
+                    bail!(
+                        "scour-ml SHA-256 mismatch for {SCOUR_ML_V2_FNAME}: expected {SCOUR_ML_V2_SHA256}, got {got}"
+                    );
+                }
+                write_atomic(&cached_path, &bytes)?;
+                bytes
+            }
+            FetchOutcome::NotModified => {
+                bail!("unexpected 304 for {SCOUR_ML_V2_FNAME} without local cache");
+            }
+        },
+    };
+
+    // Verify internal BLAKE3 integrity and `.scml` bundle schema before installing atomically.
+    let bundle = crate::ml::MlBundle::from_bytes(&bytes)
+        .context("verifying downloaded Scour-ML v2 bundle")?;
+    let n_models = bundle.models.len();
+    write_atomic(ml_out, &bytes)?;
+    Ok((
+        FeedResult::ok(
+            "scour-ml",
+            format!("installed Scour-ML v2.0.0 ({n_models} specialists, sha256+blake3 verified)"),
+            n_models,
+            bytes.len() as u64,
+            true,
+            Some("sha256"),
+        ),
+        true,
+    ))
+}
+
 /// Pinned official Apache-2.0 EMBER2024 specialist LightGBM models from
 /// `https://huggingface.co/joyce8/EMBER2024-benchmark-models`.
 const EMBER_ML_BASE_URL: &str = "https://huggingface.co/joyce8/EMBER2024-benchmark-models/resolve/main";
@@ -1516,6 +1591,13 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
                 }
                 Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
             },
+            "scour-ml" => match update_scour_ml(&agent, &fdir, &default_ml_out) {
+                Ok((r, updated)) => {
+                    ml_updated |= updated;
+                    r
+                }
+                Err(e) => FeedResult::err(id.clone(), format!("error: {e:#}")),
+            },
             "ember-ml" => match update_ember_ml(&agent, &fdir, &default_ml_out) {
                 Ok((r, updated)) => {
                     ml_updated |= updated;
@@ -1558,7 +1640,10 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
 
     let mut compiled_db = None;
     if let Some(out) = &opts.out_db {
-        if compile_inputs.is_empty() && !ml_updated && !results.iter().any(|r| r.id == "ember-ml" && r.state == "ok") {
+        if compile_inputs.is_empty()
+            && !ml_updated
+            && !results.iter().any(|r| (r.id == "scour-ml" || r.id == "ember-ml") && r.state == "ok")
+        {
             bail!("no signature feeds available to compile");
         }
         if !compile_inputs.is_empty() {

@@ -12,7 +12,9 @@ use regex::bytes::Regex;
 use std::sync::OnceLock;
 
 pub const GENERIC_DIM: usize = 696;
+pub const GENERIC_V2_DIM: usize = 728;
 pub const FULL_PE_DIM: usize = 2568;
+pub const FULL_PE_V2_DIM: usize = 2616;
 
 const ENT_WINDOW: usize = 2048;
 const ENT_STEP: usize = 1024;
@@ -532,5 +534,233 @@ pub fn extract_generic_into(data: &[u8], is_pe: bool, out: &mut [f32]) {
 pub fn extract_generic(data: &[u8]) -> Vec<f32> {
     let mut v = vec![0.0f32; GENERIC_DIM];
     extract_generic_into(data, false, &mut v);
+    v
+}
+
+/// Append 32 Scour-ML v2 nonlinear statistical, entropy-geometry, uniformity, string-density,
+/// and indicator-diversity features computed deterministically from `feats[0..696]`.
+///
+/// Bit-identical to Python `append_v2_generic_derived()` in `train_scour_ml_v2.py` so every
+/// v2 generic specialist (`728` dims) has zero train/inference skew.
+pub fn append_v2_generic_derived(feats: &mut Vec<f32>) {
+    debug_assert!(feats.len() >= GENERIC_DIM);
+    let size = feats[0].max(0.0);
+    let general_ent = feats[1];
+    let hist = &feats[7..263];
+    let be = &feats[263..519];
+    let numstrings = feats[519].max(0.0);
+    let avlength = feats[520].max(0.0);
+    let pdist = &feats[522..618];
+    let str_ent = feats[618];
+    let inds = &feats[619..696];
+
+    let ln_size = (size + 1.0).ln();
+    let null_ratio = hist[0];
+    let ff_ratio = hist[255];
+    let ascii_ratio: f32 = hist[32..127].iter().sum();
+    let ctrl_ratio: f32 = hist[1..32].iter().sum();
+    let high_ratio: f32 = hist[128..255].iter().sum();
+
+    let mut active_bytes = 0u32;
+    let mut max_prob = 0.0f32;
+    let mut top4 = [0.0f32; 4];
+    let mut hist_ent = 0.0f32;
+    let mut l1_unif = 0.0f32;
+    const UNIF: f32 = 1.0 / 256.0;
+    for &p in hist {
+        if p > 0.0 {
+            active_bytes += 1;
+            hist_ent -= p * p.log2();
+        }
+        if p > max_prob {
+            max_prob = p;
+        }
+        if p > top4[3] {
+            top4[3] = p;
+            for k in (1..4).rev() {
+                if top4[k] > top4[k - 1] {
+                    top4.swap(k, k - 1);
+                }
+            }
+        }
+        l1_unif += (p - UNIF).abs();
+    }
+    let active_frac = (active_bytes as f32) / 256.0;
+    let top4_mass: f32 = top4.iter().sum();
+
+    // 16 entropy-bin marginal weights from ByteEntropyHistogram (row-major 16x16)
+    let mut row_mass = [0.0f32; 16];
+    let mut total_be = 0.0f32;
+    for r in 0..16 {
+        let s: f32 = be[r * 16..(r + 1) * 16].iter().sum();
+        row_mass[r] = s;
+        total_be += s;
+    }
+    if total_be > 1e-6 {
+        let inv = 1.0 / total_be;
+        for m in &mut row_mass {
+            *m *= inv;
+        }
+    }
+    let ent_high = row_mass[14] + row_mass[15];
+    let ent_vhigh = row_mass[15];
+    let ent_low: f32 = row_mass[0..4].iter().sum();
+    let ent_mid: f32 = row_mass[8..13].iter().sum();
+    let ent_bimodal = ent_low * ent_high;
+    let mut ent_mean = 0.0f32;
+    for (r, &m) in row_mass.iter().enumerate() {
+        ent_mean += ((r as f32) / 15.0) * m;
+    }
+    let mut ent_var = 0.0f32;
+    for (r, &m) in row_mass.iter().enumerate() {
+        let d = ((r as f32) / 15.0) - ent_mean;
+        ent_var += d * d * m;
+    }
+    let ent_std = ent_var.max(0.0).sqrt();
+
+    let strings_per_kb = numstrings / (size / 1024.0 + 1.0);
+    let string_cov = (numstrings * avlength) / (size + 1.0);
+    let avlen_log = (avlength + 1.0).ln();
+    let str_ent_gap = general_ent - str_ent;
+
+    let mut pdist_ent = 0.0f32;
+    for &p in pdist {
+        if p > 0.0 {
+            pdist_ent -= p * p.log2();
+        }
+    }
+    // Printable ASCII starts at 0x20 (idx 0): '0'..'9' = 16..26, 'A'..'Z' = 33..59, 'a'..'z' = 65..91
+    let p_upper: f32 = pdist[33..59].iter().sum();
+    let p_digit: f32 = pdist[16..26].iter().sum();
+    let p_punct: f32 = pdist[0..16].iter().sum::<f32>()
+        + pdist[26..33].iter().sum::<f32>()
+        + pdist[59..65].iter().sum::<f32>()
+        + pdist[91..96].iter().sum::<f32>();
+    let p_hex: f32 = pdist[16..26].iter().sum::<f32>()
+        + pdist[33..39].iter().sum::<f32>()
+        + pdist[65..71].iter().sum::<f32>();
+
+    let mut ind_sum = 0.0f32;
+    let mut ind_div = 0u32;
+    for &v in inds {
+        if v > 0.0 {
+            ind_sum += v;
+            ind_div += 1;
+        }
+    }
+    let ind_log = (ind_sum + 1.0).ln();
+    let ind_density = ind_sum / (numstrings + 1.0);
+    let size_x_hent = ln_size * ent_high;
+    let hent_mid_ratio = ent_high / (ent_mid + 0.01);
+
+    feats.extend_from_slice(&[
+        ln_size,
+        null_ratio,
+        ff_ratio,
+        ascii_ratio,
+        ctrl_ratio,
+        high_ratio,
+        active_frac,
+        max_prob,
+        top4_mass,
+        hist_ent,
+        l1_unif,
+        ent_high,
+        ent_vhigh,
+        ent_low,
+        ent_mid,
+        ent_bimodal,
+        ent_mean,
+        ent_std,
+        strings_per_kb,
+        string_cov,
+        avlen_log,
+        str_ent_gap,
+        pdist_ent,
+        p_upper,
+        p_digit,
+        p_punct,
+        p_hex,
+        ind_log,
+        ind_density,
+        ind_div as f32,
+        size_x_hent,
+        hent_mid_ratio,
+    ]);
+}
+
+/// Append 32 generic derived + 16 PE interaction features (`2568 -> 2616` dims) for Scour-ML v2 PE models.
+pub fn append_v2_pe_derived(feats: &mut Vec<f32>) {
+    debug_assert!(feats.len() >= FULL_PE_DIM);
+    append_v2_generic_derived(feats);
+    let ent_high = feats[FULL_PE_DIM + 11];
+    let ln_size = feats[FULL_PE_DIM];
+
+    let n_sec = feats[770].max(0.0);
+    let n_zero = feats[771].max(0.0);
+    let n_empty = feats[772].max(0.0);
+    let n_rx = feats[773].max(0.0);
+    let n_w = feats[774].max(0.0);
+    let max_sec_ent = feats[775];
+    let min_sec_ent = feats[776];
+    let max_vratio = feats[779];
+    let ov_size = feats[991].max(0.0);
+    let ov_ratio = feats[992];
+    let ov_ent = feats[993];
+    let total_imp = feats[994].max(0.0);
+    let uniq_libs = feats[995].max(0.0);
+    let has_exp = if feats[2276] > 0.0 { 1.0 } else { 0.0 };
+    let dbg_sz = feats[2405 + 12].max(0.0);
+    let tls_sz = feats[2405 + 18].max(0.0);
+    let cert_sz = feats[2405 + 8].max(0.0);
+    let rich_pairs = feats[2439].max(0.0);
+    let num_certs = feats[2472].max(0.0);
+    let self_signed = feats[2473];
+    let pe_warns = feats[2567].max(0.0);
+
+    let sec_ent_span = max_sec_ent - min_sec_ent;
+    let imp_per_lib = total_imp / (uniq_libs + 1.0);
+    let imp_per_sec = total_imp / (n_sec + 1.0);
+    let zero_sec_frac = n_zero / (n_sec + 1.0);
+    let empty_sec_frac = n_empty / (n_sec + 1.0);
+    let rw_x_ratio = (n_w * n_rx) / (n_sec + 1.0);
+    let ov_log = (ov_size + 1.0).ln();
+    let ov_ent_x_ratio = ov_ent * ov_ratio;
+    let unsigned_high_ent = if num_certs == 0.0 && cert_sz == 0.0 { ent_high } else { 0.0 };
+    let has_debug = if dbg_sz > 0.0 { 1.0 } else { 0.0 };
+    let has_tls = if tls_sz > 0.0 { 1.0 } else { 0.0 };
+    let has_rich = if rich_pairs > 0.0 { 1.0 } else { 0.0 };
+    let warns_log = (pe_warns + 1.0).ln();
+    let imp_sparse = if total_imp < 15.0 && max_sec_ent >= 7.0 { 1.0 } else { 0.0 };
+    let sig_anomaly = if num_certs > 0.0 && self_signed > 0.0 { 1.0 } else { 0.0 };
+    let vratio_x_size = (max_vratio.max(0.0) + 1.0).ln() * ln_size;
+
+    feats.extend_from_slice(&[
+        sec_ent_span,
+        imp_per_lib,
+        imp_per_sec,
+        zero_sec_frac,
+        empty_sec_frac,
+        rw_x_ratio,
+        ov_log,
+        ov_ent_x_ratio,
+        unsigned_high_ent,
+        has_debug,
+        has_tls,
+        has_rich,
+        warns_log,
+        imp_sparse,
+        sig_anomaly,
+        vratio_x_size,
+    ]);
+    let _ = has_exp;
+}
+
+/// Extract a 728-element Scour-ML v2 generic vector.
+pub fn extract_generic_v2(data: &[u8]) -> Vec<f32> {
+    let mut v = Vec::with_capacity(GENERIC_V2_DIM);
+    v.resize(GENERIC_DIM, 0.0);
+    extract_generic_into(data, false, &mut v);
+    append_v2_generic_derived(&mut v);
     v
 }

@@ -3,15 +3,17 @@ Copyright 2025-2026 digital4you
 
 This product is licensed under the Apache License, Version 2.0.
 
-Third-Party Open-Source Model Attribution
------------------------------------------
-When the optional `ember-ml` feed is enabled (`scour update`), Scour downloads
-pre-trained static ML models from the EMBER2024 benchmark suite:
+Scour-ML v2 & Open-Source Dataset Attribution
+---------------------------------------------
+Scour's default static ML suite (`scour-ml` v2.0.0, 7 specialists: Win32, Win64,
+DotNet, ELF, PDF, APK, and embedded `src/ml/script_model.scml`) is trained
+independently by digital4you under the Apache License, Version 2.0 using
+reproducible training scripts in `ml/`.
+
+Scour-ML v2 binary/document specialists are trained on the open-source EMBER2024
+feature dataset (plus clean Linux system binaries for ELF calibration) and the
+optional legacy `ember-ml` feed downloads upstream EMBER2024 v1 models:
   - Joyce et al., "EMBER2024 - A Benchmark Dataset for Holistic Evaluation of
     Malware Classifiers", ACM SIGKDD 2025 (arXiv:2506.05074)
-  - Source: https://huggingface.co/joyce8/EMBER2024-benchmark-models
-  - Dataset: https://github.com/FutureComputingLab/EMBER2024
-  - License: Apache License, Version 2.0
-
-Scour's embedded Script & Supply-Chain specialist (`src/ml/script_model.scml`)
-and Scour-ML v2 custom specialists are trained independently under Apache-2.0.
+  - Dataset: https://github.com/FutureComputingLab/EMBER2024 (Apache-2.0)
+  - Upstream v1 Models: https://huggingface.co/joyce8/EMBER2024-benchmark-models (Apache-2.0)

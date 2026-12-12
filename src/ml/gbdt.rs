@@ -98,7 +98,7 @@ impl ModelKind {
 }
 
 /// Human-readable feature groups for Saabas explainability attribution.
-pub const NUM_FEATURE_GROUPS: usize = 12;
+pub const NUM_FEATURE_GROUPS: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -115,6 +115,7 @@ pub enum FeatureGroup {
     RichHeader = 9,
     Authenticode = 10,
     PeAnomalies = 11,
+    DerivedStats = 12,
 }
 
 impl FeatureGroup {
@@ -131,10 +132,22 @@ impl FeatureGroup {
         Self::RichHeader,
         Self::Authenticode,
         Self::PeAnomalies,
+        Self::DerivedStats,
     ];
 
     #[inline]
-    pub fn of_index(idx: usize) -> usize {
+    pub fn of_index_for_kind(idx: usize, kind: ModelKind) -> usize {
+        if kind == ModelKind::Script {
+            return match idx {
+                0..16 => Self::General as usize,
+                16..28 => Self::ByteEntropy as usize,
+                28..92 | 96..116 => Self::Strings as usize,
+                _ => Self::DerivedStats as usize,
+            };
+        }
+        if !kind.needs_pe_features() && idx >= 696 {
+            return Self::DerivedStats as usize;
+        }
         match idx {
             0..7 => Self::General as usize,
             7..263 => Self::ByteHist as usize,
@@ -147,7 +160,8 @@ impl FeatureGroup {
             2405..2439 => Self::DataDirs as usize,
             2439..2472 => Self::RichHeader as usize,
             2472..2480 => Self::Authenticode as usize,
-            _ => Self::PeAnomalies as usize,
+            2480..2568 => Self::PeAnomalies as usize,
+            _ => Self::DerivedStats as usize,
         }
     }
 
@@ -164,7 +178,8 @@ impl FeatureGroup {
             8 => "pe_data_dirs",
             9 => "rich_header",
             10 => "authenticode",
-            _ => "pe_anomalies",
+            11 => "pe_anomalies",
+            _ => "scour_v2_stats",
         }
     }
 }
@@ -284,7 +299,7 @@ impl GbdtModel {
                     leaves[(!next) as usize]
                 };
                 let delta = child_expected - n.expected;
-                group_contribs[FeatureGroup::of_index(n.feature as usize)] += delta;
+                group_contribs[FeatureGroup::of_index_for_kind(n.feature as usize, self.kind)] += delta;
                 idx = next;
             }
             sum += leaves[(!idx) as usize] as f64;
@@ -295,6 +310,70 @@ impl GbdtModel {
             score: sigmoid(sum),
             group_contribs,
         }
+    }
+
+    /// Merge multiple diverse LightGBM models (e.g. GBDT + ExtraTrees) into one single
+    /// logit-averaged `GbdtModel` with exact Saabas attribution preservation and zero format change.
+    pub fn merge_average(models: Vec<Self>) -> Result<Self> {
+        if models.is_empty() {
+            bail!("cannot merge empty model list");
+        }
+        if models.len() == 1 {
+            return Ok(models.into_iter().next().unwrap());
+        }
+        let inv_n = 1.0f32 / (models.len() as f32);
+        let first = &models[0];
+        let kind = first.kind;
+        let threshold_report = first.threshold_report;
+        let threshold_alert = first.threshold_alert;
+        let mut feature_dim = first.feature_dim;
+        let mut base_logit = 0.0f32;
+        let mut tree_roots: Vec<i32> = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut leaves: Vec<f32> = Vec::new();
+        let mut cat_words: Vec<u32> = Vec::new();
+
+        for m in models {
+            feature_dim = feature_dim.max(m.feature_dim);
+            base_logit += m.base_logit * inv_n;
+            let node_off = nodes.len() as i32;
+            let leaf_off = leaves.len() as i32;
+            let cat_off = cat_words.len() as u64;
+
+            for r in m.tree_roots {
+                if r >= 0 {
+                    tree_roots.push(r + node_off);
+                } else {
+                    tree_roots.push(!((!r) + leaf_off));
+                }
+            }
+            for mut n in m.nodes {
+                n.left = if n.left >= 0 { n.left + node_off } else { !((!n.left) + leaf_off) };
+                n.right = if n.right >= 0 { n.right + node_off } else { !((!n.right) + leaf_off) };
+                n.expected *= inv_n;
+                if (n.flags & FLAG_CATEGORICAL) != 0 {
+                    let old_off = n.threshold.to_bits();
+                    n.threshold = f64::from_bits(old_off + cat_off);
+                }
+                nodes.push(n);
+            }
+            for lv in m.leaves {
+                leaves.push(lv * inv_n);
+            }
+            cat_words.extend_from_slice(&m.cat_words);
+        }
+
+        Ok(Self {
+            kind,
+            feature_dim,
+            threshold_report,
+            threshold_alert,
+            base_logit,
+            tree_roots,
+            nodes,
+            leaves,
+            cat_words,
+        })
     }
 
     /// Parse a LightGBM v4 text model file (`objective=binary sigmoid:1`).

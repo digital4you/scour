@@ -115,8 +115,10 @@ pub struct ScanReport {
     pub phishing: Vec<crate::url::phish::Finding>,
     /// File heuristics result (see [`Limits::file_heuristics`]).
     pub heuristics: Option<crate::heur::Report>,
-    /// Static ML zero-day classification result (when an `.scml` model bundle is loaded).
+    /// Static ML zero-day classification result (highest-risk across top-level and unpacked objects).
     pub ml: Option<crate::ml::MlReport>,
+    /// Unified conformal multi-signal threat assessment (ML + heuristics + similarity + signals).
+    pub assessment: Option<crate::ml::fusion::ThreatAssessment>,
 }
 
 pub struct AttachmentFinding {
@@ -143,6 +145,10 @@ pub struct Scanner<'a> {
     sim: Option<crate::sim::Matcher<'a>>,
     heur: Option<crate::heur::Collector>,
     heur_report: Option<crate::heur::Report>,
+    ml: Option<(&'a crate::ml::MlBundle, Policy)>,
+    ml_best: Option<crate::ml::MlReport>,
+    ml_evals: u32,
+    ml_last_member: Option<String>,
     deadline: Option<std::time::Instant>,
     timed_out: bool,
 }
@@ -493,6 +499,10 @@ impl<'a> Scanner<'a> {
             sim: None,
             heur: (limits.file_heuristics != Policy::Off).then(|| crate::heur::Collector::new(limits.file_heuristics)),
             heur_report: None,
+            ml: None,
+            ml_best: None,
+            ml_evals: 0,
+            ml_last_member: None,
             deadline: None,
             timed_out: false,
         }
@@ -518,9 +528,22 @@ impl<'a> Scanner<'a> {
 
     #[inline]
     fn heur_member(&mut self, depth: u32, name: &str, container: u32) {
+        if self.ml.is_some() {
+            self.ml_last_member = Some(name.chars().take(120).collect());
+        }
         if let Some(h) = self.heur.as_mut() {
             h.member(depth, name, container);
         }
+    }
+
+    /// Enable recursive Unpack-Then-Score ("X-Ray Vision") static ML across the file and every
+    /// unpacked object (archives, UPX, NSIS, PDF streams, OLE2/VBA, MIME, embedded PEs).
+    pub fn check_ml(&mut self, bundle: &'a crate::ml::MlBundle, policy: Policy) {
+        self.ml = (policy != Policy::Off).then_some((bundle, policy));
+    }
+
+    pub fn take_ml_report(&mut self) -> Option<crate::ml::MlReport> {
+        self.ml_best.take()
     }
 
     #[inline]
@@ -665,16 +688,30 @@ impl<'a> Scanner<'a> {
         self.finish_urls();
         self.finish_heur();
         let entropy = crate::containers::shannon_entropy(data);
+        let ml_rep = self.ml_best.take();
+        if let (Some(rep), Some((_, ml_pol))) = (&ml_rep, self.ml) {
+            crate::ml::apply_alerts(rep, ml_pol, &mut self.matches, self.allmatch);
+        }
+        let heur_rep = self.heur_report.take();
+        let signals = std::mem::take(&mut self.signals);
+        let assessment = Some(crate::ml::fusion::assess(
+            self.matches.len(),
+            ml_rep.as_ref(),
+            heur_rep.as_ref(),
+            None,
+            &signals,
+        ));
         ScanReport {
             matches: std::mem::take(&mut self.matches),
             detected_type: self.top_type,
             entropy,
-            signals: std::mem::take(&mut self.signals),
+            signals,
             urls: self.url_report.take(),
             similarity: None,
             phishing: std::mem::take(&mut self.phishing),
-            heuristics: self.heur_report.take(),
-            ml: None,
+            heuristics: heur_rep,
+            ml: ml_rep,
+            assessment,
         }
     }
 
@@ -777,6 +814,29 @@ impl<'a> Scanner<'a> {
         }
         if let Some(h) = self.heur.as_mut() {
             h.visit(data, kind, depth, container);
+        }
+        // Recursive Unpack-Then-Score ("X-Ray Vision"): score top-level + up to 16 unpacked inner objects
+        if let Some((ml_bundle, _)) = self.ml
+            && self.ml_evals < 16
+        {
+            if let Some(mut ml_rep) = crate::ml::evaluate_file(ml_bundle, data, Some(kind)) {
+                self.ml_evals += 1;
+                if depth > 0 {
+                    ml_rep.object_path = Some(
+                        self.ml_last_member
+                            .take()
+                            .unwrap_or_else(|| format!("unpacked@depth{depth}")),
+                    );
+                } else {
+                    self.ml_last_member = None;
+                }
+                let replace = self.ml_best.as_ref().is_none_or(|prev| {
+                    (ml_rep.malicious && !prev.malicious) || ml_rep.score > prev.score
+                });
+                if replace {
+                    self.ml_best = Some(ml_rep);
+                }
+            }
         }
         // Mail parts belong to the mail they are in: `url::phish` walks the structure itself.
         if container != CONT_MAIL && self.limits.phishing != Policy::Off && crate::url::phish::is_mail(kind, data)

@@ -70,9 +70,35 @@ USAGE:
       Compile one or more LightGBM binary-classification text models into a compact,
       BLAKE3-verified .scml specialist bundle. KIND: win32 | win64 | dotnet | elf | pdf | apk | pe | all.
 
-  scour ml-score --ml-db FILE.scml [--json] [--dump-features] FILE...
+  scour ml-score [--ml-db FILE.scml] [--json] [--dump-features] FILE...
       Score files directly with a compiled .scml static ML bundle (with Saabas feature-group
-      explainability). Exit status 1 if any file exceeds the specialist's alert threshold.
+      explainability), or omit --ml-db to score scripts with the built-in 7th specialist.
+      Exit status 1 if any file exceeds the specialist's alert threshold.
+
+  scour edr [--scan-procs [--all-users] | --memscan PID --db FILE.scdb | --freeze|--resume|--kill PID | --gate --db FILE.scdb [--enforce] [MOUNT...]] [--ml-db FILE.scml] [--json]
+      Layer 2 Behavioral EDR: audit live /proc process lineages, scan process RAM for unpacked
+      payloads, safely freeze/resume/kill suspicious PIDs, or run the privileged Linux fanotify
+      pre-execution gate (FAN_OPEN_EXEC_PERM).
+
+  scour detonate [--db FILE.scdb] [--ml-db FILE.scml] [--timeout-ms N] [--json] FILE
+      Layer 5 Micro-Sandbox: detonate a suspicious binary or script inside an ephemeral,
+      networkless bubblewrap + strace glass box with decoy honey-files and re-scan drops.
+
+  scour posture [--offline] [--json] [--dropin SERVICE [--allow-network]]
+      Layer 6 Proactive Posture: audit installed packages against OSV.dev CVEs, listening ports,
+      system hygiene, and Landlock virtual-patch recommendations (or generate systemd drop-ins).
+
+  scour confine --profile reader|media|browser|builder|strict -- CMD [ARGS...]
+      Layer 6 Virtual Patching: execute any command inside a real Linux kernel Landlock sandbox
+      that restricts filesystem reads/writes even if the program has an unpatched 0-day RCE.
+
+  scour vaccine [--out-dir DIR] [--reason TEXT] [--no-verify] [--json] FILE
+      Layer 7A Self-Immunization: synthesize a verified Zero-FP Auto-YARA + TLSH vaccine rule
+      from a confirmed zero-day sample (tested against local clean binaries before saving).
+
+  scour soc [--llm-url URL] [--llm-model MODEL] [--json] FILE
+      Layer 7B AI SOC Analyst: generate an offline MITRE ATT&CK Threat Dossier for any artifact,
+      optionally enriched by a local Ollama or OpenAI-compatible LLM (SCOUR_AI_URL).
 
   scour scan --db FILE.scdb [OPTIONS] [LIMITS] PATH...
       Scan local files or directories in parallel.
@@ -442,11 +468,9 @@ fn run() -> Result<()> {
             if args.0.is_empty() {
                 bail!("ml-score requires one or more FILE arguments");
             }
-            let bundle = if dump_features && dbp.is_none() {
-                None
-            } else {
-                let p = dbp.context("missing --ml-db FILE.scml")?;
-                Some(scour::ml::MlBundle::load_file(&PathBuf::from(p))?)
+            let bundle = match dbp {
+                Some(p) => Some(scour::ml::MlBundle::load_file(&PathBuf::from(p))?),
+                None => None,
             };
             let mut any_malicious = false;
             for path in &args.0 {
@@ -454,6 +478,8 @@ fn run() -> Result<()> {
                 if dump_features {
                     let feats = if scour::ml::pe::classify_pe(&data).is_some() {
                         scour::ml::pe::extract_pe_features(&data).0
+                    } else if scour::ml::script_feat::looks_like_script(&data) {
+                        scour::ml::script_feat::extract_script_features(&data)
                     } else {
                         scour::ml::features::extract_generic(&data)
                     };
@@ -468,16 +494,24 @@ fn run() -> Result<()> {
                     println!("{line}");
                     continue;
                 }
-                let b = bundle.as_ref().unwrap();
-                match scour::ml::evaluate_file(b, &data, None) {
+                let eval_rep = match bundle.as_ref() {
+                    Some(b) => scour::ml::evaluate_file(b, &data, None),
+                    None => scour::ml::evaluate_embedded_script(&data),
+                };
+                match eval_rep {
                     Some(rep) => {
                         if rep.malicious { any_malicious = true; }
                         if json {
                             println!("{}", scour::ml::format_score_json(path, Some(&rep)));
                         } else {
                             let label = if rep.malicious { "MALICIOUS" } else if rep.suspicious { "SUSPICIOUS" } else { "CLEAN" };
+                            let gz = if rep.grayzone_signals.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" gz=[{}]", rep.grayzone_signals.join(", "))
+                            };
                             println!(
-                                "{path}: {label} {} score={:.4} (thr={:.2}/{:.2}, {} us) [{}]",
+                                "{path}: {label} {} score={:.4} (thr={:.2}/{:.2}, {} us) [{}]{gz}",
                                 rep.indicator,
                                 rep.score,
                                 rep.threshold_report,
@@ -491,13 +525,299 @@ fn run() -> Result<()> {
                         if json {
                             println!("{}", scour::ml::format_score_json(path, None));
                         } else {
-                            println!("{path}: UNSUPPORTED");
+                            println!("{path}: UNSUPPORTED (pass --ml-db FILE.scml for binary specialists)");
                         }
                     }
                 }
             }
             if any_malicious {
                 std::process::exit(1);
+            }
+        }
+        "edr" => {
+            let json = args.has("--json");
+            let all_users = args.has("--all-users");
+            let enforce = args.has("--enforce");
+            let gate = args.has("--gate");
+            let scan_procs = args.has("--scan-procs");
+            let memscan_pid = args.take("--memscan");
+            let freeze_pid = args.take("--freeze");
+            let resume_pid = args.take("--resume");
+            let kill_pid = args.take("--kill");
+            let dbp = args.take("--db");
+            let ml_dbp = args.take("--ml-db");
+
+            if let Some(p) = freeze_pid {
+                let pid: u32 = p.parse().context("bad --freeze PID")?;
+                let msg = scour::edr::control_process(pid, "freeze")?;
+                println!("{msg}");
+                return Ok(());
+            }
+            if let Some(p) = resume_pid {
+                let pid: u32 = p.parse().context("bad --resume PID")?;
+                let msg = scour::edr::control_process(pid, "resume")?;
+                println!("{msg}");
+                return Ok(());
+            }
+            if let Some(p) = kill_pid {
+                let pid: u32 = p.parse().context("bad --kill PID")?;
+                let msg = scour::edr::control_process(pid, "kill")?;
+                println!("{msg}");
+                return Ok(());
+            }
+            if let Some(p) = memscan_pid {
+                let pid: u32 = p.parse().context("bad --memscan PID")?;
+                let db_path = dbp.context("--memscan requires --db FILE.scdb")?;
+                let db = db::Db::open(&PathBuf::from(db_path))?;
+                let ml = ml_dbp
+                    .map(|mp| scour::ml::MlBundle::load_file(&PathBuf::from(mp)))
+                    .transpose()?;
+                let ml_ref: Option<&scour::ml::MlBundle> = match ml.as_ref() { Some(b) => Some(b), None => scour::ml::embedded_script_bundle() };
+                let hits = scour::edr::scan_process_memory(pid, &db, ml_ref)?;
+                if json {
+                    let arr = hits.iter().map(|h| h.to_json()).collect::<Vec<_>>().join(",");
+                    println!("{{\"pid\":{pid},\"hits\":[{arr}]}}");
+                } else if hits.is_empty() {
+                    println!("PID {pid}: CLEAN (no malicious unpacked memory segments detected)");
+                } else {
+                    for h in &hits {
+                        println!(
+                            "PID {} ({}) region={} bytes={} matches={:?} ml={:?}",
+                            h.pid, h.comm, h.region, h.bytes_scanned, h.matches, h.ml_score
+                        );
+                    }
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            if gate {
+                let db_path = dbp.context("--gate requires --db FILE.scdb")?;
+                let db = db::Db::open(&PathBuf::from(db_path))?;
+                let ml = ml_dbp
+                    .map(|mp| scour::ml::MlBundle::load_file(&PathBuf::from(mp)))
+                    .transpose()?;
+                let mounts: Vec<PathBuf> = if args.0.is_empty() {
+                    vec![PathBuf::from("/")]
+                } else {
+                    args.0.iter().map(PathBuf::from).collect()
+                };
+                scour::edr::run_fanotify_gate(&db, ml.as_ref(), &mounts, enforce)?;
+                return Ok(());
+            }
+            let _ = scan_procs; // default action when no sub-mode is passed
+            let findings = scour::edr::scan_process_tree(all_users);
+            if json {
+                let arr = findings.iter().map(|f| f.to_json()).collect::<Vec<_>>().join(",");
+                println!("[{arr}]");
+            } else if findings.is_empty() {
+                println!("Process tree audit: CLEAN (0 suspicious process lineages)");
+            } else {
+                for f in &findings {
+                    println!(
+                        "PID {:>6} (PPID {:>6}, {}) score={:>3} state={} signals=[{}] cmd={}",
+                        f.pid,
+                        f.ppid,
+                        f.comm,
+                        f.score,
+                        f.state,
+                        f.signals.join("; "),
+                        f.cmdline
+                    );
+                }
+                std::process::exit(1);
+            }
+        }
+        "detonate" => {
+            let dbp = args.take("--db");
+            let ml_dbp = args.take("--ml-db");
+            let timeout_ms: u64 = args
+                .take("--timeout-ms")
+                .map(|v| v.parse())
+                .transpose()
+                .context("bad --timeout-ms")?
+                .unwrap_or(500);
+            let json = args.has("--json");
+            if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
+                bail!("unknown option {flag}");
+            }
+            let target = args.0.first().context("detonate requires FILE")?;
+            let db = dbp.map(|p| db::Db::open(&PathBuf::from(p))).transpose()?;
+            let ml = ml_dbp
+                .map(|p| scour::ml::MlBundle::load_file(&PathBuf::from(p)))
+                .transpose()?;
+            let ml_ref: Option<&scour::ml::MlBundle> = match ml.as_ref() { Some(b) => Some(b), None => scour::ml::embedded_script_bundle() };
+            let rep = scour::detonate::detonate_file(&PathBuf::from(target), timeout_ms, db.as_ref(), ml_ref)?;
+            if json {
+                println!("{}", rep.to_json());
+            } else {
+                println!(
+                    "Detonation verdict: {} (score={}, {} ms, backend={}, timed_out={})",
+                    rep.verdict.to_uppercase(),
+                    rep.score,
+                    rep.elapsed_ms,
+                    rep.sandbox_backend,
+                    rep.timed_out
+                );
+                if !rep.honey_touched.is_empty() {
+                    println!("  Honey files touched : {}", rep.honey_touched.join(", "));
+                }
+                if !rep.network_attempts.is_empty() {
+                    println!("  Network attempts    : {}", rep.network_attempts.join(", "));
+                }
+                if !rep.exec_spawns.is_empty() {
+                    println!("  Child executions    : {}", rep.exec_spawns.join(", "));
+                }
+                if !rep.dropped_files.is_empty() {
+                    println!("  Dropped artifacts   : {}", rep.dropped_files.join(", "));
+                }
+                if !rep.dropped_hits.is_empty() {
+                    println!("  Drop scan hits      : {}", rep.dropped_hits.join(", "));
+                }
+                for r in &rep.signals {
+                    println!("  - {r}");
+                }
+            }
+            if rep.verdict == "malicious" {
+                std::process::exit(1);
+            }
+        }
+        "posture" => {
+            let offline = args.has("--offline");
+            let json = args.has("--json");
+            let allow_net = args.has("--allow-network");
+            if let Some(svc) = args.take("--dropin") {
+                print!("{}", scour::posture::generate_systemd_dropin(&svc, allow_net));
+                return Ok(());
+            }
+            let rep = scour::posture::audit_posture(!offline);
+            if json {
+                println!("{}", rep.to_json());
+            } else {
+                println!(
+                    "Posture Audit: {} packages inspected (osv_checked={}), {} vulnerable, {} listening sockets, {} hygiene issues",
+                    rep.scanned_packages,
+                    rep.osv_checked,
+                    rep.vulnerable_packages.len(),
+                    rep.listening_ports.len(),
+                    rep.hygiene_issues.len()
+                );
+                for v in &rep.vulnerable_packages {
+                    println!("  [CVE] {} {} -> {} | patch: {}", v.package, v.version, v.vuln_ids.join(", "), v.patch_cmd);
+                }
+                for h in &rep.hygiene_issues {
+                    println!("  [{}] {}: {} -> {}", h.severity.to_uppercase(), h.title, h.detail, h.remediation);
+                }
+                if !rep.virtual_patches.is_empty() {
+                    println!("Virtual Patch recommendations:");
+                    for vp in &rep.virtual_patches {
+                        println!("  - {vp}");
+                    }
+                }
+            }
+        }
+        "confine" => {
+            let profile = args.take("--profile").unwrap_or_else(|| "strict".into());
+            let mut cmd_args = args.0;
+            if cmd_args.first().is_some_and(|a| a == "--") {
+                cmd_args.remove(0);
+            }
+            if cmd_args.is_empty() {
+                bail!("usage: scour confine --profile reader|media|browser|builder|strict -- CMD [ARGS...]");
+            }
+            scour::posture::confine_and_exec(&profile, &cmd_args)?;
+        }
+        "vaccine" => {
+            let out_dir = args.take("--out-dir").map(PathBuf::from);
+            let reason = args.take("--reason").unwrap_or_else(|| "Manual zero-day immunization".into());
+            let verify = !args.has("--no-verify");
+            let json = args.has("--json");
+            if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
+                bail!("unknown option {flag}");
+            }
+            let target = args.0.first().context("vaccine requires FILE")?;
+            let data = std::fs::read(target).with_context(|| format!("reading {target}"))?;
+            let art = scour::vaccine::synthesize_vaccine(&data, &reason, out_dir.as_deref(), verify)?;
+            if json {
+                println!("{}", art.to_json());
+            } else {
+                println!(
+                    "Vaccine {}: {} anchors, verified_zero_fp={} ({} clean binaries verified)",
+                    art.rule_name,
+                    art.anchors,
+                    art.verified_zero_fp,
+                    art.clean_corpus_checked
+                );
+                if let Some(sp) = &art.saved_path {
+                    println!("Saved: {}", sp.display());
+                }
+                println!("\n{}", art.yara_rule);
+            }
+            if !art.verified_zero_fp {
+                std::process::exit(1);
+            }
+        }
+        "soc" => {
+            let llm_url = args
+                .take("--llm-url")
+                .or_else(|| std::env::var("SCOUR_AI_URL").ok().filter(|s| !s.trim().is_empty()));
+            let llm_model = args
+                .take("--llm-model")
+                .or_else(|| std::env::var("SCOUR_AI_MODEL").ok().filter(|s| !s.trim().is_empty()));
+            let json = args.has("--json");
+            let ml_dbp = args.take("--ml-db");
+            let matches_arg = args.take_all("--match");
+            if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
+                bail!("unknown option {flag}");
+            }
+            let target = args.0.first().context("soc requires FILE")?;
+            let data = std::fs::read(target).with_context(|| format!("reading {target}"))?;
+            let kind = scour::filetype::detect(&data);
+            let detected_type = scour::filetype::detected_label(&data, kind).to_string();
+            let ml_rep = match ml_dbp {
+                Some(p) => scour::ml::MlBundle::load_file(&PathBuf::from(p))
+                    .ok()
+                    .and_then(|b| scour::ml::evaluate_file(&b, &data, Some(kind))),
+                None => scour::ml::evaluate_embedded_script(&data),
+            };
+            let mut matches = matches_arg;
+            let ml_summary = ml_rep.map(|r| {
+                if r.malicious && !matches.iter().any(|m| m == &r.indicator) {
+                    matches.push(r.indicator.clone());
+                }
+                format!("{} score={:.3} [{}]", r.indicator, r.score, r.signals_summary())
+            });
+            let head = &data[..data.len().min(3072)];
+            let printable = head
+                .iter()
+                .filter(|&&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b))
+                .count();
+            let snippet = (!head.is_empty() && printable * 100 / head.len() >= 75)
+                .then(|| String::from_utf8_lossy(head).into_owned());
+            let dossier = scour::soc::analyze_incident(&scour::soc::SocRequest {
+                path: target.clone(),
+                detected_type,
+                matches,
+                ml_summary,
+                snippet,
+                llm_url,
+                llm_model,
+            });
+            if json {
+                println!("{}", dossier.to_json());
+            } else {
+                println!("=== Scour SOC Threat Dossier [{}] ===", dossier.severity.to_uppercase());
+                println!("{}\n", dossier.summary);
+                println!("MITRE ATT&CK Tactics:");
+                for t in &dossier.mitre_tactics {
+                    println!("  - {t}");
+                }
+                println!("\nRecommended Actions:");
+                for r in &dossier.recommendations {
+                    println!("  - {r}");
+                }
+                if let Some(llm) = &dossier.llm_analysis {
+                    println!("\nLocal AI Analyst ({}):\n{llm}", dossier.llm_model.as_deref().unwrap_or("local"));
+                }
             }
         }
         "url" => {
@@ -652,6 +972,9 @@ fn run() -> Result<()> {
                                 if let Some(s) = &sim_db {
                                     scanner.check_similarity(s, sim_opts);
                                 }
+                                if let Some(m) = &ml_db {
+                                    scanner.check_ml(m, ml_policy);
+                                }
                                 let mut hits: Vec<String> = if allmatch {
                                     scanner.scan_all(slice)
                                 } else {
@@ -661,9 +984,7 @@ fn run() -> Result<()> {
                                 if let Some(r) = &sim_report {
                                     scour::sim::apply_alerts(r, &mut hits, allmatch);
                                 }
-                                let ml_report = ml_db
-                                    .as_ref()
-                                    .and_then(|b| scour::ml::evaluate_file(b, slice, None));
+                                let ml_report = scanner.take_ml_report();
                                 if let Some(r) = &ml_report {
                                     scour::ml::apply_alerts(r, ml_policy, &mut hits, allmatch);
                                 }

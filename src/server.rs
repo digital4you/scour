@@ -510,10 +510,14 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
     let url_db = if url_policy == Policy::Off { None } else { sh.url_db.current() };
     let sim_db = if sim.policy == Policy::Off { None } else { sh.sim_db.current() };
     let ml_db = if ml_policy == Policy::Off { None } else { sh.ml_db.current() };
+    let use_embedded_ml = ml_policy != Policy::Off && ml_db.is_none() && crate::ml::embedded_script_bundle().is_some();
     // URL, similarity, and ML settings in one cache key (load ids stay far below 2^20).
     let url_key = url_db.as_ref().map_or(0, |d| d.load_id << 2 | url_policy as u64)
         ^ sim_db.as_ref().map_or(0, |d| sim.key(d.load_id) << 26)
-        ^ ml_db.as_ref().map_or(0, |d| ((d.load_id & 0xfffff) << 42) | ((ml_policy as u64) << 62));
+        ^ ml_db.as_ref().map_or(
+            if use_embedded_ml { (0xfffffu64 << 42) | ((ml_policy as u64) << 62) } else { 0 },
+            |d| ((d.load_id & 0xfffff) << 42) | ((ml_policy as u64) << 62),
+        );
     // Numeric scan limits are immutable for the lifetime of this daemon/cache.
     let policy = limits.alert_encrypted as u16
         | (limits.alert_macros as u16) << 1 | (limits.alert_pdf_js as u16) << 2
@@ -551,6 +555,13 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
         if let Some(s) = sim_db.as_deref() {
             scanner.check_similarity(s, sim);
         }
+        if let Some(m) = ml_db.as_deref() {
+            scanner.check_ml(&m.bundle, ml_policy);
+        } else if use_embedded_ml
+            && let Some(emb) = crate::ml::embedded_script_bundle()
+        {
+            scanner.check_ml(emb, ml_policy);
+        }
         let (mut rep, findings) = if detailed_mail {
             scanner.scan_email_report(slice)
         } else {
@@ -560,12 +571,14 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
             crate::sim::apply_alerts(&r, &mut rep.matches, allmatch || detailed_mail);
             rep.similarity = Some(r);
         }
-        if let Some(m) = ml_db.as_deref() {
-            if let Some(ml_rep) = crate::ml::evaluate_file(&m.bundle, slice, None) {
-                crate::ml::apply_alerts(&ml_rep, ml_policy, &mut rep.matches, allmatch || detailed_mail);
-                rep.ml = Some(ml_rep);
-            }
-        }
+        // Re-fuse threat assessment with similarity report included
+        rep.assessment = Some(crate::ml::fusion::assess(
+            rep.matches.len(),
+            rep.ml.as_ref(),
+            rep.heuristics.as_ref(),
+            rep.similarity.as_ref(),
+            &rep.signals,
+        ));
         (rep, findings)
     }));
     let (rep, findings, panicked) = match scan_res {
@@ -587,6 +600,7 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
                 phishing: Vec::new(),
                 heuristics: None,
                 ml: None,
+                assessment: None,
             };
             (rep, Vec::new(), true)
         }

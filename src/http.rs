@@ -669,6 +669,9 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             if let Some(m) = &rep.ml {
                 urls_field.push_str(&format!(",\"ml\":{}", m.json()));
             }
+            if let Some(a) = &rep.assessment {
+                urls_field.push_str(&format!(",\"assessment\":{}", a.json()));
+            }
             if want_hashes {
                 urls_field.push_str(&format!(",\"hashes\":{}", crate::sim::Hashes::compute_with(payload, rep.similarity.as_ref()).json()));
             }

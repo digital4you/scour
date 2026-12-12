@@ -1531,6 +1531,25 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
 
     compile_inputs.extend(opts.extra_inputs.iter().cloned());
 
+    // Layer 7A: Automatically include local Auto-YARA vaccines (`<feeds_dir>/vaccines/*.yar`)
+    let vaccines_dir = opts.feeds_dir.join("vaccines");
+    if vaccines_dir.is_dir() {
+        let has_vaccines = std::fs::read_dir(&vaccines_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("yar") || ext.eq_ignore_ascii_case("yara"))
+            });
+        if has_vaccines {
+            compile_inputs.push(vaccines_dir);
+        }
+    }
+
     // Record update timestamp and per-feed integrity status metadata
     if !opts.feeds.is_empty() {
         let _ = write_atomic(&opts.feeds_dir.join(".last_update"), format!("{}\n", unix_now()).as_bytes());

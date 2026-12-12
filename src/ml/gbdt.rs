@@ -28,6 +28,7 @@ pub enum ModelKind {
     Apk = 6,
     PeFallback = 7,
     AllFallback = 8,
+    Script = 9,
 }
 
 impl ModelKind {
@@ -41,6 +42,7 @@ impl ModelKind {
             6 => Self::Apk,
             7 => Self::PeFallback,
             8 => Self::AllFallback,
+            9 => Self::Script,
             other => bail!("unknown .scml model kind {other}"),
         })
     }
@@ -55,7 +57,8 @@ impl ModelKind {
             "apk" => Self::Apk,
             "pe" | "pe_fallback" => Self::PeFallback,
             "all" | "fallback" | "all_fallback" => Self::AllFallback,
-            other => bail!("unknown ML specialist kind {other:?}: use win32, win64, dotnet, elf, pdf, apk, pe, or all"),
+            "script" | "scripts" => Self::Script,
+            other => bail!("unknown ML specialist kind {other:?}: use win32, win64, dotnet, elf, pdf, apk, script, pe, or all"),
         })
     }
 
@@ -69,6 +72,7 @@ impl ModelKind {
             Self::Apk => "apk",
             Self::PeFallback => "pe",
             Self::AllFallback => "all",
+            Self::Script => "script",
         }
     }
 
@@ -83,6 +87,7 @@ impl ModelKind {
             Self::Apk => "APK",
             Self::PeFallback => "PE",
             Self::AllFallback => "Generic",
+            Self::Script => "Script",
         }
     }
 

@@ -1,6 +1,7 @@
 #[cfg(feature = "endpoint")]
 pub mod agent;
 pub mod cache;
+pub mod cdr;
 pub mod chm;
 pub mod compile;
 pub mod config;
@@ -24,14 +25,17 @@ pub mod lzx;
 pub mod mime;
 pub mod ml;
 pub mod model;
+pub mod net_graph;
 pub mod ole2;
 pub mod pattern;
 pub mod pdf;
 pub mod posture;
+pub mod prompt_shield;
 pub mod rar;
 pub mod sandbox;
 pub mod screnc;
 pub mod server;
+pub mod shield;
 pub mod sim;
 pub mod soc;
 pub mod timemachine;
@@ -119,6 +123,8 @@ pub mod fuzzing {
         if let Some(pos) = memchr::memmem::find(data, b"#@~^") {
             let _ = crate::screnc::decode(data, pos + 4);
         }
+        let _ = crate::prompt_shield::analyze(data);
+        let _ = crate::cdr::sanitize(data, &crate::cdr::CdrOptions::default());
         let _ = crate::rar::extract_rar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = crate::unpack::extract_upx(data, FUZZ_ONE);
         let _ = crate::unpack::extract_nsis(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
@@ -181,6 +187,7 @@ pub mod fuzzing {
             alert_svg_script: true,
             alert_polyglot: true,
             alert_lnk: true,
+            alert_prompt_injection: true,
             skip_unsized_hashes: false,
             max_image_pixels: 0,
             phishing: crate::url::extract::Policy::Alert,

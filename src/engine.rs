@@ -49,6 +49,7 @@ pub struct Limits {
     pub alert_svg_script: bool,
     pub alert_polyglot: bool,
     pub alert_lnk: bool,
+    pub alert_prompt_injection: bool,
     /// Ignore file and PE section hash signatures with an unknown size (`*`), so whole-object
     /// hashing runs only for sizes that some hash signature names. Trades those detections for CPU.
     pub skip_unsized_hashes: bool,
@@ -79,6 +80,7 @@ impl Default for Limits {
             alert_svg_script: false,
             alert_polyglot: false,
             alert_lnk: false,
+            alert_prompt_injection: false,
             skip_unsized_hashes: false,
             max_image_pixels: 0,
             phishing: Policy::Alert,
@@ -119,6 +121,8 @@ pub struct ScanReport {
     pub ml: Option<crate::ml::MlReport>,
     /// Unified conformal multi-signal threat assessment (ML + heuristics + similarity + signals).
     pub assessment: Option<crate::ml::fusion::ThreatAssessment>,
+    /// AI / RAG prompt-injection and invisible steganography firewall report.
+    pub prompt_shield: Option<crate::prompt_shield::PromptReport>,
 }
 
 pub struct AttachmentFinding {
@@ -692,6 +696,20 @@ impl<'a> Scanner<'a> {
         if let (Some(rep), Some((_, ml_pol))) = (&ml_rep, self.ml) {
             crate::ml::apply_alerts(rep, ml_pol, &mut self.matches, self.allmatch);
         }
+        let ps_rep = {
+            let r = crate::prompt_shield::analyze(data);
+            if r.has_signal() {
+                if self.limits.alert_prompt_injection && r.alert {
+                    let sig_name = "Heuristics.AI.PromptInjection".to_string();
+                    if !self.matches.contains(&sig_name) {
+                        self.matches.push(sig_name);
+                    }
+                }
+                Some(r)
+            } else {
+                None
+            }
+        };
         let heur_rep = self.heur_report.take();
         let signals = std::mem::take(&mut self.signals);
         let assessment = Some(crate::ml::fusion::assess(
@@ -712,6 +730,7 @@ impl<'a> Scanner<'a> {
             heuristics: heur_rep,
             ml: ml_rep,
             assessment,
+            prompt_shield: ps_rep,
         }
     }
 

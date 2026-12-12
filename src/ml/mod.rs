@@ -13,6 +13,7 @@ pub mod features;
 pub mod fusion;
 pub mod gbdt;
 pub mod grayzone;
+pub mod micro_emu;
 pub mod mlp;
 pub mod oblivious;
 pub mod ordlookup;
@@ -473,6 +474,15 @@ fn build_report(model: &GbdtModel, feats: &[f32], raw_data: &[u8], t0: Instant) 
             if gz.score_delta != 0.0 {
                 score = (score + gz.score_delta).clamp(0.0, 0.9999);
                 grayzone_signals.extend(gz.signals);
+            }
+            // Benchmark-A winner: sub-millisecond pure-Rust x86_64 micro-emulation on OOD executables
+            if ood_escalated && matches!(model.kind, ModelKind::Elf | ModelKind::Win32 | ModelKind::Win64) {
+                let code_off = if raw_data.len() > 0x1000 && raw_data.starts_with(b"\x7fELF") { 0x1000 } else { 0 };
+                let emu = micro_emu::emulate_x86_64(&raw_data[code_off..raw_data.len().min(code_off + 32768)], 25_000);
+                if !emu.suspicious_iocs.is_empty() {
+                    score = (score + 0.18).clamp(0.0, 0.9999);
+                    grayzone_signals.push("micro_emu_unpacked_iocs");
+                }
             }
         }
     }

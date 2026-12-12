@@ -381,7 +381,7 @@ fn test_cache_and_config() {
     use crate::engine::{ScanReport, ScanSignals};
     let cache = ResultCache::new(64);
     let h = ResultCache::hash_data(b"hello world");
-    let clean_rep = ScanReport { matches: Vec::new(), detected_type: "text", entropy: 2.8, signals: ScanSignals::default(), urls: None, similarity: None, phishing: Vec::new(), heuristics: None, ml: None, assessment: None };
+    let clean_rep = ScanReport { matches: Vec::new(), detected_type: "text", entropy: 2.8, signals: ScanSignals::default(), urls: None, similarity: None, phishing: Vec::new(), heuristics: None, ml: None, assessment: None, prompt_shield: None };
     assert!(cache.get(1, false, 11, h).is_none());
     cache.insert(1, false, 11, h, CachedResult::Report(clean_rep));
     assert!(matches!(cache.get(1, false, 11, h), Some(CachedResult::Report(ref r)) if r.matches.is_empty()));

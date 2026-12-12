@@ -9,7 +9,10 @@
 //!   POST /url                  -> 200 JSON URL lookups against the local URL database
 //!                                 body {"urls":["...",...]} or {"url":"..."}
 //!   POST /url/reload           -> 200 JSON reload of the URL database only
-//!   POST /scan[?query]         -> 200 JSON verdict + risk signals + MIME mismatch check
+//!   POST /sanitize[?query]     -> 200 sanitized file bytes (or JSON with mode=json) via Pure-Rust CDR
+//!                                 Query options: strict=1, strip_prompts=1 (default 1, 0 to disable),
+//!                                 reject_infected=1 (422 if malware/ML hits before CDR), mode=json|raw
+//!   POST /scan[?query]         -> 200 JSON verdict + risk signals + MIME mismatch check + AI prompt shield
 //!                                 (+ "urls" with listed URLs when a URL database is loaded,
 //!                                 + "phishing" with phishing links found in mail)
 //!                                 Query options: allmatch=1, policy=strict,
@@ -84,7 +87,7 @@ impl HttpConn {
     }
 }
 
-pub(crate) fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -113,6 +116,44 @@ fn send_response(s: &mut HttpConn, status: u16, reason: &str, content_type: &str
 
 fn send_json(s: &mut HttpConn, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
     send_response(s, status, reason, "application/json", body)
+}
+
+fn send_binary_with_headers(
+    s: &mut HttpConn,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        let safe_v: String = v.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        head.push_str(&format!("{k}: {safe_v}\r\n"));
+    }
+    head.push_str("\r\n");
+    s.write_all(head.as_bytes())?;
+    s.write_all(body)?;
+    s.flush()
+}
+
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
 }
 
 /// Send an early error response (e.g. 401/413) cleanly without triggering a TCP RST
@@ -544,6 +585,7 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             req_limits.alert_svg_script |= strict_policy || query_flag(query, "alert_svg_script");
             req_limits.alert_polyglot |= strict_policy || query_flag(query, "alert_polyglot");
             req_limits.alert_lnk |= strict_policy || query_flag(query, "alert_lnk");
+            req_limits.alert_prompt_injection |= strict_policy || query_flag(query, "alert_prompt_injection");
             req_limits.phishing_opts.ssl |= query_flag(query, "alert_phishing_ssl");
             req_limits.phishing_opts.cloak |= query_flag(query, "alert_phishing_cloak");
             if req_limits.file_heuristics == Policy::Report && (strict_policy || query_flag(query, "alert_heur")) {
@@ -672,6 +714,9 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             if let Some(a) = &rep.assessment {
                 urls_field.push_str(&format!(",\"assessment\":{}", a.json()));
             }
+            if let Some(ps) = &rep.prompt_shield {
+                urls_field.push_str(&format!(",\"prompt_shield\":{}", ps.json()));
+            }
             if want_hashes {
                 urls_field.push_str(&format!(",\"hashes\":{}", crate::sim::Hashes::compute_with(payload, rep.similarity.as_ref()).json()));
             }
@@ -699,7 +744,105 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             );
             send_json(&mut s, 200, "OK", &body)?;
         }
-        (_, "/health" | "/stats" | "/metrics" | "/reload" | "/scan" | "/url" | "/url/reload") => {
+        ("POST", "/sanitize") => {
+            let strict_cdr = query_flag(query, "strict");
+            let strip_prompts = !query.split('&').any(|kv| kv == "strip_prompts=0" || kv == "strip_prompts=false");
+            let reject_infected = query_flag(query, "reject_infected");
+            let json_mode = query.split('&').any(|kv| kv == "mode=json" || kv == "format=json");
+
+            let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
+            let is_chunked = headers
+                .iter()
+                .find(|(k, _)| k == "transfer-encoding")
+                .is_some_and(|(_, v)| v.to_ascii_lowercase().contains("chunked"));
+            let clen_opt: Option<u64> = headers
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .and_then(|(_, v)| v.parse().ok());
+            let max_upload = sh.spill.max_upload(sh.cfg.stream_max);
+            if !is_chunked && clen_opt.is_some_and(|n| n > max_upload) {
+                send_early_json(&mut s, 413, "Payload Too Large", "{\"error\":\"stream size limit exceeded\"}")?;
+                return Ok(());
+            }
+            let data = if is_chunked {
+                read_body_chunked(&mut s, &leftover, max_upload, &sh.cfg.tmpdir, &sh.spill)
+            } else {
+                let clen = clen_opt.unwrap_or(leftover.len() as u64);
+                read_body_fixed(&mut s, &leftover, clen, max_upload, &sh.cfg.tmpdir, &sh.spill)
+            };
+            let data = match data {
+                Err(e) if server::spill_full(&e) => {
+                    send_early_json(&mut s, 503, "Service Unavailable", "{\"error\":\"upload capacity exhausted; retry later\"}")?;
+                    return Ok(());
+                }
+                result => result?,
+            };
+            let Some(data) = data else {
+                send_early_json(&mut s, 413, "Payload Too Large", "{\"error\":\"stream size limit exceeded\"}")?;
+                return Ok(());
+            };
+            let raw = data.data.as_slice();
+            let payload = if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
+                extract_multipart_files(raw, ct).into_iter().next().map(|p| p.bytes).unwrap_or(raw)
+            } else {
+                raw
+            };
+
+            if reject_infected {
+                let (rep, _, _, _) = server::scan_slice_with_limits(
+                    sh,
+                    payload,
+                    false,
+                    &sh.cfg.limits,
+                    false,
+                    sh.cfg.url_policy,
+                    sh.cfg.sim,
+                    sh.cfg.ml_policy,
+                );
+                if !rep.matches.is_empty() {
+                    let m_json = rep.matches.iter().map(|m| json_escape(m)).collect::<Vec<_>>().join(",");
+                    send_json(
+                        &mut s,
+                        422,
+                        "Unprocessable Entity",
+                        &format!("{{\"error\":\"infected upload rejected before CDR\",\"matches\":[{m_json}]}}"),
+                    )?;
+                    return Ok(());
+                }
+            }
+
+            let opts = crate::cdr::CdrOptions {
+                strip_prompts,
+                strict: strict_cdr,
+            };
+            match crate::cdr::sanitize(payload, &opts) {
+                Ok(res) => {
+                    let orig_h = blake3::hash(payload).to_hex().to_string();
+                    let san_h = blake3::hash(&res.sanitized).to_hex().to_string();
+                    if json_mode {
+                        let summary = res.summary_json(&orig_h, &san_h);
+                        let b64 = b64_encode(&res.sanitized);
+                        let body = format!("{},\"sanitized_base64\":{}}}", &summary[..summary.len() - 1], json_escape(&b64));
+                        send_json(&mut s, 200, "OK", &body)?;
+                    } else {
+                        let extra = vec![
+                            ("X-Scour-CDR-Format", res.format.to_string()),
+                            ("X-Scour-CDR-Modified", res.modified.to_string()),
+                            ("X-Scour-CDR-Actions", res.actions.join(",")),
+                            ("X-Scour-Prompt-Score", format!("{:.4}", res.prompt_report.score)),
+                            ("X-Scour-Prompt-Alert", res.prompt_report.alert.to_string()),
+                            ("X-Scour-Original-Blake3", orig_h),
+                            ("X-Scour-Sanitized-Blake3", san_h),
+                        ];
+                        send_binary_with_headers(&mut s, 200, "OK", res.content_type, &extra, &res.sanitized)?;
+                    }
+                }
+                Err(e) => {
+                    send_json(&mut s, 415, "Unsupported Media Type", &format!("{{\"error\":{}}}", json_escape(&format!("{e:#}"))))?;
+                }
+            }
+        }
+        (_, "/health" | "/stats" | "/metrics" | "/reload" | "/scan" | "/sanitize" | "/url" | "/url/reload") => {
             send_json(&mut s, 405, "Method Not Allowed", "{\"error\":\"method not allowed\"}")?;
         }
         _ => {

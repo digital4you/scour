@@ -524,7 +524,8 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
         | (limits.alert_svg_script as u16) << 3 | (limits.alert_polyglot as u16) << 4
         | (limits.alert_lnk as u16) << 5 | (limits.alert_exceeds_max as u16) << 6
         | (limits.phishing as u16) << 7 | (limits.phishing_opts.ssl as u16) << 9 | (limits.phishing_opts.cloak as u16) << 10
-        | (limits.file_heuristics as u16) << 11;
+        | (limits.file_heuristics as u16) << 11
+        | (limits.alert_prompt_injection as u16) << 13;
     let h = ResultCache::hash_data(slice);
     let hex_hash = crate::cvd::hex(&h);
     let detailed_mail = attachment_details && crate::filetype::detect_with(slice, db.file_types()) == crate::filetype::Kind::Mail;
@@ -601,6 +602,7 @@ pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, 
                 heuristics: None,
                 ml: None,
                 assessment: None,
+                prompt_shield: None,
             };
             (rep, Vec::new(), true)
         }

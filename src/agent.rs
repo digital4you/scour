@@ -121,6 +121,7 @@ struct AgentState {
     timemachine: Mutex<crate::timemachine::TimeMachine>,
     edr_findings: RwLock<Vec<crate::edr::ProcessFinding>>,
     last_posture: RwLock<Option<crate::posture::PostureReport>>,
+    net_policy: RwLock<(String, std::collections::HashSet<String>, std::collections::HashSet<String>)>,
     honey_dir: PathBuf,
     hub: Mutex<EventHub>,
     suppressed: Mutex<HashMap<PathBuf, Instant>>,
@@ -2065,6 +2066,107 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                 }
             }
         }
+        ("GET", "/agent/shield") => {
+            let inv = crate::shield::list_shield_apps();
+            send_http(&mut stream, 200, "OK", "application/json", &inv.to_json());
+        }
+        ("POST", "/agent/shield") => {
+            let app = json_get_str(&body, "app").unwrap_or_default();
+            let enable = json_get_bool(&body, "enable").unwrap_or(true);
+            match crate::shield::set_app_shield(&app, enable, None) {
+                Ok(status) => {
+                    let resp = format!(
+                        "{{\"ok\":true,\"id\":{},\"name\":{},\"desktop_id\":{},\"shielded\":{}}}",
+                        json_escape(&status.id),
+                        json_escape(&status.name),
+                        json_escape(&status.desktop_id),
+                        status.shielded
+                    );
+                    send_http(&mut stream, 200, "OK", "application/json", &resp);
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                    send_http(&mut stream, 400, "Bad Request", "application/json", &resp);
+                }
+            }
+        }
+        ("GET", "/agent/netgraph") => {
+            let (mode, blocked, allowed) = st.net_policy.read().unwrap().clone();
+            let snap = crate::net_graph::snapshot_attack_graph(&mode, &blocked, &allowed);
+            send_http(&mut stream, 200, "OK", "application/json", &snap.to_json());
+        }
+        ("POST", "/agent/netgraph/policy") => {
+            let mut pol = st.net_policy.write().unwrap();
+            if let Some(m) = json_get_str(&body, "enforcement_mode") {
+                if m == "monitor" || m == "enforce" {
+                    pol.0 = m;
+                }
+            }
+            if let (Some(app), Some(action)) = (json_get_str(&body, "app"), json_get_str(&body, "action")) {
+                let key = app.to_ascii_lowercase();
+                pol.1.remove(&key);
+                pol.2.remove(&key);
+                if action == "block" {
+                    pol.1.insert(key);
+                } else if action == "allow" {
+                    pol.2.insert(key);
+                }
+            }
+            let mode = pol.0.clone();
+            let blocked_n = pol.1.len();
+            let allowed_n = pol.2.len();
+            drop(pol);
+            let resp = format!(
+                "{{\"ok\":true,\"enforcement_mode\":{},\"blocked_apps\":{blocked_n},\"allowed_apps\":{allowed_n}}}",
+                json_escape(&mode)
+            );
+            send_http(&mut stream, 200, "OK", "application/json", &resp);
+        }
+        ("GET", "/agent/ai-models") => {
+            send_http(&mut stream, 200, "OK", "application/json", &crate::soc::list_ai_models_json());
+        }
+        ("POST", "/agent/ai-models") => {
+            let action = json_get_str(&body, "action").unwrap_or_else(|| "download".into());
+            let id = json_get_str(&body, "id").unwrap_or_else(|| "lfm2.5-1.2b".into());
+            if action == "remove" {
+                match crate::soc::remove_ai_model(&id) {
+                    Ok(removed) => {
+                        let resp = format!("{{\"ok\":true,\"id\":{},\"removed\":{removed}}}", json_escape(&id));
+                        send_http(&mut stream, 200, "OK", "application/json", &resp);
+                    }
+                    Err(e) => {
+                        let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                        send_http(&mut stream, 400, "Bad Request", "application/json", &resp);
+                    }
+                }
+            } else {
+                // Trigger background download so the Control API stays responsive
+                let id_clone = id.clone();
+                let st_bg = Arc::clone(&st);
+                std::thread::spawn(move || {
+                    match crate::soc::download_ai_model(&id_clone) {
+                        Ok(path) => {
+                            let ev = format!(
+                                "{{\"type\":\"ai_model_ready\",\"id\":{},\"path\":{}}}",
+                                json_escape(&id_clone),
+                                json_escape(&path.display().to_string())
+                            );
+                            st_bg.hub.lock().unwrap().publish(ev);
+                        }
+                        Err(e) => {
+                            let ev = format!(
+                                "{{\"type\":\"ai_model_error\",\"id\":{},\"error\":{}}}",
+                                json_escape(&id_clone),
+                                json_escape(&format!("{e:#}"))
+                            );
+                            st_bg.hub.lock().unwrap().publish(ev);
+                        }
+                    }
+                });
+                let resp = format!("{{\"ok\":true,\"started\":true,\"id\":{}}}", json_escape(&id));
+                send_http(&mut stream, 202, "Accepted", "application/json", &resp);
+            }
+        }
         _ => send_http(&mut stream, 404, "Not Found", "application/json", "{\"error\":\"not found\"}"),
     }
 }
@@ -2242,6 +2344,11 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         timemachine: Mutex::new(tm),
         edr_findings: RwLock::new(Vec::new()),
         last_posture: RwLock::new(None),
+        net_policy: RwLock::new((
+            "monitor".to_string(),
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        )),
         honey_dir,
         hub: Mutex::new(EventHub::new()),
         suppressed: Mutex::new(HashMap::new()),

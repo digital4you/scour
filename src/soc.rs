@@ -11,8 +11,197 @@
 #[cfg(feature = "endpoint")]
 use anyhow::Context;
 use anyhow::{bail, Result};
+use std::path::{Path, PathBuf};
 #[cfg(feature = "endpoint")]
 use std::time::Duration;
+
+/// Empirically benchmarked (Benchmark F) optional local on-device analyst GGUF presets.
+/// Never bundled inside the binary; strictly opt-in download for post-detection explanations
+/// (Scour's deterministic engines always own the verdict to preserve 0% FP).
+#[derive(Clone, Copy, Debug)]
+pub struct AiModelPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub filename: &'static str,
+    pub url: &'static str,
+    pub size_mb: u32,
+    pub license: &'static str,
+    pub languages: &'static str,
+    pub cpu_tok_s: &'static str,
+    pub summary: &'static str,
+}
+
+pub const AI_MODEL_PRESETS: &[AiModelPreset] = &[
+    AiModelPreset {
+        id: "lfm2.5-1.2b",
+        name: "LiquidAI LFM2.5 1.2B Instruct (Recommended)",
+        filename: "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+        size_mb: 697,
+        license: "LFM Open License v1.0 (<$10M revenue)",
+        languages: "EN, DE, FR, ES, JA, KO",
+        cpu_tok_s: "~70 tok/s (4 CPU threads)",
+        summary: "Fastest <1GB hybrid model with native English & German incident briefings (<2s)",
+    },
+    AiModelPreset {
+        id: "qwen2.5-coder-1.5b",
+        name: "Qwen2.5-Coder 1.5B Instruct (Apache-2.0)",
+        filename: "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+        url: "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+        size_mb: 1066,
+        license: "Apache-2.0",
+        languages: "EN (code-focused)",
+        cpu_tok_s: "~50 tok/s (4 CPU threads)",
+        summary: "Pure Apache-2.0 code specialist with strongest IOC & script deobfuscation recall",
+    },
+];
+
+pub fn ai_models_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("SCOUR_MODELS_DIR") {
+        return PathBuf::from(d);
+    }
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("scour/models")
+}
+
+pub fn list_ai_models_json() -> String {
+    let q = crate::http::json_escape;
+    let dir = ai_models_dir();
+    let has_llama_cli = find_llama_cli().is_some();
+    let items: Vec<String> = AI_MODEL_PRESETS
+        .iter()
+        .map(|m| {
+            let p = dir.join(m.filename);
+            let installed = p.is_file() && std::fs::metadata(&p).map(|md| md.len() > (50 << 20)).unwrap_or(false);
+            format!(
+                "{{\"id\":{},\"name\":{},\"filename\":{},\"size_mb\":{},\"license\":{},\"languages\":{},\"cpu_tok_s\":{},\"summary\":{},\"installed\":{},\"path\":{}}}",
+                q(m.id),
+                q(m.name),
+                q(m.filename),
+                m.size_mb,
+                q(m.license),
+                q(m.languages),
+                q(m.cpu_tok_s),
+                q(m.summary),
+                installed,
+                q(&p.display().to_string())
+            )
+        })
+        .collect();
+    format!(
+        "{{\"models_dir\":{},\"llama_cli_available\":{},\"models\":[{}]}}",
+        q(&dir.display().to_string()),
+        has_llama_cli,
+        items.join(",")
+    )
+}
+
+#[cfg(feature = "endpoint")]
+pub fn download_ai_model(preset_id: &str) -> Result<PathBuf> {
+    let preset = AI_MODEL_PRESETS
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(preset_id))
+        .ok_or_else(|| anyhow::anyhow!("unknown AI model preset {preset_id:?} (use lfm2.5-1.2b or qwen2.5-coder-1.5b)"))?;
+    let dir = ai_models_dir();
+    std::fs::create_dir_all(&dir)?;
+    let dst = dir.join(preset.filename);
+    if dst.is_file() && std::fs::metadata(&dst).map(|m| m.len() > (50 << 20)).unwrap_or(false) {
+        return Ok(dst);
+    }
+    let tmp = dir.join(format!("{}.part", preset.filename));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(900)))
+        .build()
+        .into();
+    let mut resp = agent
+        .get(preset.url)
+        .header("User-Agent", "scour/0.7")
+        .call()
+        .with_context(|| format!("downloading {}", preset.url))?;
+    let mut reader = resp.body_mut().as_reader();
+    let mut file = std::fs::File::create(&tmp)?;
+    std::io::copy(&mut reader, &mut file)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &dst)?;
+    Ok(dst)
+}
+
+#[cfg(not(feature = "endpoint"))]
+pub fn download_ai_model(_preset_id: &str) -> Result<PathBuf> {
+    bail!("built without endpoint HTTP feature")
+}
+
+pub fn remove_ai_model(preset_id: &str) -> Result<bool> {
+    let preset = AI_MODEL_PRESETS
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(preset_id))
+        .ok_or_else(|| anyhow::anyhow!("unknown AI model preset {preset_id:?}"))?;
+    let p = ai_models_dir().join(preset.filename);
+    if p.is_file() {
+        std::fs::remove_file(&p)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn find_llama_cli() -> Option<PathBuf> {
+    for cand in ["llama-cli", "llama-completion"] {
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let p = dir.join(cand);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_installed_gguf(preferred: Option<&str>) -> Option<(String, PathBuf)> {
+    let dir = ai_models_dir();
+    if let Some(pref) = preferred {
+        if let Some(m) = AI_MODEL_PRESETS.iter().find(|p| p.id.eq_ignore_ascii_case(pref) || p.filename.eq_ignore_ascii_case(pref)) {
+            let path = dir.join(m.filename);
+            if path.is_file() {
+                return Some((m.id.to_string(), path));
+            }
+        }
+    }
+    for m in AI_MODEL_PRESETS {
+        let path = dir.join(m.filename);
+        if path.is_file() {
+            return Some((m.id.to_string(), path));
+        }
+    }
+    None
+}
+
+fn query_local_gguf(gguf: &Path, req: &SocRequest, det_summary: &str) -> Result<String> {
+    let cli = find_llama_cli().ok_or_else(|| anyhow::anyhow!("llama-cli not installed in PATH"))?;
+    let snippet_clean: String = req.snippet.as_deref().unwrap_or("").chars().take(1600).collect();
+    // Grounded prompt: deterministic verdict & detections are fixed by Scour (prevents LLM FP/hallucinations!)
+    let prompt = format!(
+        "You are an offline endpoint threat briefer. Scour's deterministic engines ALREADY classified this artifact. \
+         Do NOT invent IPs or URLs not present below. In 3-4 short bullets, explain the likely behavior and next action.\n\
+         File: {} ({})\nConfirmed detections: {:?}\nSummary: {}\nSnippet:\n{}",
+        req.path, req.detected_type, req.matches, det_summary, snippet_clean
+    );
+    let out = std::process::Command::new(cli)
+        .args(["-m", &gguf.display().to_string(), "-t", "4", "-n", "160", "--temp", "0.1", "--single-turn", "-p", &prompt])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        bail!("llama-cli exited with {}", out.status);
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(text)
+}
 
 #[derive(Clone, Debug)]
 pub struct SocRequest {
@@ -133,12 +322,21 @@ pub fn analyze_incident(req: &SocRequest) -> SocDossier {
         .or_else(|| std::env::var("SCOUR_AI_MODEL").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| Some("qwen2.5-coder:3b".to_string()));
 
-    let (llm_used, llm_analysis) = match (&llm_url, &llm_model) {
+    let (llm_used, llm_model_used, llm_analysis) = match (&llm_url, &llm_model) {
         (Some(url), Some(model)) => match query_local_llm(url, model, req, &summary) {
-            Ok(ans) => (true, Some(ans)),
-            Err(e) => (false, Some(format!("Local LLM unreachable ({e:#}); showing deterministic SOC analysis."))),
+            Ok(ans) => (true, Some(model.clone()), Some(ans)),
+            Err(e) => (false, None, Some(format!("Local LLM unreachable ({e:#}); showing deterministic SOC analysis."))),
         },
-        _ => (false, None),
+        _ => {
+            if let Some((preset_id, gguf_path)) = find_installed_gguf(req.llm_model.as_deref()) {
+                match query_local_gguf(&gguf_path, req, &summary) {
+                    Ok(ans) if !ans.is_empty() => (true, Some(preset_id), Some(ans)),
+                    _ => (false, None, None),
+                }
+            } else {
+                (false, None, None)
+            }
+        }
     };
 
     SocDossier {
@@ -147,7 +345,7 @@ pub fn analyze_incident(req: &SocRequest) -> SocDossier {
         mitre_tactics: tactics,
         recommendations: recs,
         llm_used,
-        llm_model: llm_used.then_some(llm_model.unwrap_or_default()),
+        llm_model: llm_model_used,
         llm_analysis,
     }
 }

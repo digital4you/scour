@@ -92,6 +92,30 @@ USAGE:
       Layer 6 Virtual Patching: execute any command inside a real Linux kernel Landlock sandbox
       that restricts filesystem reads/writes even if the program has an unpatched 0-day RCE.
 
+  scour shield [--profile vault|viewer|browser|dev|strict] [--no-net] [--deny PATH] -- CMD...
+  scour shield list [--json] | enable APP | disable APP
+      Proactive Landlock Vault Shield: runs any desktop app normally while physically blocking
+      kernel access to Credential Vault (~/.ssh, ~/.aws, ~/.gnupg, keyrings) & Persistence paths
+      (~/.config/autostart, ~/.config/systemd, ~/.local/bin). Also manages user .desktop wrappers.
+
+  scour sanitize [-o OUT] [--strict] [--no-strip-prompts] [--json] FILE
+      Pure-Rust Content Disarm & Reconstruction (CDR) + AI Prompt-Injection Shield: rebuilds
+      images (PNG/JPEG/GIF/BMP/TIFF/WebP), disarms PDFs (JS/OpenAction/Launch/XFA/polyglots),
+      reconstructs OOXML (DOCX/XLSX/PPTX macros/external rels/DDE), cleans SVG/HTML, and strips
+      invisible Unicode steganography & hidden prompt injections.
+
+  scour emu [--max-insns N] [--json] FILE
+      Zero-OS-Execution Pure-Rust x86_64 Micro-Emulator: safely emulates suspect decrypt stubs
+      in a bounded 256 KiB memory array (<= 50k instructions) to unpack hidden C2 URLs & payloads.
+
+  scour netgraph [--json]
+      Live Kernel Network Telemetry & Attack Graph: correlates active outbound sockets with PID
+      lineage, detects suspicious C2 / LOLBin / memfd network activity, and probes eBPF BTF readiness.
+
+  scour ai-model list|download ID|remove ID [--json]
+      Optional local on-device analyst GGUF presets (e.g. lfm2.5-1.2b, qwen2.5-coder-1.5b) for
+      offline plain-English/German incident briefings (never bundled; strictly opt-in).
+
   scour vaccine [--out-dir DIR] [--reason TEXT] [--no-verify] [--json] FILE
       Layer 7A Self-Immunization: synthesize a verified Zero-FP Auto-YARA + TLSH vaccine rule
       from a confirmed zero-day sample (tested against local clean binaries before saving).
@@ -314,6 +338,7 @@ impl Args {
         if self.has("--alert-svg-script") { l.alert_svg_script = true; }
         if self.has("--alert-polyglot") { l.alert_polyglot = true; }
         if self.has("--alert-lnk") { l.alert_lnk = true; }
+        if self.has("--alert-prompt-injection") { l.alert_prompt_injection = true; }
         if let Some(v) = self.take("--phishing") { l.phishing = scour::url::extract::Policy::parse(&v).context("--phishing")?; }
         if self.has("--alert-phishing-ssl") { l.phishing_opts.ssl = true; }
         if self.has("--alert-phishing-cloak") { l.phishing_opts.cloak = true; }
@@ -742,6 +767,197 @@ fn run() -> Result<()> {
                 bail!("usage: scour confine --profile reader|media|browser|builder|strict -- CMD [ARGS...]");
             }
             scour::posture::confine_and_exec(&profile, &cmd_args)?;
+        }
+        "shield" => {
+            let json = args.has("--json");
+            let no_net = args.has("--no-net");
+            let profile = args.take("--profile").unwrap_or_else(|| "vault".into());
+            let extra_deny: Vec<PathBuf> = args.take_all("--deny").into_iter().map(PathBuf::from).collect();
+            let sub = args.0.first().map(|s| s.as_str()).unwrap_or("");
+            match sub {
+                "list" | "status" => {
+                    let inv = scour::shield::list_shield_apps();
+                    if json {
+                        println!("{}", inv.to_json());
+                    } else {
+                        println!(
+                            "Vault Shield: supported={} (Landlock ABI v{}, {} protected vault/persistence rules)",
+                            inv.supported, inv.landlock_abi, inv.vault_rules
+                        );
+                        for app in &inv.apps {
+                            println!(
+                                "  [{}] {:12} {:26} ({})",
+                                if app.shielded { "SHIELDED" } else { "   off  " },
+                                app.id,
+                                app.name,
+                                app.desktop_id
+                            );
+                        }
+                    }
+                }
+                "enable" | "disable" => {
+                    let enable = sub == "enable";
+                    let app = args.0.get(1).context("usage: scour shield enable|disable APP")?;
+                    let status = scour::shield::set_app_shield(app, enable, None)?;
+                    if json {
+                        println!(
+                            "{{\"id\":{},\"desktop_id\":{},\"shielded\":{}}}",
+                            scour::http::json_escape(&status.id),
+                            scour::http::json_escape(&status.desktop_id),
+                            status.shielded
+                        );
+                    } else {
+                        println!(
+                            "{} Vault Shield for {} ({})",
+                            if status.shielded { "Enabled" } else { "Disabled" },
+                            status.name,
+                            status.desktop_id
+                        );
+                    }
+                }
+                _ => {
+                    let mut cmd_args = args.0;
+                    if let Some(pos) = cmd_args.iter().position(|a| a == "--") {
+                        cmd_args.drain(..=pos);
+                    }
+                    if cmd_args.is_empty() {
+                        bail!("usage: scour shield [list|enable APP|disable APP] | [--profile vault|viewer] [--no-net] -- CMD [ARGS...]");
+                    }
+                    scour::shield::shield_and_exec(&profile, &extra_deny, no_net, &cmd_args)?;
+                }
+            }
+        }
+        "sanitize" => {
+            let out_path = args.take("-o").or_else(|| args.take("--output")).map(PathBuf::from);
+            let strict = args.has("--strict");
+            let strip_prompts = !args.has("--no-strip-prompts");
+            let json = args.has("--json");
+            if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
+                bail!("unknown option {flag}");
+            }
+            let target = args.0.first().context("usage: scour sanitize [-o OUT] [--strict] [--json] FILE")?;
+            let data = std::fs::read(target).with_context(|| format!("reading {target}"))?;
+            let opts = scour::cdr::CdrOptions { strip_prompts, strict };
+            let res = scour::cdr::sanitize(&data, &opts)?;
+            let orig_h = blake3::hash(&data).to_hex().to_string();
+            let san_h = blake3::hash(&res.sanitized).to_hex().to_string();
+            if let Some(outp) = &out_path {
+                std::fs::write(outp, &res.sanitized)
+                    .with_context(|| format!("writing sanitized file {}", outp.display()))?;
+            }
+            if json {
+                println!("{}", res.summary_json(&orig_h, &san_h));
+            } else {
+                println!(
+                    "CDR [{}]: {} -> {} bytes (modified={}) actions=[{}] prompt_score={:.3} alert={}",
+                    res.format,
+                    res.original_len,
+                    res.sanitized.len(),
+                    res.modified,
+                    res.actions.join(", "),
+                    res.prompt_report.score,
+                    res.prompt_report.alert
+                );
+                if let Some(outp) = out_path {
+                    println!("Saved sanitized output -> {}", outp.display());
+                }
+            }
+        }
+        "emu" => {
+            let max_insns = args.take("--max-insns").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50_000);
+            let json = args.has("--json");
+            let target = args.0.first().context("usage: scour emu [--max-insns N] [--json] FILE")?;
+            let data = std::fs::read(target).with_context(|| format!("reading {target}"))?;
+            let rep = scour::ml::micro_emu::emulate_x86_64(&data, max_insns);
+            if json {
+                println!("{}", rep.to_json());
+            } else {
+                println!(
+                    "Micro-Emu: {} insns, {} writes, unpacked {} bytes in {} us ({})",
+                    rep.instructions,
+                    rep.mem_writes,
+                    rep.unpacked_bytes.len(),
+                    rep.elapsed_us,
+                    rep.halted_reason
+                );
+                for ioc in &rep.suspicious_iocs {
+                    println!("  IOC: {ioc}");
+                }
+            }
+        }
+        "netgraph" => {
+            let json = args.has("--json");
+            let snap = scour::net_graph::snapshot_attack_graph(
+                "monitor",
+                &std::collections::HashSet::new(),
+                &std::collections::HashSet::new(),
+            );
+            if json {
+                println!("{}", snap.to_json());
+            } else {
+                println!(
+                    "Attack Graph: {} outbound connections ({} flagged) | sensor={} kernel={} btf={} bpf_lsm={} cap_bpf={}",
+                    snap.total_connections,
+                    snap.flagged_connections,
+                    snap.ebpf.active_sensor,
+                    snap.ebpf.kernel_release,
+                    snap.ebpf.btf_available,
+                    snap.ebpf.bpf_lsm_enabled,
+                    snap.ebpf.cap_bpf,
+                );
+                for c in snap.connections.iter().take(20) {
+                    println!(
+                        "  [risk={:3}] {}({}) <- {}({}) {} -> {}:{} [{}] {:?}",
+                        c.risk_score, c.comm, c.pid, c.parent_comm, c.ppid, c.proto, c.remote_addr, c.remote_port, c.policy_action, c.risk_signals
+                    );
+                }
+            }
+        }
+        "ai-model" => {
+            let json = args.has("--json");
+            let sub = args.0.first().map(|s| s.as_str()).unwrap_or("list");
+            match sub {
+                "list" => {
+                    if json {
+                        println!("{}", scour::soc::list_ai_models_json());
+                    } else {
+                        let dir = scour::soc::ai_models_dir();
+                        println!("Optional Local AI Analyst Models ({}):", dir.display());
+                        for m in scour::soc::AI_MODEL_PRESETS {
+                            let inst = dir.join(m.filename).is_file();
+                            println!(
+                                "  [{}] {:20} {:4} MB | {} | {} | {}",
+                                if inst { "INSTALLED" } else { "available" },
+                                m.id,
+                                m.size_mb,
+                                m.cpu_tok_s,
+                                m.license,
+                                m.summary
+                            );
+                        }
+                    }
+                }
+                "download" => {
+                    let id = args.0.get(1).context("usage: scour ai-model download lfm2.5-1.2b|qwen2.5-coder-1.5b")?;
+                    eprintln!("Downloading optional local AI analyst model {id}...");
+                    let path = scour::soc::download_ai_model(id)?;
+                    if json {
+                        println!("{{\"ok\":true,\"id\":{},\"path\":{}}}", scour::http::json_escape(id), scour::http::json_escape(&path.display().to_string()));
+                    } else {
+                        println!("Installed {id} -> {}", path.display());
+                    }
+                }
+                "remove" => {
+                    let id = args.0.get(1).context("usage: scour ai-model remove ID")?;
+                    let removed = scour::soc::remove_ai_model(id)?;
+                    if json {
+                        println!("{{\"ok\":true,\"id\":{},\"removed\":{removed}}}", scour::http::json_escape(id));
+                    } else {
+                        println!("Removed {id}: {removed}");
+                    }
+                }
+                other => bail!("unknown ai-model subcommand {other:?} (use list|download|remove)"),
+            }
         }
         "vaccine" => {
             let out_dir = args.take("--out-dir").map(PathBuf::from);

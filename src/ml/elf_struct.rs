@@ -191,6 +191,13 @@ pub fn analyze_elf_structure(data: &[u8]) -> ElfStructSignals {
         }
     }
 
+    // Detect clean Go/Rust runtime metadata so legitimate stripped Go/Rust system tools (e.g. rootlesskit, docker)
+    // do not receive spurious static-binary penalties.
+    let head_scan = &data[..data.len().min(1 << 20)];
+    let is_go_or_rust = memchr::memmem::find(head_scan, b"\xff Go buildinf:").is_some()
+        || memchr::memmem::find(head_scan, b".gopclntab").is_some()
+        || memchr::memmem::find(head_scan, b"rustc/").is_some();
+
     if has_rwx_load {
         out.score_delta += 0.08;
         out.signals.push("elf_rwx_load_segment");
@@ -217,8 +224,8 @@ pub fn analyze_elf_structure(data: &[u8]) -> ElfStructSignals {
         }
     }
 
-    // Static ELF with multiple high-risk implant markers
-    if !has_interp && e_phnum >= 2 {
+    // Static ELF (non-Go/Rust) with multiple high-risk implant markers
+    if !has_interp && !is_go_or_rust && e_phnum >= 2 {
         let scan = &data[..data.len().min(512 << 10)];
         let markers: &[&[u8]] = &[
             b"/etc/ld.so.preload",
@@ -228,6 +235,7 @@ pub fn analyze_elf_structure(data: &[u8]) -> ElfStructSignals {
             b"/dev/shm/",
             b"authorized_keys",
             b"/proc/self/exe",
+            b"ptrace",
         ];
         let hits = markers
             .iter()

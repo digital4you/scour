@@ -5,6 +5,8 @@
 //! and bitset categorical splits, exact NaN/zero missing-value handling, and zero-overhead
 //! Saabas feature-group contribution attribution during the same tree walk.
 
+use super::mlp::TabularMlp;
+use super::oblivious::ObliviousForest;
 use anyhow::{bail, Context, Result};
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -13,8 +15,9 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 pub const SCML_MAGIC: [u8; 8] = *b"SCML\x01\x00\x00\x00";
-/// Safety cap on decompressed `.scml` payload (64 MiB).
-const MAX_PAYLOAD_BYTES: usize = 64 << 20;
+pub const SCML_MAGIC_V2: [u8; 8] = *b"SCML\x02\x00\x00\x00";
+/// Safety cap on decompressed `.scml` payload (256 MiB for multi-family v3 bundles).
+const MAX_PAYLOAD_BYTES: usize = 256 << 20;
 
 /// Specialist model routing tag stored in `.scml` bundles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,6 +32,8 @@ pub enum ModelKind {
     PeFallback = 7,
     AllFallback = 8,
     Script = 9,
+    PdfStruct = 10,
+    ApkStruct = 11,
 }
 
 impl ModelKind {
@@ -43,6 +48,8 @@ impl ModelKind {
             7 => Self::PeFallback,
             8 => Self::AllFallback,
             9 => Self::Script,
+            10 => Self::PdfStruct,
+            11 => Self::ApkStruct,
             other => bail!("unknown .scml model kind {other}"),
         })
     }
@@ -58,7 +65,9 @@ impl ModelKind {
             "pe" | "pe_fallback" => Self::PeFallback,
             "all" | "fallback" | "all_fallback" => Self::AllFallback,
             "script" | "scripts" => Self::Script,
-            other => bail!("unknown ML specialist kind {other:?}: use win32, win64, dotnet, elf, pdf, apk, script, pe, or all"),
+            "pdf_struct" | "pdf-struct" => Self::PdfStruct,
+            "apk_struct" | "apk-struct" => Self::ApkStruct,
+            other => bail!("unknown ML specialist kind {other:?}: use win32, win64, dotnet, elf, pdf, apk, script, pdf_struct, apk_struct, pe, or all"),
         })
     }
 
@@ -73,6 +82,8 @@ impl ModelKind {
             Self::PeFallback => "pe",
             Self::AllFallback => "all",
             Self::Script => "script",
+            Self::PdfStruct => "pdf_struct",
+            Self::ApkStruct => "apk_struct",
         }
     }
 
@@ -83,8 +94,8 @@ impl ModelKind {
             Self::Win64 => "Win64",
             Self::DotNet => "DotNet",
             Self::Elf => "ELF",
-            Self::Pdf => "PDF",
-            Self::Apk => "APK",
+            Self::Pdf | Self::PdfStruct => "PDF",
+            Self::Apk | Self::ApkStruct => "APK",
             Self::PeFallback => "PE",
             Self::AllFallback => "Generic",
             Self::Script => "Script",
@@ -274,6 +285,126 @@ pub(crate) fn f64_to_exact_f32_le(t: f64) -> f32 {
     }
 }
 
+/// Scour-ML v3 multi-family, cascaded, and OOD-disagreement sidecar attached to a `GbdtModel`.
+#[derive(Clone, Debug)]
+pub struct GodSidecar {
+    /// Ultra-fast Stage-1 Gatekeeper GBDT (~150-200 trees, L48) clearing obvious clean files in ~25 us.
+    pub stage1_gate: Option<Box<GbdtModel>>,
+    /// Logit threshold below which Stage-1 Gate exits early (calibrated at >=99.95% recall).
+    pub stage1_gate_logit: f32,
+    /// Optional CatBoost-style branchless Oblivious (Symmetric) Decision Tree Forest.
+    pub oblivious: Option<ObliviousForest>,
+    /// Meta-fusion weight on `oblivious` logit.
+    pub weight_oblivious: f32,
+    /// Optional Int8-Quantized Residual Tabular MLP.
+    pub mlp: Option<TabularMlp>,
+    /// Meta-fusion weight on `mlp` logit.
+    pub weight_mlp: f32,
+    /// Meta-fusion weight on parent `GbdtModel` (multi-view + focal leaf-wise ensemble) logit.
+    pub weight_gbdt: f32,
+    /// Chronologically calibrated meta-fusion bias offset.
+    pub meta_bias: f32,
+    /// Optional separate Structure-View / Byte-View tree boundaries `(end_tree_idx, raw_weight)`
+    /// inside parent `GbdtModel` so runtime disagreement can detect byte-padded / spoofed evasion.
+    pub view_spans: Vec<(u32, f32)>,
+}
+
+/// Output of `GbdtModel::evaluate_god`: fused probability + logit + cross-family OOD disagreement.
+#[derive(Clone, Copy, Debug)]
+pub struct GodEval {
+    pub logit: f64,
+    pub score: f32,
+    /// Standard deviation of logits across independent model families / views (high => OOD/evasion).
+    pub disagreement: f32,
+    /// Whether Stage-1 fast gate cleared the file without running Stage-2.
+    pub stage1_cleared: bool,
+}
+
+impl GodSidecar {
+    fn write_to(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.stage1_gate_logit.to_le_bytes());
+        out.extend_from_slice(&self.weight_gbdt.to_le_bytes());
+        out.extend_from_slice(&self.weight_oblivious.to_le_bytes());
+        out.extend_from_slice(&self.weight_mlp.to_le_bytes());
+        out.extend_from_slice(&self.meta_bias.to_le_bytes());
+
+        out.extend_from_slice(&(self.view_spans.len() as u16).to_le_bytes());
+        for &(end_t, w) in &self.view_spans {
+            out.extend_from_slice(&end_t.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+
+        match &self.stage1_gate {
+            Some(g) => {
+                out.push(1);
+                g.write_core(out);
+            }
+            None => out.push(0),
+        }
+        match &self.oblivious {
+            Some(cb) => {
+                out.push(1);
+                cb.write_to(out);
+            }
+            None => out.push(0),
+        }
+        match &self.mlp {
+            Some(m) => {
+                out.push(1);
+                m.write_to(out);
+            }
+            None => out.push(0),
+        }
+    }
+
+    fn read_from(cur: &mut &[u8]) -> Result<Self> {
+        let stage1_gate_logit = take_f32(cur)?;
+        let weight_gbdt = take_f32(cur)?;
+        let weight_oblivious = take_f32(cur)?;
+        let weight_mlp = take_f32(cur)?;
+        let meta_bias = take_f32(cur)?;
+
+        let n_spans = take_u16(cur)? as usize;
+        if n_spans > 64 {
+            bail!("unreasonable view_spans count {n_spans}");
+        }
+        let mut view_spans = Vec::with_capacity(n_spans);
+        for _ in 0..n_spans {
+            let end_t = take_u32(cur)?;
+            let w = take_f32(cur)?;
+            view_spans.push((end_t, w));
+        }
+
+        let stage1_gate = if take_u8(cur)? != 0 {
+            Some(Box::new(GbdtModel::read_core(cur)?))
+        } else {
+            None
+        };
+        let oblivious = if take_u8(cur)? != 0 {
+            Some(ObliviousForest::read_from(cur)?)
+        } else {
+            None
+        };
+        let mlp = if take_u8(cur)? != 0 {
+            Some(TabularMlp::read_from(cur)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            stage1_gate,
+            stage1_gate_logit,
+            oblivious,
+            weight_oblivious,
+            mlp,
+            weight_mlp,
+            weight_gbdt,
+            meta_bias,
+            view_spans,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GbdtModel {
     pub kind: ModelKind,
@@ -285,6 +416,8 @@ pub struct GbdtModel {
     pub nodes: Vec<Node>,
     pub leaves: Vec<f32>,
     pub cat_words: Vec<u32>,
+    /// Optional Scour-ML v3 tri-family / cascaded sidecar (None for v1/v2 bundles).
+    pub sidecar: Option<Box<GodSidecar>>,
     // Runtime hot-path acceleration structures (built at load time; zero `.scml` format change):
     fast_roots: Vec<i32>,
     fast_nodes: Vec<FastNode>,
@@ -597,8 +730,157 @@ impl GbdtModel {
         }
     }
 
-    /// Merge multiple diverse LightGBM models (e.g. GBDT + ExtraTrees) into one single
-    /// logit-averaged `GbdtModel` with exact Saabas attribution preservation and zero format change.
+    /// Evaluate a Scour-ML v3 God-Mode tri-family + cascaded specialist.
+    ///
+    /// - When a `GodSidecar` with a `stage1_gate` is attached and `!exact_mode`:
+    ///   runs the ~180-tree L48 Stage-1 gate first (~25 us). If `gate_logit < stage1_gate_logit`,
+    ///   returns immediately (`stage1_cleared = true`) without touching Stage-2 trees, CatBoost, or MLP.
+    /// - Otherwise runs the full tri-family ensemble:
+    ///   1. Multi-view + Focal leaf-wise LightGBM (`predict_logit`)
+    ///   2. CatBoost-style branchless `ObliviousForest`
+    ///   3. Int8-quantized Residual `TabularMlp`
+    ///   Fuses logits with chronologically calibrated meta-weights + bias, and computes cross-family
+    ///   logit standard deviation (`disagreement`) as a zero-overhead OOD / evasion detector!
+    pub fn evaluate_god(&self, features: &[f32], prune_below_logit: f64, exact_mode: bool) -> GodEval {
+        let Some(sc) = self.sidecar.as_deref() else {
+            let (logit, _pruned) = if exact_mode {
+                (self.predict_logit(features), false)
+            } else {
+                self.predict_logit_pruned(features, prune_below_logit)
+            };
+            return GodEval {
+                logit,
+                score: sigmoid(logit),
+                disagreement: 0.0,
+                stage1_cleared: false,
+            };
+        };
+
+        // Pillar 2: Ultra-fast Stage-1 Gatekeeper (~25 us) clears obvious clean files safely.
+        if !exact_mode
+            && let Some(gate) = sc.stage1_gate.as_deref()
+        {
+            let g_logit = gate.predict_logit(features);
+            if g_logit < sc.stage1_gate_logit as f64 {
+                return GodEval {
+                    logit: g_logit,
+                    score: sigmoid(g_logit),
+                    disagreement: 0.0,
+                    stage1_cleared: true,
+                };
+            }
+        }
+
+        // Full Stage-2 God-Mode Tri-Family Evaluation:
+        let lgb_logit = self.predict_logit(features);
+        let mut fused = (sc.weight_gbdt as f64) * lgb_logit + (sc.meta_bias as f64);
+        let mut family_logits = [0.0f64; 4];
+        let mut max_fam_logit = lgb_logit;
+        let mut n_fam = 0usize;
+        family_logits[n_fam] = lgb_logit.clamp(-4.0, 4.0);
+        n_fam += 1;
+
+        if let Some(cb) = &sc.oblivious {
+            let cb_logit = cb.predict_logit(features);
+            fused += (sc.weight_oblivious as f64) * cb_logit;
+            if cb_logit > max_fam_logit {
+                max_fam_logit = cb_logit;
+            }
+            family_logits[n_fam] = cb_logit.clamp(-4.0, 4.0);
+            n_fam += 1;
+        }
+        if let Some(mlp) = &sc.mlp {
+            let mlp_logit = mlp.predict_logit(features);
+            fused += (sc.weight_mlp as f64) * mlp_logit;
+            if mlp_logit > max_fam_logit {
+                max_fam_logit = mlp_logit;
+            }
+            family_logits[n_fam] = mlp_logit.clamp(-4.0, 4.0);
+            n_fam += 1;
+        }
+
+        // Cross-family disagreement on bounded logits [-4, +4], gated on at least one family
+        // leaning suspicious (`max_fam_logit > -0.5` or `fused > -1.5`). Prevents clean binaries
+        // where all families strongly agree "clean" (-12 vs -4) from triggering OOD escalation.
+        let mut disagreement = 0.0f32;
+        if n_fam >= 2 && (max_fam_logit > -0.5 || fused > -1.5) {
+            let mean: f64 = family_logits[..n_fam].iter().sum::<f64>() / (n_fam as f64);
+            let var: f64 = family_logits[..n_fam]
+                .iter()
+                .map(|v| {
+                    let d = *v - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (n_fam as f64);
+            disagreement = var.sqrt() as f32;
+        }
+
+        // Pillar 3: Cross-view disagreement check (Struct-View vs Byte-View) on ambiguous/suspicious files
+        if sc.view_spans.len() >= 2 && (fused > -1.5 || max_fam_logit > -0.5) {
+            let view_sigma = self.compute_view_disagreement(features, &sc.view_spans);
+            if view_sigma > disagreement {
+                disagreement = view_sigma;
+            }
+        }
+
+        GodEval {
+            logit: fused,
+            score: sigmoid(fused),
+            disagreement,
+            stage1_cleared: false,
+        }
+    }
+
+    /// Compute bounded logit standard deviation across distinct feature-subspace views stored in `tree_roots`.
+    fn compute_view_disagreement(&self, features: &[f32], spans: &[(u32, f32)]) -> f32 {
+        let mut view_logits = [0.0f64; 16];
+        let mut n_views = 0usize;
+        let mut max_view = f64::NEG_INFINITY;
+        let nodes = &self.nodes;
+        let leaves = &self.leaves;
+        let cats = &self.cat_words;
+        let mut start = 0usize;
+        for &(end_u32, raw_w) in spans {
+            let end = (end_u32 as usize).min(self.tree_roots.len());
+            if end > start && raw_w.abs() > 1e-6 && n_views < view_logits.len() {
+                let mut sum = 0.0f64;
+                for &root in &self.tree_roots[start..end] {
+                    let mut idx = root;
+                    while idx >= 0 {
+                        let n = unsafe { *nodes.get_unchecked(idx as usize) };
+                        let val = features.get(n.feature as usize).copied().unwrap_or(0.0) as f64;
+                        let go_left = eval_split(&n, val, cats);
+                        idx = if go_left { n.left } else { n.right };
+                    }
+                    sum += unsafe { *leaves.get_unchecked((!idx) as usize) } as f64;
+                }
+                // Undo the merge weight so each view is on its natural log-odds scale
+                let v_logit = sum / (raw_w as f64);
+                if v_logit > max_view {
+                    max_view = v_logit;
+                }
+                view_logits[n_views] = v_logit.clamp(-4.0, 4.0);
+                n_views += 1;
+            }
+            start = end;
+        }
+        if n_views < 2 || max_view <= -0.5 {
+            return 0.0;
+        }
+        let mean = view_logits[..n_views].iter().sum::<f64>() / (n_views as f64);
+        let var = view_logits[..n_views]
+            .iter()
+            .map(|v| {
+                let d = *v - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (n_views as f64);
+        var.sqrt() as f32
+    }
+
+    /// Merge multiple diverse LightGBM models with equal `1/N` weights.
     pub fn merge_average(models: Vec<Self>) -> Result<Self> {
         if models.is_empty() {
             bail!("cannot merge empty model list");
@@ -607,7 +889,17 @@ impl GbdtModel {
             return Ok(models.into_iter().next().unwrap());
         }
         let inv_n = 1.0f32 / (models.len() as f32);
-        let first = &models[0];
+        let weighted = models.into_iter().map(|m| (m, inv_n)).collect();
+        Ok(Self::merge_weighted(weighted)?.0)
+    }
+
+    /// Merge multiple LightGBM models with arbitrary positive stacking weights `w_i`,
+    /// preserving exact Saabas attribution and returning `(merged_model, view_spans)`.
+    pub fn merge_weighted(models: Vec<(Self, f32)>) -> Result<(Self, Vec<(u32, f32)>)> {
+        if models.is_empty() {
+            bail!("cannot merge empty model list");
+        }
+        let first = &models[0].0;
         let kind = first.kind;
         let threshold_report = first.threshold_report;
         let threshold_alert = first.threshold_alert;
@@ -617,10 +909,11 @@ impl GbdtModel {
         let mut nodes: Vec<Node> = Vec::new();
         let mut leaves: Vec<f32> = Vec::new();
         let mut cat_words: Vec<u32> = Vec::new();
+        let mut view_spans: Vec<(u32, f32)> = Vec::with_capacity(models.len());
 
-        for m in models {
+        for (m, w) in models {
             feature_dim = feature_dim.max(m.feature_dim);
-            base_logit += m.base_logit * inv_n;
+            base_logit += m.base_logit * w;
             let node_off = nodes.len() as i32;
             let leaf_off = leaves.len() as i32;
             let cat_off = cat_words.len() as u64;
@@ -635,7 +928,7 @@ impl GbdtModel {
             for mut n in m.nodes {
                 n.left = if n.left >= 0 { n.left + node_off } else { !((!n.left) + leaf_off) };
                 n.right = if n.right >= 0 { n.right + node_off } else { !((!n.right) + leaf_off) };
-                n.expected *= inv_n;
+                n.expected *= w;
                 if (n.flags & FLAG_CATEGORICAL) != 0 {
                     let old_off = n.threshold.to_bits();
                     n.threshold = f64::from_bits(old_off + cat_off);
@@ -643,9 +936,10 @@ impl GbdtModel {
                 nodes.push(n);
             }
             for lv in m.leaves {
-                leaves.push(lv * inv_n);
+                leaves.push(lv * w);
             }
             cat_words.extend_from_slice(&m.cat_words);
+            view_spans.push((tree_roots.len() as u32, w));
         }
 
         let mut merged = Self {
@@ -658,6 +952,7 @@ impl GbdtModel {
             nodes,
             leaves,
             cat_words,
+            sidecar: None,
             fast_roots: Vec::new(),
             fast_nodes: Vec::new(),
             suffix_max_pos: Vec::new(),
@@ -665,7 +960,7 @@ impl GbdtModel {
             has_zero_missing: false,
         };
         merged.build_fast_index();
-        Ok(merged)
+        Ok((merged, view_spans))
     }
 
     /// Parse a LightGBM v4 text model file (`objective=binary sigmoid:1`).
@@ -852,8 +1147,8 @@ impl GbdtModel {
             if cur.is_none() {
                 if k == "max_feature_idx" {
                     feature_dim = v.parse::<u32>().context("parsing max_feature_idx")? + 1;
-                } else if k == "objective" && !v.starts_with("binary") {
-                    bail!("unsupported LightGBM objective {v:?} (expected binary sigmoid)");
+                } else if k == "objective" && !v.starts_with("binary") && v != "custom" {
+                    bail!("unsupported LightGBM objective {v:?} (expected binary sigmoid or custom log-odds)");
                 }
                 continue;
             }
@@ -907,6 +1202,7 @@ impl GbdtModel {
             nodes,
             leaves,
             cat_words,
+            sidecar: None,
             fast_roots: Vec::new(),
             fast_nodes: Vec::new(),
             suffix_max_pos: Vec::new(),
@@ -951,7 +1247,7 @@ impl GbdtModel {
         Ok(())
     }
 
-    fn write_to(&self, out: &mut Vec<u8>) {
+    fn write_core(&self, out: &mut Vec<u8>) {
         out.push(self.kind as u8);
         out.extend_from_slice(&[0u8; 3]);
         out.extend_from_slice(&self.feature_dim.to_le_bytes());
@@ -982,7 +1278,20 @@ impl GbdtModel {
         }
     }
 
-    fn read_from(cur: &mut &[u8]) -> Result<Self> {
+    fn write_to(&self, out: &mut Vec<u8>, v2: bool) {
+        self.write_core(out);
+        if v2 {
+            match &self.sidecar {
+                Some(sc) => {
+                    out.push(1);
+                    sc.write_to(out);
+                }
+                None => out.push(0),
+            }
+        }
+    }
+
+    fn read_core(cur: &mut &[u8]) -> Result<Self> {
         let kind = ModelKind::from_u8(take_u8(cur)?)?;
         let _pad = take_bytes(cur, 3)?;
         let feature_dim = take_u32(cur)?;
@@ -1031,6 +1340,7 @@ impl GbdtModel {
             nodes,
             leaves,
             cat_words,
+            sidecar: None,
             fast_roots: Vec::new(),
             fast_nodes: Vec::new(),
             suffix_max_pos: Vec::new(),
@@ -1039,6 +1349,14 @@ impl GbdtModel {
         };
         m.validate()?;
         m.build_fast_index();
+        Ok(m)
+    }
+
+    fn read_from(cur: &mut &[u8], v2: bool) -> Result<Self> {
+        let mut m = Self::read_core(cur)?;
+        if v2 && take_u8(cur)? != 0 {
+            m.sidecar = Some(Box::new(GodSidecar::read_from(cur)?));
+        }
         Ok(m)
     }
 }
@@ -1132,6 +1450,7 @@ impl MlBundle {
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>> {
+        let is_v2 = self.models.iter().any(|m| m.sidecar.is_some());
         let mut raw = Vec::new();
         let meta_bytes = self.metadata.as_bytes();
         if meta_bytes.len() > u16::MAX as usize {
@@ -1141,12 +1460,12 @@ impl MlBundle {
         raw.extend_from_slice(meta_bytes);
         raw.extend_from_slice(&(self.models.len() as u16).to_le_bytes());
         for m in &self.models {
-            m.write_to(&mut raw);
+            m.write_to(&mut raw, is_v2);
         }
 
         let hash = *blake3::hash(&raw).as_bytes();
         let mut out = Vec::with_capacity(44 + raw.len() / 2);
-        out.extend_from_slice(&SCML_MAGIC);
+        out.extend_from_slice(if is_v2 { &SCML_MAGIC_V2 } else { &SCML_MAGIC });
         out.extend_from_slice(&hash);
         out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
 
@@ -1164,9 +1483,16 @@ impl MlBundle {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 44 || bytes[..8] != SCML_MAGIC {
-            bail!("invalid .scml file (bad magic or truncated header)");
+        if bytes.len() < 44 {
+            bail!("invalid .scml file (truncated header)");
         }
+        let is_v2 = if bytes[..8] == SCML_MAGIC {
+            false
+        } else if bytes[..8] == SCML_MAGIC_V2 {
+            true
+        } else {
+            bail!("invalid .scml file (bad magic)");
+        };
         let mut expected_hash = [0u8; 32];
         expected_hash.copy_from_slice(&bytes[8..40]);
         let uncomp_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
@@ -1197,7 +1523,7 @@ impl MlBundle {
         }
         let mut models = Vec::with_capacity(n_models);
         for _ in 0..n_models {
-            models.push(GbdtModel::read_from(&mut cur)?);
+            models.push(GbdtModel::read_from(&mut cur, is_v2)?);
         }
         if !cur.is_empty() {
             bail!("trailing {} bytes in .scml payload", cur.len());
@@ -1218,7 +1544,16 @@ impl MlBundle {
         let names: Vec<String> = self
             .models
             .iter()
-            .map(|m| format!("{}({}t)", m.kind.name(), m.tree_roots.len()))
+            .map(|m| {
+                if let Some(sc) = &m.sidecar {
+                    let cb_t = sc.oblivious.as_ref().map(|c| c.num_trees()).unwrap_or(0);
+                    let has_mlp = if sc.mlp.is_some() { "+mlp" } else { "" };
+                    let has_g = if sc.stage1_gate.is_some() { "g+" } else { "" };
+                    format!("{}({}{}t+{}cb{})", m.kind.name(), has_g, m.tree_roots.len(), cb_t, has_mlp)
+                } else {
+                    format!("{}({}t)", m.kind.name(), m.tree_roots.len())
+                }
+            })
             .collect();
         format!("{} specialists [{}]", self.models.len(), names.join(", "))
     }

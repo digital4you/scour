@@ -436,18 +436,23 @@ fn run() -> Result<()> {
         }
         "ml-compile" => {
             let out = args.take("-o").context("missing -o OUT.scml")?;
-            let meta = args.take("--meta").unwrap_or_else(|| "scour-ml v2 (Apache-2.0)".to_string());
+            let meta = args.take("--meta").unwrap_or_else(|| "scour-ml v3 (Apache-2.0)".to_string());
+            let v3_manifest = args.take("--v3-manifest");
             let raw_specs = args.take_all("--model");
             if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
                 bail!("unknown option {flag}");
             }
-            let mut specs = Vec::new();
-            for s in raw_specs.iter().chain(args.0.iter()) {
-                specs.push(scour::ml::CompileSpec::parse(s)?);
-            }
             let t = Instant::now();
             let out_p = PathBuf::from(&out);
-            let bytes = scour::ml::compile_bundle(&specs, &meta, &out_p)?;
+            let bytes = if let Some(mp) = v3_manifest {
+                scour::ml::compile_v3_manifest(&PathBuf::from(&mp), &out_p)?
+            } else {
+                let mut specs = Vec::new();
+                for s in raw_specs.iter().chain(args.0.iter()) {
+                    specs.push(scour::ml::CompileSpec::parse(s)?);
+                }
+                scour::ml::compile_bundle(&specs, &meta, &out_p)?
+            };
             let loaded = scour::ml::MlBundle::load_file(&out_p)?;
             eprintln!(
                 "Compiled {} -> {} ({:.1} KiB, blake3 {}) in {:.2}s",

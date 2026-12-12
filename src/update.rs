@@ -89,9 +89,9 @@ pub const FEEDS: &[FeedDef] = &[
     },
     FeedDef {
         id: "scour-ml",
-        name: "Scour-ML v2 Static ML Suite",
+        name: "Scour-ML v3 Tri-Family Static ML Suite",
         license: "Apache-2.0",
-        description: "Scour-trained 7-specialist zero-day static ML GBDT bundle (Win32, Win64, .NET, ELF, PDF, APK, Script)",
+        description: "Scour-trained 9-specialist zero-day tri-family ML suite (Win32, Win64, .NET, ELF, PDF, APK, PdfStruct, ApkStruct, Script)",
         default_enabled: true,
     },
     FeedDef {
@@ -1311,29 +1311,29 @@ fn update_clamav(
     ))
 }
 
-/// Pinned Scour-ML v2.0.0 7-specialist Apache-2.0 `.scml` bundle hosted on `digital4you/scour`.
-const SCOUR_ML_V2_URL: &str =
-    "https://github.com/digital4you/scour/releases/download/ml-v2.0.0/scour-ml-v2.scml";
-const SCOUR_ML_V2_FNAME: &str = "scour-ml-v2.scml";
-const SCOUR_ML_V2_SHA256: &str =
-    "1bacd640c0a40d371411ec2d3771c7a5648c9b4f5dbc49884606f225d5ebe897";
+/// Pinned Scour-ML v3.0.0 9-specialist tri-family Apache-2.0 `.scml` v2 bundle hosted on `digital4you/scour`.
+const SCOUR_ML_V3_URL: &str =
+    "https://github.com/digital4you/scour/releases/download/ml-v3.0.0/scour-ml-v3.scml";
+const SCOUR_ML_V3_FNAME: &str = "scour-ml-v3.scml";
+const SCOUR_ML_V3_SHA256: &str =
+    "dcfa0df988b2f129a0e188f19b11e0c4c89b88edaf0b086466065898d2e0d67e";
 
 fn update_scour_ml(agent: &ureq::Agent, dir: &Path, ml_out: &Path) -> Result<(FeedResult, bool)> {
     std::fs::create_dir_all(dir)?;
     if let Some(parent) = ml_out.parent() && !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)?;
     }
-    let cached_path = dir.join(SCOUR_ML_V2_FNAME);
+    let cached_path = dir.join(SCOUR_ML_V3_FNAME);
     let out_valid = std::fs::read(ml_out)
         .ok()
-        .is_some_and(|b| sha256_hex(&b).eq_ignore_ascii_case(SCOUR_ML_V2_SHA256));
+        .is_some_and(|b| sha256_hex(&b).eq_ignore_ascii_case(SCOUR_ML_V3_SHA256));
     if out_valid {
         let len = std::fs::metadata(ml_out).map(|m| m.len()).unwrap_or(0);
         return Ok((
             FeedResult::ok(
                 "scour-ml",
-                "up-to-date (Scour-ML v2.0.0, 7 specialists, sha256+blake3 verified)",
-                7,
+                "up-to-date (Scour-ML v3.0.0, 9 specialists, sha256+blake3 verified)",
+                9,
                 len,
                 true,
                 Some("sha256"),
@@ -1343,33 +1343,33 @@ fn update_scour_ml(agent: &ureq::Agent, dir: &Path, ml_out: &Path) -> Result<(Fe
     }
 
     let bytes = match std::fs::read(&cached_path) {
-        Ok(b) if sha256_hex(&b).eq_ignore_ascii_case(SCOUR_ML_V2_SHA256) => b,
-        _ => match fetch_url(agent, SCOUR_ML_V2_URL, None)? {
+        Ok(b) if sha256_hex(&b).eq_ignore_ascii_case(SCOUR_ML_V3_SHA256) => b,
+        _ => match fetch_url(agent, SCOUR_ML_V3_URL, None)? {
             FetchOutcome::Downloaded { bytes, .. } => {
                 let got = sha256_hex(&bytes);
-                if !got.eq_ignore_ascii_case(SCOUR_ML_V2_SHA256) {
+                if !got.eq_ignore_ascii_case(SCOUR_ML_V3_SHA256) {
                     bail!(
-                        "scour-ml SHA-256 mismatch for {SCOUR_ML_V2_FNAME}: expected {SCOUR_ML_V2_SHA256}, got {got}"
+                        "scour-ml SHA-256 mismatch for {SCOUR_ML_V3_FNAME}: expected {SCOUR_ML_V3_SHA256}, got {got}"
                     );
                 }
                 write_atomic(&cached_path, &bytes)?;
                 bytes
             }
             FetchOutcome::NotModified => {
-                bail!("unexpected 304 for {SCOUR_ML_V2_FNAME} without local cache");
+                bail!("unexpected 304 for {SCOUR_ML_V3_FNAME} without local cache");
             }
         },
     };
 
-    // Verify internal BLAKE3 integrity and `.scml` bundle schema before installing atomically.
+    // Verify internal BLAKE3 integrity and `.scml` v2 bundle schema before installing atomically.
     let bundle = crate::ml::MlBundle::from_bytes(&bytes)
-        .context("verifying downloaded Scour-ML v2 bundle")?;
+        .context("verifying downloaded Scour-ML v3 bundle")?;
     let n_models = bundle.models.len();
     write_atomic(ml_out, &bytes)?;
     Ok((
         FeedResult::ok(
             "scour-ml",
-            format!("installed Scour-ML v2.0.0 ({n_models} specialists, sha256+blake3 verified)"),
+            format!("installed Scour-ML v3.0.0 ({n_models} specialists, sha256+blake3 verified)"),
             n_models,
             bytes.len() as u64,
             true,

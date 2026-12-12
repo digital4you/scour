@@ -3,17 +3,24 @@ Copyright 2025-2026 digital4you
 
 This product is licensed under the Apache License, Version 2.0.
 
-Scour-ML v2 & Open-Source Dataset Attribution
+Scour-ML v3 & Open-Source Dataset Attribution
 ---------------------------------------------
-Scour's default static ML suite (`scour-ml` v2.0.0, 7 specialists: Win32, Win64,
-DotNet, ELF, PDF, APK, and embedded `src/ml/script_model.scml`) is trained
-independently by digital4you under the Apache License, Version 2.0 using
-reproducible training scripts in `ml/`.
+Scour's default static ML suite (`scour-ml` v3.0.0, 9 specialists: Win32, Win64,
+DotNet, ELF, PDF, APK, PdfStruct, ApkStruct, and embedded `src/ml/script_model.scml`)
+is trained independently by digital4you under the Apache License, Version 2.0 using
+reproducible pure-Rust-compatible tri-family training scripts in `ml/` (multi-view
+and focal-loss LightGBM + CatBoost-compatible oblivious symmetric trees + Int8-quantized
+residual tabular MLPs, evaluated 100% in pure Rust with zero C/ML runtime dependencies).
 
-Scour-ML v2 binary/document specialists are trained on the open-source EMBER2024
-feature dataset (plus clean Linux system binaries for ELF calibration) and the
-optional legacy `ember-ml` feed downloads upstream EMBER2024 v1 models:
-  - Joyce et al., "EMBER2024 - A Benchmark Dataset for Holistic Evaluation of
-    Malware Classifiers", ACM SIGKDD 2025 (arXiv:2506.05074)
-  - Dataset: https://github.com/FutureComputingLab/EMBER2024 (Apache-2.0)
-  - Upstream v1 Models: https://huggingface.co/joyce8/EMBER2024-benchmark-models (Apache-2.0)
+Scour-ML v3 specialists are trained on the following open-source datasets:
+  - EMBER2024 (Apache-2.0): Joyce et al., "EMBER2024 - A Benchmark Dataset for Holistic
+    Evaluation of Malware Classifiers", ACM SIGKDD 2025 (arXiv:2506.05074)
+    Dataset: https://github.com/FutureComputingLab/EMBER2024
+    Upstream v1 Models (optional legacy `ember-ml` feed):
+    https://huggingface.co/joyce8/EMBER2024-benchmark-models
+  - MH-100K (CC-BY-4.0): Henriques et al., "MH-100K: A Dataset of 100K Android Apps"
+    Dataset: https://huggingface.co/datasets/hendriow/mh100k (used for ApkStruct)
+  - CIC-Evasive-PDFMal2022: Canadian Institute for Cybersecurity Evasive PDF Malware
+    Dataset (used for PdfStruct)
+  - Multi-distro clean Linux ELF binaries from Alpine Linux & Debian repositories
+    (used for ELF false-positive calibration)

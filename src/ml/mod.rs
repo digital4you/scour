@@ -6,28 +6,36 @@
 //! specialist ensemble in microseconds, and produces calibrated probabilities with exact
 //! Saabas feature-group explainability.
 
+pub mod apk_struct;
 pub mod authenticode;
 pub mod elf_struct;
 pub mod features;
 pub mod fusion;
 pub mod gbdt;
 pub mod grayzone;
+pub mod mlp;
+pub mod oblivious;
 pub mod ordlookup;
+pub mod pdf_struct;
 pub mod pe;
 pub mod script_feat;
 
 use crate::filetype::Kind;
 use crate::url::extract::Policy;
 use anyhow::{bail, Context, Result};
-pub use gbdt::{EvalOutput, FeatureGroup, GbdtModel, MlBundle, ModelKind};
+pub use gbdt::{EvalOutput, FeatureGroup, GbdtModel, GodEval, GodSidecar, MlBundle, ModelKind};
+pub use mlp::TabularMlp;
+pub use oblivious::ObliviousForest;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
 
-/// Built-in 7th specialist: 279-tree pure-Rust Scour-Script v2 bagged GBDT+ExtraTrees model
-/// (139.6 KiB, 128-dim, Apache-2.0, trained on 16,102 real PowerShell, Bash, Python, JS, PHP,
-/// reverse-shell & supply-chain scripts; ROC-AUC 0.9987, 0/585 Ubuntu `/usr/bin` FP).
+/// Built-in 7th specialist: pure-Rust Scour-Script v3 tri-family ensemble (447-tree
+/// GBDT+ExtraTrees+Focal + 240-tree CatBoost oblivious forest + Int8 residual MLP;
+/// 284.3 KiB, 128-dim, Apache-2.0, trained on 16,574 real PowerShell, Bash, Python,
+/// JS, PHP, reverse-shell & supply-chain scripts + adversarial comment-stuffed clones;
+/// ROC-AUC 0.99875, 99.38% adversarial stuffed recall, 0/621 held-out Ubuntu `/usr/bin` FP).
 static EMBEDDED_SCRIPT_SCML: &[u8] = include_bytes!("script_model.scml");
 
 /// Lazily parsed embedded Script specialist bundle (available offline even without `ml.scml`).
@@ -85,6 +93,10 @@ pub struct MlReport {
     pub top_signals: Vec<(&'static str, f32)>,
     /// Stage-2 gray-zone deep anomaly signals (non-empty only when Stage-2 ran on an ambiguous file).
     pub grayzone_signals: Vec<&'static str>,
+    /// Cross-family / cross-view logit standard deviation (OOD / evasion indicator in Scour-ML v3).
+    pub disagreement: f32,
+    /// True when high ensemble disagreement automatically escalated the file to Stage-2 / sandbox review.
+    pub ood_escalated: bool,
     /// Optional inner object path when detected via Recursive Unpack-Then-Score ("X-Ray Vision").
     pub object_path: Option<String>,
     pub elapsed_us: u64,
@@ -108,12 +120,17 @@ impl MlReport {
             let arr = self.grayzone_signals.iter().map(|s| q(s)).collect::<Vec<_>>().join(",");
             format!(",\"grayzone_signals\":[{arr}]")
         };
+        let ood_field = if self.disagreement > 0.0 || self.ood_escalated {
+            format!(",\"disagreement\":{:.3},\"ood_escalated\":{}", self.disagreement, self.ood_escalated)
+        } else {
+            String::new()
+        };
         let obj_field = match &self.object_path {
             Some(p) => format!(",\"object_path\":{}", q(p)),
             None => String::new(),
         };
         format!(
-            "{{\"model\":{},\"score\":{:.4},\"threshold_report\":{:.3},\"threshold_alert\":{:.3},\"suspicious\":{},\"malicious\":{},\"indicator\":{},\"elapsed_us\":{},\"top_signals\":{sigs}{gz_field}{obj_field}}}",
+            "{{\"model\":{},\"score\":{:.4},\"threshold_report\":{:.3},\"threshold_alert\":{:.3},\"suspicious\":{},\"malicious\":{},\"indicator\":{},\"elapsed_us\":{},\"top_signals\":{sigs}{gz_field}{ood_field}{obj_field}}}",
             q(self.model.name()),
             self.score,
             self.threshold_report,
@@ -328,9 +345,9 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
             return Some(build_report(model, &feats, data, t0));
         }
 
-        // 3. PDF documents
+        // 3. PDF documents (+ optional Scour-ML v3 PdfStruct object-graph co-specialist fusion)
         let is_pdf = matches!(kind_hint, Some(Kind::Pdf))
-            || data.get(..1024).is_some_and(|h| memchr::memmem::find(h, b"%PDF-").is_some());
+            || memchr::memmem::find(&data[..data.len().min(1024)], b"%PDF-").is_some();
         if is_pdf {
             let model = bundle
                 .get(ModelKind::Pdf)
@@ -340,10 +357,16 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
             } else {
                 features::extract_generic(data)
             };
-            return Some(build_report(model, &feats, data, t0));
+            let mut rep = build_report(model, &feats, data, t0);
+            if let Some(ps_model) = bundle.get(ModelKind::PdfStruct) {
+                let sfeats = pdf_struct::extract_pdf_struct_features(data);
+                let s_eval = ps_model.evaluate_god(&sfeats, f64::NEG_INFINITY, true);
+                fuse_struct_cospecialist(&mut rep, s_eval.logit, 0.25, "pdf_struct_graph", t0);
+            }
+            return Some(rep);
         }
 
-        // 4. Android APK packages
+        // 4. Android APK packages (+ optional Scour-ML v3 ApkStruct MH-100K manifest co-specialist fusion)
         if looks_like_apk(data) {
             let model = bundle
                 .get(ModelKind::Apk)
@@ -353,7 +376,14 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
             } else {
                 features::extract_generic(data)
             };
-            return Some(build_report(model, &feats, data, t0));
+            let mut rep = build_report(model, &feats, data, t0);
+            if let Some(as_model) = bundle.get(ModelKind::ApkStruct)
+                && let Some(sfeats) = apk_struct::extract_apk_struct_features(data)
+            {
+                let s_eval = as_model.evaluate_god(&sfeats, f64::NEG_INFINITY, true);
+                fuse_struct_cospecialist(&mut rep, s_eval.logit, 0.12, "apk_manifest_perms", t0);
+            }
+            return Some(rep);
         }
     }
 
@@ -373,10 +403,38 @@ pub fn evaluate_file(bundle: &MlBundle, data: &[u8], kind_hint: Option<Kind>) ->
     None
 }
 
+/// Fuse a format-native structural co-specialist (`PdfStruct` / `ApkStruct`) into the main report.
+fn fuse_struct_cospecialist(
+    rep: &mut MlReport,
+    struct_logit: f64,
+    weight_struct: f64,
+    signal_tag: &'static str,
+    t0: Instant,
+) {
+    let main_logit = rep.logit as f64;
+    let fused_logit = (1.0 - weight_struct) * main_logit + weight_struct * struct_logit;
+    if main_logit > -0.5 || struct_logit > -0.5 {
+        let diff = (main_logit.clamp(-4.0, 4.0) - struct_logit.clamp(-4.0, 4.0)).abs() as f32;
+        if diff * 0.5 > rep.disagreement {
+            rep.disagreement = diff * 0.5;
+        }
+    }
+    let struct_prob = gbdt::sigmoid(struct_logit);
+    if struct_prob >= 0.80 && !rep.grayzone_signals.contains(&signal_tag) {
+        rep.grayzone_signals.push(signal_tag);
+    }
+    rep.logit = fused_logit as f32;
+    rep.score = gbdt::sigmoid(fused_logit);
+    rep.suspicious = rep.score >= rep.threshold_report;
+    rep.malicious = rep.score >= rep.threshold_alert;
+    rep.elapsed_us = t0.elapsed().as_micros() as u64;
+}
+
 /// Safe early-exit threshold logit (`sigmoid(-0.8473) ≈ 0.30`, safely below Stage-2 gray-zone
-/// `0.35` and every specialist's `threshold_report >= 0.55`). Any file pruned below this bound is
-/// mathematically guaranteed unable to trigger gray-zone, suspicious, or malicious verdicts.
+/// `0.35` and every specialist's `threshold_report >= 0.55`).
 const PRUNE_BELOW_LOGIT: f64 = -0.84729786;
+/// Cross-family / cross-view disagreement threshold (`sigma >= 2.0` logits) triggering OOD escalation.
+const OOD_DISAGREEMENT_THR: f32 = 2.0;
 
 fn exact_ml_mode() -> bool {
     static EXACT: OnceLock<bool> = OnceLock::new();
@@ -384,30 +442,37 @@ fn exact_ml_mode() -> bool {
 }
 
 fn build_report(model: &GbdtModel, feats: &[f32], raw_data: &[u8], t0: Instant) -> MlReport {
-    // Clean fast-path: run 16B FastNode 8-lane ILP walk (with exact safe-prefix early exit
-    // below logit -0.8473 / score 0.30 unless `SCOUR_ML_EXACT` is set) and only pay for
-    // cold Saabas `evaluate_explained` attribution on files reaching gray-zone/suspicious (`>= 0.35`).
-    let prune_bound = if model.kind != ModelKind::Script && !exact_ml_mode() {
+    let exact = exact_ml_mode();
+    let prune_bound = if model.kind != ModelKind::Script && !exact {
         PRUNE_BELOW_LOGIT
     } else {
         f64::NEG_INFINITY
     };
-    let (logit, _pruned) = model.predict_logit_pruned(feats, prune_bound);
-    let mut score = gbdt::sigmoid(logit);
+    let god = model.evaluate_god(feats, prune_bound, exact);
+    let mut score = god.score;
     let mut top_signals = Vec::new();
     let mut grayzone_signals = Vec::new();
+    let ood_escalated = god.disagreement >= OOD_DISAGREEMENT_THR;
 
-    if score >= 0.35 || score >= model.threshold_report {
+    if score >= 0.35 || score >= model.threshold_report || ood_escalated {
         let eval = model.evaluate_explained(feats);
-        score = eval.score;
+        // Preserve fused God-Mode score if a tri-family sidecar produced it; otherwise use exact eval.score.
+        if model.sidecar.is_none() {
+            score = eval.score;
+        }
         top_signals = eval.top_positive_groups(4);
 
-        // Stage-2 Gray-Zone Deep Anomaly Analysis (only on ambiguous binary scores)
-        if model.kind != ModelKind::Script && score >= 0.35 && score < model.threshold_alert {
+        if ood_escalated {
+            grayzone_signals.push("ml_ood_view_disagreement");
+        }
+        // Stage-2 Gray-Zone Deep Anomaly Analysis on ambiguous OR high-disagreement OOD files
+        if model.kind != ModelKind::Script
+            && ((score >= 0.35 && score < model.threshold_alert) || ood_escalated)
+        {
             let gz = grayzone::analyze_grayzone(raw_data);
             if gz.score_delta != 0.0 {
                 score = (score + gz.score_delta).clamp(0.0, 0.9999);
-                grayzone_signals = gz.signals;
+                grayzone_signals.extend(gz.signals);
             }
         }
     }
@@ -418,7 +483,7 @@ fn build_report(model: &GbdtModel, feats: &[f32], raw_data: &[u8], t0: Instant) 
     MlReport {
         model: model.kind,
         score,
-        logit: logit as f32,
+        logit: god.logit as f32,
         threshold_report: model.threshold_report,
         threshold_alert: model.threshold_alert,
         suspicious,
@@ -426,6 +491,8 @@ fn build_report(model: &GbdtModel, feats: &[f32], raw_data: &[u8], t0: Instant) 
         indicator,
         top_signals,
         grayzone_signals,
+        disagreement: god.disagreement,
+        ood_escalated,
         object_path: None,
         elapsed_us: t0.elapsed().as_micros() as u64,
     }
@@ -482,8 +549,8 @@ pub fn default_report_threshold(kind: ModelKind) -> f32 {
         ModelKind::Win64 => 0.85,
         ModelKind::DotNet => 0.90,
         ModelKind::Elf => 0.90,
-        ModelKind::Pdf => 0.55,
-        ModelKind::Apk => 0.90,
+        ModelKind::Pdf | ModelKind::PdfStruct => 0.55,
+        ModelKind::Apk | ModelKind::ApkStruct => 0.90,
         ModelKind::Script => 0.81,
         ModelKind::PeFallback => 0.75,
         ModelKind::AllFallback => 0.85,
@@ -496,12 +563,197 @@ pub fn default_alert_threshold(kind: ModelKind) -> f32 {
         ModelKind::Win64 => 0.990,
         ModelKind::DotNet => 0.995,
         ModelKind::Elf => 0.995,
-        ModelKind::Pdf => 0.900,
-        ModelKind::Apk => 0.990,
+        ModelKind::Pdf | ModelKind::PdfStruct => 0.900,
+        ModelKind::Apk | ModelKind::ApkStruct => 0.990,
         ModelKind::Script => 0.920,
         ModelKind::PeFallback => 0.950,
         ModelKind::AllFallback => 0.985,
     }
+}
+
+/// Compile a Scour-ML v3 God-Mode INI manifest into a BLAKE3-verified `.scml` v2 bundle.
+///
+/// Manifest format:
+/// ```ini
+/// meta = scour-ml v3.0.0 ...
+///
+/// [specialist]
+/// kind = elf
+/// lgbm = path1.model@0.35 + path2.model@0.35 + path3.model@0.30
+/// stage1_gate = gate.model
+/// stage1_gate_logit = -5.5
+/// oblivious = cb.scob
+/// mlp = net.smlp
+/// weights = 1.0, 0.35, 0.15, -0.05
+/// thresholds = 0.85, 0.992
+/// ```
+pub fn compile_v3_manifest(manifest_path: &Path, out_path: &Path) -> Result<usize> {
+    let text = std::fs::read_to_string(manifest_path)
+        .with_context(|| format!("reading v3 manifest {}", manifest_path.display()))?;
+    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+
+    #[derive(Default)]
+    struct RawSpec {
+        kind: Option<ModelKind>,
+        lgbm: Vec<(PathBuf, f32)>,
+        stage1_gate: Option<PathBuf>,
+        stage1_gate_logit: f32,
+        oblivious: Option<PathBuf>,
+        mlp: Option<PathBuf>,
+        w_gbdt: f32,
+        w_cb: f32,
+        w_mlp: f32,
+        bias: f32,
+        thr_rep: Option<f32>,
+        thr_alt: Option<f32>,
+    }
+
+    let resolve = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw.trim());
+        if p.is_absolute() { p } else { base_dir.join(p) }
+    };
+
+    let mut meta = "scour-ml v3 (Apache-2.0)".to_string();
+    let mut specs: Vec<RawSpec> = Vec::new();
+    let mut cur: Option<RawSpec> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line == "[specialist]" {
+            if let Some(prev) = cur.take() {
+                specs.push(prev);
+            }
+            cur = Some(RawSpec {
+                stage1_gate_logit: -6.0,
+                w_gbdt: 1.0,
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            bail!("invalid v3 manifest line: {line:?}");
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if cur.is_none() {
+            if k == "meta" {
+                meta = v.to_string();
+            }
+            continue;
+        }
+        let s = cur.as_mut().unwrap();
+        match k {
+            "kind" => s.kind = Some(ModelKind::parse(v)?),
+            "lgbm" => {
+                for item in v.split('+').map(str::trim).filter(|x| !x.is_empty()) {
+                    if let Some((p, w)) = item.rsplit_once('@') {
+                        let wf = w.trim().parse::<f32>().with_context(|| format!("bad lgbm weight in {item:?}"))?;
+                        s.lgbm.push((resolve(p), wf));
+                    } else {
+                        s.lgbm.push((resolve(item), 1.0));
+                    }
+                }
+            }
+            "stage1_gate" => s.stage1_gate = Some(resolve(v)),
+            "stage1_gate_logit" => s.stage1_gate_logit = v.parse().context("stage1_gate_logit")?,
+            "oblivious" => s.oblivious = Some(resolve(v)),
+            "mlp" => s.mlp = Some(resolve(v)),
+            "weights" => {
+                let parts: Vec<f32> = v
+                    .split(',')
+                    .map(|x| x.trim().parse::<f32>())
+                    .collect::<std::result::Result<_, _>>()
+                    .context("parsing weights = w_gbdt,w_cb,w_mlp,bias")?;
+                if parts.len() != 4 {
+                    bail!("weights expects 4 floats: w_gbdt, w_cb, w_mlp, bias");
+                }
+                s.w_gbdt = parts[0];
+                s.w_cb = parts[1];
+                s.w_mlp = parts[2];
+                s.bias = parts[3];
+            }
+            "thresholds" => {
+                let parts: Vec<f32> = v
+                    .split(',')
+                    .map(|x| x.trim().parse::<f32>())
+                    .collect::<std::result::Result<_, _>>()
+                    .context("parsing thresholds = report,alert")?;
+                if parts.len() != 2 {
+                    bail!("thresholds expects 2 floats: report, alert");
+                }
+                s.thr_rep = Some(parts[0]);
+                s.thr_alt = Some(parts[1]);
+            }
+            other => bail!("unknown v3 manifest key {other:?}"),
+        }
+    }
+    if let Some(prev) = cur.take() {
+        specs.push(prev);
+    }
+    if specs.is_empty() {
+        bail!("v3 manifest contained no [specialist] sections");
+    }
+
+    let mut models = Vec::with_capacity(specs.len());
+    for sp in specs {
+        let kind = sp.kind.context("missing kind in [specialist]")?;
+        if sp.lgbm.is_empty() {
+            bail!("missing lgbm models for specialist {}", kind.name());
+        }
+        let thr_rep = sp.thr_rep.unwrap_or_else(|| default_report_threshold(kind));
+        let thr_alt = sp.thr_alt.unwrap_or_else(|| default_alert_threshold(kind));
+
+        let mut comps = Vec::with_capacity(sp.lgbm.len());
+        for (path, w) in &sp.lgbm {
+            let txt = std::fs::read_to_string(path)
+                .with_context(|| format!("reading LightGBM model {}", path.display()))?;
+            let m = GbdtModel::from_lgbm_text(&txt, kind, thr_rep, thr_alt)
+                .with_context(|| format!("parsing LightGBM model {}", path.display()))?;
+            comps.push((m, *w));
+        }
+        let (mut merged, view_spans) = GbdtModel::merge_weighted(comps)?;
+
+        let has_sidecar = sp.stage1_gate.is_some()
+            || sp.oblivious.is_some()
+            || sp.mlp.is_some()
+            || sp.bias != 0.0
+            || (sp.w_gbdt - 1.0).abs() > 1e-6;
+        if has_sidecar {
+            let stage1_gate = match sp.stage1_gate {
+                Some(p) => {
+                    let txt = std::fs::read_to_string(&p)
+                        .with_context(|| format!("reading stage1_gate {}", p.display()))?;
+                    Some(Box::new(GbdtModel::from_lgbm_text(&txt, kind, thr_rep, thr_alt)?))
+                }
+                None => None,
+            };
+            let oblivious = match sp.oblivious {
+                Some(p) => Some(ObliviousForest::load_scob_file(&p)?),
+                None => None,
+            };
+            let mlp = match sp.mlp {
+                Some(p) => Some(TabularMlp::load_smlp_file(&p)?),
+                None => None,
+            };
+            merged.sidecar = Some(Box::new(GodSidecar {
+                stage1_gate,
+                stage1_gate_logit: sp.stage1_gate_logit,
+                oblivious,
+                weight_oblivious: sp.w_cb,
+                mlp,
+                weight_mlp: sp.w_mlp,
+                weight_gbdt: sp.w_gbdt,
+                meta_bias: sp.bias,
+                view_spans,
+            }));
+        }
+        models.push(merged);
+    }
+
+    let bundle = MlBundle::new(meta, models);
+    bundle.write_file(out_path)
 }
 
 /// Compile one or more LightGBM `.model` text files into a compact, BLAKE3-verified `.scml` bundle.
@@ -758,5 +1010,106 @@ end of trees
                 assert!(pruned_logit < PRUNE_BELOW_LOGIT);
             }
         }
+    }
+
+    #[test]
+    fn v3_god_mode_tri_family_roundtrip_and_struct_extractors() {
+        // 1. ObliviousForest branchless exact check (depth 2 -> 4 leaves, bits: b0 | b1<<1)
+        let ob = ObliviousForest::new(
+            4,
+            1.0,
+            0.25,
+            vec![2],
+            vec![0, 1],
+            vec![0.5, 1.5],
+            vec![-2.0, -1.0, 1.0, 3.0],
+        )
+        .unwrap();
+        // x[0]=1.0 > 0.5 (b0=1), x[1]=2.0 > 1.5 (b1=1) -> idx=3 -> leaf=3.0 + 0.25 = 3.25
+        assert!((ob.predict_logit(&[1.0, 2.0, 0.0, 0.0]) - 3.25).abs() < 1e-6);
+        // x[0]=0.0 <= 0.5 (b0=0), x[1]=2.0 > 1.5 (b1=1) -> idx=2 -> leaf=1.0 + 0.25 = 1.25
+        assert!((ob.predict_logit(&[0.0, 2.0, 0.0, 0.0]) - 1.25).abs() < 1e-6);
+
+        // 2. Int8 Quantized Residual TabularMlp roundtrip & forward pass
+        let make_lin = |out_d: usize, in_d: usize, fill: i8, bias: f32| mlp::LinearI8 {
+            out_dim: out_d,
+            in_dim: in_d,
+            weights_q: vec![fill; out_d * in_d],
+            row_scales: vec![0.01; out_d],
+            bias: vec![bias; out_d],
+        };
+        let make_ln = |d: usize| mlp::LayerNorm {
+            gamma: vec![1.0; d],
+            beta: vec![0.0; d],
+        };
+        let net = TabularMlp {
+            in_dim: 4,
+            mean: vec![0.0; 4],
+            inv_std: vec![1.0; 4],
+            fc_in: make_lin(8, 4, 10, 0.1),
+            ln_in: make_ln(8),
+            res_fc1: make_lin(8, 8, 5, 0.0),
+            res_ln1: make_ln(8),
+            res_fc2: make_lin(8, 8, 5, 0.0),
+            res_ln2: make_ln(8),
+            fc_mid: make_lin(4, 8, 10, 0.0),
+            ln_mid: make_ln(4),
+            fc_out: make_lin(1, 4, 20, 0.5),
+        };
+        let mlp_logit = net.predict_logit(&[1.0, 2.0, 3.0, 4.0]);
+        assert!(mlp_logit.is_finite());
+
+        // 3. Full `.scml` v2 GodSidecar roundtrip + Stage-1 gate + OOD disagreement
+        let base_lgb = "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=3\nobjective=binary sigmoid:1\n\nTree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=0\nthreshold=0.5\ndecision_type=2\nleft_child=-1\nright_child=-2\nleaf_value=-5.0 5.0\nleaf_count=50 50\nshrinkage=1\nend of trees\n";
+        let mut main_m = GbdtModel::from_lgbm_text(base_lgb, ModelKind::Elf, 0.70, 0.95).unwrap();
+        let gate_m = GbdtModel::from_lgbm_text(base_lgb, ModelKind::Elf, 0.70, 0.95).unwrap();
+        main_m.sidecar = Some(Box::new(GodSidecar {
+            stage1_gate: Some(Box::new(gate_m)),
+            stage1_gate_logit: -3.0,
+            oblivious: Some(ob),
+            weight_oblivious: 0.3,
+            mlp: Some(net),
+            weight_mlp: 0.2,
+            weight_gbdt: 0.5,
+            meta_bias: 0.0,
+            view_spans: vec![],
+        }));
+
+        let bundle = MlBundle::new("scour-ml v3 test", vec![main_m]);
+        let bytes = bundle.serialize().unwrap();
+        assert_eq!(&bytes[..8], &gbdt::SCML_MAGIC_V2);
+        let loaded = MlBundle::from_bytes(&bytes).unwrap();
+        let lm = loaded.get(ModelKind::Elf).unwrap();
+
+        // Clean sample cleared instantly by Stage-1 gate (-5.0 < -3.0)
+        let ev_clean = lm.evaluate_god(&[0.0, 0.0, 0.0, 0.0], PRUNE_BELOW_LOGIT, false);
+        assert!(ev_clean.stage1_cleared);
+        assert!(ev_clean.score < 0.01);
+
+        // Suspicious sample passes Stage-1 gate and runs full tri-family ensemble (GBDT + Oblivious + MLP)
+        let ev_mal = lm.evaluate_god(&[1.0, 2.0, 3.0, 4.0], PRUNE_BELOW_LOGIT, false);
+        assert!(!ev_mal.stage1_cleared);
+        assert!(ev_mal.score > 0.90, "expected fused score > 0.90, got {}", ev_mal.score);
+        assert!(ev_mal.disagreement > 0.0);
+
+        // 4. PDF hex-obfuscated `/#4aavaScript` structural extractor test
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Open#41ction << /S /#4aavaScript /JS (app.alert(1)) >> >>\nendobj\nstream\nhello\nendstream\nxref\ntrailer\nstartxref\n%%EOF\n";
+        let pf = pdf_struct::extract_pdf_struct_features(pdf);
+        assert!((pf[9] - 1.7).abs() < 0.05); // header_ver
+        assert!(pf[20] >= 1.0);              // /JS
+        assert!(pf[21] >= 1.0);              // /JavaScript (de-obfuscated!)
+        assert!(pf[23] >= 1.0);              // /OpenAction (de-obfuscated!)
+
+        // 5. APK structural manifest permission extractor test (synthetic ZIP with plain manifest)
+        let mut zbuf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zbuf);
+            zw.start_file("AndroidManifest.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            use std::io::Write;
+            zw.write_all(b"<manifest><uses-permission android:name=\"android.permission.READ_SMS\"/><action android:name=\"android.intent.action.BOOT_COMPLETED\"/></manifest>").unwrap();
+            zw.finish().unwrap();
+        }
+        let af = apk_struct::extract_apk_struct_features(&zbuf.into_inner()).expect("apk struct parsed");
+        assert!(af.iter().sum::<f32>() >= 2.0, "expected READ_SMS + BOOT_COMPLETED detected");
     }
 }

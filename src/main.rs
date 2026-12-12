@@ -72,8 +72,12 @@ USAGE:
 
   scour ml-score [--ml-db FILE.scml] [--json] [--dump-features] FILE...
       Score files directly with a compiled .scml static ML bundle (with Saabas feature-group
-      explainability), or omit --ml-db to score scripts with the built-in 7th specialist.
+      explainability), or omit --ml-db to score scripts + PE/ELF binaries with built-in specialists.
       Exit status 1 if any file exceeds the specialist's alert threshold.
+
+  scour byte-cnn [--model FILE.scnn] [--json] FILE...
+      Score PE/ELF binaries directly with the pure-Rust Int8 MalConv-Nano Multi-Scale Gated
+      Byte-CNN (71.3 KiB embedded default, zero crates) with Header/Entry/Tail region attribution.
 
   scour edr [--scan-procs [--all-users] | --memscan PID --db FILE.scdb | --freeze|--resume|--kill PID | --gate --db FILE.scdb [--enforce] [MOUNT...]] [--ml-db FILE.scml] [--json]
       Layer 2 Behavioral EDR: audit live /proc process lineages, scan process RAM for unpacked
@@ -538,7 +542,8 @@ fn run() -> Result<()> {
                 }
                 let eval_rep = match bundle.as_ref() {
                     Some(b) => scour::ml::evaluate_file(b, &data, None),
-                    None => scour::ml::evaluate_embedded_script(&data),
+                    None => scour::ml::evaluate_embedded_script(&data)
+                    .or_else(|| scour::ml::evaluate_embedded_byte_cnn(&data)),
                 };
                 match eval_rep {
                     Some(rep) => {
@@ -863,6 +868,62 @@ fn run() -> Result<()> {
                 }
             }
         }
+        "byte-cnn" | "byte_cnn" | "malconv" => {
+            let model_path = args.take("--model");
+            let json = args.has("--json");
+            if let Some(flag) = args.0.iter().find(|a| a.starts_with("--")) {
+                bail!("unknown option {flag}");
+            }
+            if args.0.is_empty() {
+                bail!("usage: scour byte-cnn [--model FILE.scnn] [--json] FILE...");
+            }
+            let loaded_ext = match model_path {
+                Some(p) => Some(scour::ml::byte_cnn::ByteCnnModel::load_file(&PathBuf::from(p))?),
+                None => None,
+            };
+            let cnn = match loaded_ext.as_ref() {
+                Some(m) => m,
+                None => scour::ml::embedded_byte_cnn()
+                    .context("embedded MalConv-Nano .scnn model failed to load")?,
+            };
+            let mut any_malicious = false;
+            for path in &args.0 {
+                let data = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+                let rep = cnn.evaluate(&data);
+                if rep.malicious {
+                    any_malicious = true;
+                }
+                if json {
+                    println!(
+                        "{{\"path\":{},\"byte_cnn\":{}}}",
+                        scour::http::json_escape(path),
+                        rep.to_json()
+                    );
+                } else {
+                    let label = if rep.malicious {
+                        "MALICIOUS"
+                    } else if rep.suspicious {
+                        "SUSPICIOUS"
+                    } else {
+                        "CLEAN"
+                    };
+                    println!(
+                        "{path}: {label} MalConv-Nano score={:.4} (logit={:+.3}, top={} [H={:.3} E={:.3} T={:.3}], ep=0x{:x}, {} us)",
+                        rep.score,
+                        rep.logit,
+                        rep.top_region,
+                        rep.region_scores[0],
+                        rep.region_scores[1],
+                        rep.region_scores[2],
+                        rep.entry_offset,
+                        rep.elapsed_us,
+                    );
+                }
+            }
+            if any_malicious {
+                std::process::exit(1);
+            }
+        }
         "emu" => {
             let max_insns = args.take("--max-insns").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50_000);
             let json = args.has("--json");
@@ -1010,7 +1071,8 @@ fn run() -> Result<()> {
                 Some(p) => scour::ml::MlBundle::load_file(&PathBuf::from(p))
                     .ok()
                     .and_then(|b| scour::ml::evaluate_file(&b, &data, Some(kind))),
-                None => scour::ml::evaluate_embedded_script(&data),
+                None => scour::ml::evaluate_embedded_script(&data)
+                    .or_else(|| scour::ml::evaluate_embedded_byte_cnn(&data)),
             };
             let mut matches = matches_arg;
             let ml_summary = ml_rep.map(|r| {

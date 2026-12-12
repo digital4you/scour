@@ -34,6 +34,7 @@ pub enum ModelKind {
     Script = 9,
     PdfStruct = 10,
     ApkStruct = 11,
+    ByteCnn = 12,
 }
 
 impl ModelKind {
@@ -50,6 +51,7 @@ impl ModelKind {
             9 => Self::Script,
             10 => Self::PdfStruct,
             11 => Self::ApkStruct,
+            12 => Self::ByteCnn,
             other => bail!("unknown .scml model kind {other}"),
         })
     }
@@ -67,7 +69,8 @@ impl ModelKind {
             "script" | "scripts" => Self::Script,
             "pdf_struct" | "pdf-struct" => Self::PdfStruct,
             "apk_struct" | "apk-struct" => Self::ApkStruct,
-            other => bail!("unknown ML specialist kind {other:?}: use win32, win64, dotnet, elf, pdf, apk, script, pdf_struct, apk_struct, pe, or all"),
+            "byte_cnn" | "byte-cnn" | "malconv" => Self::ByteCnn,
+            other => bail!("unknown ML specialist kind {other:?}: use win32, win64, dotnet, elf, pdf, apk, script, pdf_struct, apk_struct, byte_cnn, pe, or all"),
         })
     }
 
@@ -84,6 +87,7 @@ impl ModelKind {
             Self::Script => "script",
             Self::PdfStruct => "pdf_struct",
             Self::ApkStruct => "apk_struct",
+            Self::ByteCnn => "byte_cnn",
         }
     }
 
@@ -99,6 +103,7 @@ impl ModelKind {
             Self::PeFallback => "PE",
             Self::AllFallback => "Generic",
             Self::Script => "Script",
+            Self::ByteCnn => "ByteCNN",
         }
     }
 

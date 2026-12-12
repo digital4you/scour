@@ -8,6 +8,7 @@
 
 pub mod apk_struct;
 pub mod authenticode;
+pub mod byte_cnn;
 pub mod elf_struct;
 pub mod features;
 pub mod fusion;
@@ -38,6 +39,58 @@ use std::time::{Instant, SystemTime};
 /// JS, PHP, reverse-shell & supply-chain scripts + adversarial comment-stuffed clones;
 /// ROC-AUC 0.99875, 99.38% adversarial stuffed recall, 0/621 held-out Ubuntu `/usr/bin` FP).
 static EMBEDDED_SCRIPT_SCML: &[u8] = include_bytes!("script_model.scml");
+
+/// Built-in 4th neural architecture family: pure-Rust `MalConv-Nano` v1.1 Int8 Multi-Scale
+/// Gated 1D Byte-CNN (71.3 KiB, 68,745 Int8 params, zero crates, AVX2 + SSE4.1 SIMD,
+/// trained with QAT on 28,958 real PE & ELF binaries from `binary-30k` + `DikeDataset` +
+/// Alpine/Debian Go/Rust/musl/glibc ELFs; held-out `binary-30k` test ROC-AUC 0.99764
+/// [ELF 0.99968, 0/841 FP; PE 0.99680], `DikeDataset` PE test ROC-AUC 0.99712, and
+/// 0/1,464 FP on strictly held-out Ubuntu `/usr/bin` + `/usr/sbin` system ELFs).
+static EMBEDDED_BYTE_CNN_SCNN: &[u8] = include_bytes!("malconv_nano.scnn");
+
+/// Lazily parsed embedded `MalConv-Nano` Byte-CNN specialist (available offline everywhere).
+pub fn embedded_byte_cnn() -> Option<&'static byte_cnn::ByteCnnModel> {
+    static CNN_CACHE: OnceLock<Option<byte_cnn::ByteCnnModel>> = OnceLock::new();
+    CNN_CACHE
+        .get_or_init(|| byte_cnn::ByteCnnModel::from_bytes(EMBEDDED_BYTE_CNN_SCNN).ok())
+        .as_ref()
+}
+
+/// Evaluate raw PE/ELF binary bytes offline with the embedded 71.3 KiB `MalConv-Nano` Byte-CNN.
+pub fn evaluate_embedded_byte_cnn(data: &[u8]) -> Option<MlReport> {
+    if data.len() < MIN_ML_BYTES || data.len() > MAX_ML_BYTES {
+        return None;
+    }
+    let is_pe_or_elf = data.starts_with(b"\x7fELF") || (data.len() >= 64 && data.starts_with(b"MZ"));
+    if !is_pe_or_elf {
+        return None;
+    }
+    let cnn = embedded_byte_cnn()?;
+    let rep = cnn.evaluate(data);
+    let mut top_signals = Vec::with_capacity(3);
+    for (i, &name) in byte_cnn::REGION_NAMES.iter().enumerate() {
+        top_signals.push((name, rep.region_scores[i]));
+    }
+    top_signals.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Some(MlReport {
+        model: ModelKind::ByteCnn,
+        score: rep.score,
+        logit: rep.logit,
+        threshold_report: rep.threshold_report,
+        threshold_alert: rep.threshold_alert,
+        suspicious: rep.suspicious,
+        malicious: rep.malicious,
+        indicator: "ML.ZeroDay.ByteCNN".to_string(),
+        top_signals,
+        grayzone_signals: if rep.malicious { vec!["malconv_nano_byte_cnn"] } else { Vec::new() },
+        disagreement: 0.0,
+        ood_escalated: false,
+        byte_cnn_score: Some(rep.score),
+        byte_cnn_region: Some(rep.top_region),
+        object_path: None,
+        elapsed_us: rep.elapsed_us,
+    })
+}
 
 /// Lazily parsed embedded Script specialist bundle (available offline even without `ml.scml`).
 pub fn embedded_script_bundle() -> Option<&'static MlBundle> {
@@ -98,6 +151,10 @@ pub struct MlReport {
     pub disagreement: f32,
     /// True when high ensemble disagreement automatically escalated the file to Stage-2 / sandbox review.
     pub ood_escalated: bool,
+    /// Optional 4th-family `MalConv-Nano` Int8 Byte-CNN raw-byte probability (when Stage-2 or standalone ran).
+    pub byte_cnn_score: Option<f32>,
+    /// Most influential raw-byte region (`header`, `entry_code`, or `tail_overlay`) from `MalConv-Nano`.
+    pub byte_cnn_region: Option<&'static str>,
     /// Optional inner object path when detected via Recursive Unpack-Then-Score ("X-Ray Vision").
     pub object_path: Option<String>,
     pub elapsed_us: u64,
@@ -126,12 +183,17 @@ impl MlReport {
         } else {
             String::new()
         };
+        let cnn_field = match (self.byte_cnn_score, self.byte_cnn_region) {
+            (Some(s), Some(reg)) => format!(",\"byte_cnn_score\":{s:.4},\"byte_cnn_region\":{}", q(reg)),
+            (Some(s), None) => format!(",\"byte_cnn_score\":{s:.4}"),
+            _ => String::new(),
+        };
         let obj_field = match &self.object_path {
             Some(p) => format!(",\"object_path\":{}", q(p)),
             None => String::new(),
         };
         format!(
-            "{{\"model\":{},\"score\":{:.4},\"threshold_report\":{:.3},\"threshold_alert\":{:.3},\"suspicious\":{},\"malicious\":{},\"indicator\":{},\"elapsed_us\":{},\"top_signals\":{sigs}{gz_field}{ood_field}{obj_field}}}",
+            "{{\"model\":{},\"score\":{:.4},\"threshold_report\":{:.3},\"threshold_alert\":{:.3},\"suspicious\":{},\"malicious\":{},\"indicator\":{},\"elapsed_us\":{},\"top_signals\":{sigs}{gz_field}{ood_field}{cnn_field}{obj_field}}}",
             q(self.model.name()),
             self.score,
             self.threshold_report,
@@ -242,23 +304,34 @@ impl MlDbSlot {
     pub fn health_json(&self) -> String {
         let q = crate::http::json_escape;
         let has_embedded_script = embedded_script_model().is_some();
+        let has_embedded_byte_cnn = embedded_byte_cnn().is_some();
         match self.current() {
             Some(d) => {
                 let mut names: Vec<&str> = d.bundle.models.iter().map(|m| m.kind.name()).collect();
                 if has_embedded_script && !names.contains(&"script") {
                     names.push("script");
                 }
+                if has_embedded_byte_cnn && !names.contains(&"byte_cnn") {
+                    names.push("byte_cnn");
+                }
                 let models = names.iter().map(|n| q(n)).collect::<Vec<_>>().join(",");
                 format!(
-                    "{{\"loaded\":true,\"models\":[{models}],\"embedded_script\":{has_embedded_script},\"metadata\":{},\"blake3\":{}}}",
+                    "{{\"loaded\":true,\"models\":[{models}],\"embedded_script\":{has_embedded_script},\"embedded_byte_cnn\":{has_embedded_byte_cnn},\"metadata\":{},\"blake3\":{}}}",
                     q(&d.bundle.metadata),
                     q(&crate::cvd::hex(&d.bundle.blake3)[..16]),
                 )
             }
             None => {
-                let models = if has_embedded_script { "\"script\"" } else { "" };
+                let mut names = Vec::new();
+                if has_embedded_script {
+                    names.push("\"script\"");
+                }
+                if has_embedded_byte_cnn {
+                    names.push("\"byte_cnn\"");
+                }
+                let models = names.join(",");
                 format!(
-                    "{{\"loaded\":false,\"models\":[{models}],\"embedded_script\":{has_embedded_script}}}"
+                    "{{\"loaded\":false,\"models\":[{models}],\"embedded_script\":{has_embedded_script},\"embedded_byte_cnn\":{has_embedded_byte_cnn}}}"
                 )
             }
         }
@@ -453,7 +526,10 @@ fn build_report(model: &GbdtModel, feats: &[f32], raw_data: &[u8], t0: Instant) 
     let mut score = god.score;
     let mut top_signals = Vec::new();
     let mut grayzone_signals = Vec::new();
-    let ood_escalated = god.disagreement >= OOD_DISAGREEMENT_THR;
+    let mut byte_cnn_score = None;
+    let mut byte_cnn_region = None;
+    let mut disagreement = god.disagreement;
+    let ood_escalated = disagreement >= OOD_DISAGREEMENT_THR;
 
     if score >= 0.35 || score >= model.threshold_report || ood_escalated {
         let eval = model.evaluate_explained(feats);
@@ -475,9 +551,29 @@ fn build_report(model: &GbdtModel, feats: &[f32], raw_data: &[u8], t0: Instant) 
                 score = (score + gz.score_delta).clamp(0.0, 0.9999);
                 grayzone_signals.extend(gz.signals);
             }
+            // Quad-family 4th neural specialist: MalConv-Nano Int8 Byte-CNN on ambiguous/OOD PE & ELF
+            if matches!(
+                model.kind,
+                ModelKind::Elf | ModelKind::Win32 | ModelKind::Win64 | ModelKind::DotNet | ModelKind::PeFallback
+            ) && let Some(cnn) = embedded_byte_cnn()
+            {
+                let crep = cnn.evaluate(raw_data);
+                byte_cnn_score = Some(crep.score);
+                byte_cnn_region = Some(crep.top_region);
+                let c_diff = ((crep.logit as f64).clamp(-4.0, 4.0) - god.logit.clamp(-4.0, 4.0)).abs() as f32 * 0.5;
+                if c_diff > disagreement {
+                    disagreement = c_diff;
+                }
+                if crep.malicious && score >= 0.35 {
+                    score = (score + 0.12).clamp(0.0, 0.9999);
+                    grayzone_signals.push("malconv_nano_byte_cnn");
+                }
+            }
             // Benchmark-A winner: sub-millisecond pure-Rust x86_64 micro-emulation on OOD executables
             if ood_escalated && matches!(model.kind, ModelKind::Elf | ModelKind::Win32 | ModelKind::Win64) {
-                let code_off = if raw_data.len() > 0x1000 && raw_data.starts_with(b"\x7fELF") { 0x1000 } else { 0 };
+                let code_off = byte_cnn::find_entry_offset(raw_data).unwrap_or_else(|| {
+                    if raw_data.len() > 0x1000 && raw_data.starts_with(b"\x7fELF") { 0x1000 } else { 0 }
+                });
                 let emu = micro_emu::emulate_x86_64(&raw_data[code_off..raw_data.len().min(code_off + 32768)], 25_000);
                 if !emu.suspicious_iocs.is_empty() {
                     score = (score + 0.18).clamp(0.0, 0.9999);
@@ -501,8 +597,10 @@ fn build_report(model: &GbdtModel, feats: &[f32], raw_data: &[u8], t0: Instant) 
         indicator,
         top_signals,
         grayzone_signals,
-        disagreement: god.disagreement,
+        disagreement,
         ood_escalated,
+        byte_cnn_score,
+        byte_cnn_region,
         object_path: None,
         elapsed_us: t0.elapsed().as_micros() as u64,
     }
@@ -562,6 +660,7 @@ pub fn default_report_threshold(kind: ModelKind) -> f32 {
         ModelKind::Pdf | ModelKind::PdfStruct => 0.55,
         ModelKind::Apk | ModelKind::ApkStruct => 0.90,
         ModelKind::Script => 0.81,
+        ModelKind::ByteCnn => 0.70,
         ModelKind::PeFallback => 0.75,
         ModelKind::AllFallback => 0.85,
     }
@@ -576,6 +675,7 @@ pub fn default_alert_threshold(kind: ModelKind) -> f32 {
         ModelKind::Pdf | ModelKind::PdfStruct => 0.900,
         ModelKind::Apk | ModelKind::ApkStruct => 0.990,
         ModelKind::Script => 0.920,
+        ModelKind::ByteCnn => 0.995,
         ModelKind::PeFallback => 0.950,
         ModelKind::AllFallback => 0.985,
     }

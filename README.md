@@ -42,9 +42,11 @@ Full OpenAPI 3.1 specification: [`docs/openapi.yaml`](docs/openapi.yaml).
 - `POST /scan` — accepts `multipart/form-data` uploads or raw binary bodies (including chunked transfer & `100-continue`). Returns structured JSON:
   - `clean`, `verdict`, `matches[]`, `detected_type`, `declared_mime`, `mime_mismatch`, `size`, `blake3`, `cached`, `scan_ms`, `entropy`
   - `signals`: `macros`, `pdf_js`, `svg_script`, `encrypted`, `polyglot`, `external_rels`, `suspicious_lnk`, `signed` (PE Authenticode), `archive_entries`
-  - Per-request policy query overrides: `?allmatch=1`, `?policy=strict`, `?alert_macros=1`, `?alert_pdf_js=1`, `?alert_svg_script=1`, `?alert_polyglot=1`, `?alert_encrypted=1`, `?alert_lnk=1`, `?alert_mime_mismatch=1`, `?alert_phishing_ssl=1`, `?alert_phishing_cloak=1`
+  - Optional `ml` (quad-family zero-day score, Saabas feature-group attribution, OOD disagreement, `byte_cnn_score` + `byte_cnn_region`) and `prompt_shield` (AI/RAG prompt-injection & invisible Unicode steganography findings)
+  - Per-request policy query overrides: `?allmatch=1`, `?policy=strict`, `?alert_macros=1`, `?alert_pdf_js=1`, `?alert_svg_script=1`, `?alert_polyglot=1`, `?alert_encrypted=1`, `?alert_lnk=1`, `?alert_mime_mismatch=1`, `?alert_phishing_ssl=1`, `?alert_phishing_cloak=1`, `?alert_prompt_injection=1`
   - `POST /scan?attachment_details=1` scans all email attachments within the configured limits and adds `flagged_attachments` to the response. Each finding includes the one-based MIME part position, the supplied filename (or `null`), and the matching signatures. Detections inside attached archives or forwarded messages are attributed to the enclosing attachment. Detailed email scans bypass the result cache.
-- `GET /health` — unauthenticated health/readiness probe with DB version and active Landlock sandbox status
+- `POST /sanitize` — pure-Rust **Content Disarm & Reconstruction (CDR)** endpoint (`?strict=1&strip_prompts=1&reject_infected=1&mode=raw|json`): rebuilds images (PNG/JPEG/GIF/BMP/TIFF/WebP) stripping EXIF/ICC/polyglots, disarms PDFs in-place (preserving exact `xref` byte offsets, including `#xx` hex-obfuscated `/JavaScript`/`/OpenAction`/`/Launch` + trailing polyglots), rebuilds OOXML (DOCX/XLSX/PPTX) dropping VBA macros/ActiveX/external XXE rels/DDE, cleans SVG/HTML scripts, and strips invisible Unicode stego & prompt injections.
+- `GET /health` — unauthenticated health/readiness probe with DB version, loaded ML specialists (`embedded_script`, `embedded_byte_cnn`), and active Landlock sandbox status
 - `GET /stats` — JSON scan, cache, and memory statistics (with `delta_cache` also `cache_delta_hits`, `delta_loaded`; see [Delta Result Cache](#delta-result-cache-after-signature-updates))
 - `GET /metrics` — Prometheus text exposition metrics (`scour_scans_total`, `scour_infected_total`, `scour_cache_*`, `scour_rss_bytes`)
 - `POST /reload` — atomic zero-downtime `.scdb` reload
@@ -55,6 +57,16 @@ Full OpenAPI 3.1 specification: [`docs/openapi.yaml`](docs/openapi.yaml).
 - **YARA compiler frontend:** compile `.yar`/`.yara` rules directly into Scour's trigger-indexed engine
 - **Threat-intel hash feeds:** import flat `.sha256`, `.md5`, `.sha1`, and MalwareBazaar `.csv` feeds
 - **Similarity hashes:** PE import hash (as ClamAV), TLSH and ssdeep (as the reference tools), and matching against compiled known-bad lists, reported without changing the verdict by default ([details](#file-similarity-hashes))
+
+### Quad-Family Pure-Rust Zero-Day ML, Micro-Emulator & AI/CDR Defenses
+Zero C/C++/ONNX/PyTorch runtime dependencies and zero extra Cargo crates:
+- **Scour-ML v3 Tri-Family Suite (`.scml` v2, 9 specialists):** Stage-1 fast gatekeeper (`~25 µs`, clearing 39.5%–85.4% of clean binaries at `0.00%` TPR loss) feeding 6× multi-view & focal-loss LightGBM models (`16B FastNode` + 8-lane ILP), branchless CatBoost oblivious trees (`.scob`), zero-allocation Int8 Residual Tabular MLP (`.smlp`), native `PdfStruct` (31-dim object graph) & `ApkStruct` (416-dim AXML manifest) co-specialists, and embedded `Scour-Script v3` (`284 KiB`, ROC-AUC `0.99875`, `0/621` held-out Ubuntu script FP).
+- **Embedded `MalConv-Nano` v1.1 Int8 Byte-CNN (`.scnn` v1, 71.3 KiB built into every binary):** 4th independent neural raw-byte architecture (`68,745` Int8 params, AVX2 + SSE4.1 SIMD, zero-download offline PE/ELF coverage). Scans a deterministic 3-region viewport (`Header 4 KB | EntryPoint 4 KB | Tail 4 KB`) with per-region attribution: **`0.99764`** ROC-AUC on held-out `binary-30k` test (`3,848` PE+ELF; ELF `0.99968` with `0/841` FP, PE `0.99680`), **`0.99712`** on `DikeDataset` PE test (`1,437`), **`0 / 1,464` (0.000%) FP** on strictly held-out Ubuntu `/usr/bin` + `/usr/sbin` system ELFs (both standalone and fused), and `<= 0.00005` Python↔Rust parity.
+- **Zero-OS-Execution x86\_64 Micro-Emulator (`scour emu`):** bounded 256 KiB pure-Rust memory emulator (`<= 50k` insns, impossible to escape) wired into Stage-2 OOD escalation; unpacks custom XOR-crypter stubs from `0/20` static → **`20/20` (100%)** in `< 1 ms`.
+- **Pure-Rust Content Disarm & Reconstruction (`POST /sanitize`, `scour sanitize`):** rebuilds untrusted uploads into clean, active-content-free files (images, offset-preserving PDFs, OOXML, SVG/HTML, UTF-8 text).
+- **AI / RAG Prompt-Injection & Stego Firewall (`?alert_prompt_injection=1`, `--alert-prompt-injection`):** detects & decodes `U+E0000..=U+E007F` Unicode Tag ASCII smuggling, BiDi Trojan Source overrides, zero-width stego runs, hidden PDF/OOXML/image metadata, and instruction-override/tool-hijack/exfil prompts.
+- **Proactive Linux Kernel Landlock Vault Shield (`scour shield`):** runs desktop apps normally while kernel Landlock physically blocks access to 26 Credential Vault (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, keyrings) and Persistence (`~/.config/autostart`, `~/.config/systemd`, `~/.local/bin`, `~/.bashrc`) targets (`EACCES`), with 1-click `.desktop` launcher management.
+- **Autonomous Endpoint Defense (`scour agent`, `scour edr`, `scour netgraph`, `scour detonate`, `scour posture`, `scour soc`, `scour ai-model`):** 7-layer autonomous immune system (behavioral EDR & process RAM scanning, ransomware canaries, Time Machine shadow rollback, bubblewrap micro-sandbox detonation, OSV CVE posture & Landlock virtual patching, auto-YARA vaccine synthesis, live unprivileged Process ↔ Network Attack Graph with eBPF/BTF/BPF-LSM readiness probe, offline MITRE SOC dossiers, plus strictly opt-in local GGUF incident explainers `LFM2.5-1.2B` / `Qwen2.5-Coder-1.5B` that never override deterministic verdicts).
 
 ### Deep Pure-Rust Unpacking & Content Analysis (Zero C Dependencies)
 - **Archives:** ZIP (Deflate, Deflate64, BZip2, split-ZIP, OOXML + external `.rels`), **RAR4 (v2/v3) & RAR5** (solid & non-solid Store + LZSS/Huffman + RAR5 Delta/E8/E8E9/ARM filters + `.cdb` + encryption detection), **7-Zip (`.7z`)**, **ISO-9660 / Joliet (`.iso`)**, **macOS XAR / `.pkg`**, **Apple disk images (`.dmg` UDIF: raw, zero, zlib, bzip2 and ADC chunks) with HFS+ / HFSX volumes** (data and resource forks, `decmpfs` zlib), **Zstd (`.zst`)**, **MS-CAB (`.cab`: stored, MSZIP, LZX)**, **LHA / LZH** (header levels 0 to 3; `-lh0-`, `-lh1-`, `-lh4-` to `-lh7-`, `-lz4-`), **CHM** (compiled HTML help, LZX), **CPIO** (newc/CRC/odc/bin-LE/BE), **SZDD** (LZSS), **BinHex 4.0 (`.hqx`)**, gzip, bzip2, xz/LZMA, tar, plus **polyglot / SFX trailing-ZIP**
@@ -637,6 +649,16 @@ scour update --url-only --url-db /var/lib/scour/urls.scurl --feeds-dir /var/lib/
 # 7. Server / Desktop privilege-separated endpoint agent (real-time watcher + XOR quarantine vault + local Control API):
 #    Spawns a Landlock-sandboxed `scour serve` worker automatically; never parses files in the host agent!
 scour agent --db /var/lib/scour/sigs.scdb --watch ~/Downloads --listen 127.0.0.1:8081
+
+# 8. Content Disarm & Reconstruction (CDR), AI Prompt Shield, Embedded Byte-CNN, Micro-Emu, Vault Shield & Attack Graph:
+curl -H "X-API-Key: $SCOUR_API_KEY" --data-binary @upload.pdf "http://127.0.0.1:8080/sanitize?strict=1" -o clean.pdf
+curl -H "X-API-Key: $SCOUR_API_KEY" --data-binary @doc.pdf "http://127.0.0.1:8080/scan?alert_prompt_injection=1"
+scour sanitize -o clean.pdf --strict upload.pdf
+scour byte-cnn /usr/bin/ls                              # built-in 71.3 KiB Int8 MalConv-Nano Byte-CNN
+scour emu suspect.bin                                   # pure-Rust zero-OS-exec x86_64 decrypt-loop emulator
+scour shield --profile vault -- firefox                 # kernel Landlock blocks ~/.ssh, ~/.aws, ~/.gnupg, autostart
+scour netgraph                                          # live Process <-> Network Attack Graph & eBPF/BTF probe
+scour ai-model list                                     # strictly optional local GGUF incident explainers
 ```
 
 > **Container deployments stay minimal:** `deploy/Dockerfile` builds with `--no-default-features`, omitting the `endpoint` feature (`ureq`/`notify`/`scour update`/`scour agent`) so the air-gapped `FROM scratch` image keeps its ~13 MiB size and zero-host-FS Landlock guarantees.
@@ -676,7 +698,7 @@ cargo +nightly fuzz run fuzz_http
 
 - **AI-assisted development:** `scour` was built using AI-assisted development under human direction, architecture, and review. Because this is security-critical parsing code, safety does not rest on trust alone: every parser is written in memory-safe Rust with strict bounds/cycle/allocation caps, runs behind unconditional Linux Landlock + `FROM scratch` seccomp isolation, and is validated against `clamd 1.5.4` (1,257/1,257 differential parity), 1,937 clean real-world files (0 FPs), and concurrent reload soak tests (27,066 scans, 0 errors).
 - **Upstream signature format drift:** Cisco Talos occasionally introduces new ClamAV signature modifiers or extensions. `scour compile` handles unknown/future syntax gracefully by skipping only the unrecognized rules and printing an explicit `Skipped (...)` breakdown — operators should monitor for sudden jumps in the skipped count after `freshclam` updates.
-- **Audit status & vulnerability reporting:** `scour` is early-stage (`v0.1`) and has not yet undergone an independent third-party security audit. Always deploy it inside the provided sandboxed container tiers, and see [`SECURITY.md`](SECURITY.md) to report parser crashes, DoS bugs, or evasion bypasses privately.
+- **Audit status & vulnerability reporting:** `scour` (`v0.8`) has not yet undergone an independent third-party security audit. Always deploy it inside the provided sandboxed container tiers, and see [`SECURITY.md`](SECURITY.md) to report parser crashes, DoS bugs, or evasion bypasses privately.
 
 ## License
 

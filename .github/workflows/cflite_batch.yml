@@ -38,5 +38,5 @@ jobs:
           mode: 'batch'
           fuzz-seconds: ${{ inputs.fuzz_seconds || 1800 }}
           parallel-fuzzing: true
-          minimize-crashes: true
+          minimize-crashes: false
           github-token: ${{ secrets.GITHUB_TOKEN }}

@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Scour — Low-Memory ClamAV (clamd) Alternative in Pure Rust (~6 MiB RAM)</title>
-  <meta name="description" content="Scour is a fast, open-source, drop-in ClamAV (clamd) and ClamTk alternative written in pure Rust. Uses ~6 MiB idle RAM instead of ~1 GiB, starts in 10 ms, speaks HTTP REST, clamd INSTREAM, and RFC 3507 ICAP/1.0, and runs inside Linux Landlock or macOS Seatbelt." />
-  <meta name="keywords" content="ClamAV alternative, clamd replacement, low memory antivirus, ClamTk alternative, Linux antivirus, macOS antivirus, Nextcloud ClamAV alternative, Rspamd antivirus, Squid ICAP antivirus, Rust malware scanner, CDR file sanitizer" />
+  <title>Scour — Low-Memory ClamAV (clamd) Alternative in Pure Rust</title>
+  <meta name="description" content="Scour is an open-source, drop-in ClamAV (clamd) and ClamTk alternative in pure Rust. Runs on 6 MiB idle RAM instead of 1 GiB, starts in 10.5 ms, speaks HTTP REST, clamd INSTREAM, and ICAP/1.0, and includes a native Linux and macOS desktop app." />
   <link rel="canonical" href="https://digital4you.github.io/scour/" />
+  <link rel="icon" type="image/svg+xml" href="assets/scour-logo.svg" />
 
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="Scour — Low-Memory ClamAV (clamd) Alternative in Pure Rust" />
-  <meta property="og:description" content="6 MiB idle RAM vs ~1 GiB clamd (161x less). 10 ms startup. Drop-in clamd INSTREAM, HTTP REST, RFC 3507 ICAP/1.0, pure-Rust CDR, QR quishing decoder, and Linux/macOS desktop GUI." />
+  <meta property="og:title" content="Scour — ClamAV signatures at 6 MiB of RAM" />
+  <meta property="og:description" content="Pure-Rust ClamAV (clamd) and ClamTk alternative: 6 MiB idle RSS vs 969 MiB, 10.5 ms cold start, HTTP REST, INSTREAM, ICAP/1.0, CDR, QR quishing, and Linux/macOS desktop GUI." />
   <meta property="og:url" content="https://digital4you.github.io/scour/" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Scour — Drop-In ClamAV Alternative Using 6 MiB RAM" />
-  <meta name="twitter:description" content="Pure-Rust ClamAV-compatible malware scanner, CDR sanitizer, ICAP/1.0 gateway, and zero-cloud Linux/macOS antivirus GUI." />
+  <meta name="twitter:title" content="Scour — Low-Memory ClamAV Alternative in Pure Rust" />
+  <meta name="twitter:description" content="Drop-in ClamAV-compatible malware scanner using 6 MiB idle RAM instead of 1 GiB, with CDR, ICAP/1.0, and a native Linux/macOS desktop app." />
 
   <script type="application/ld+json">
   {
@@ -30,7 +30,7 @@
         "softwareVersion": "0.9.0",
         "url": "https://digital4you.github.io/scour/",
         "codeRepository": "https://github.com/digital4you/scour",
-        "description": "Fast, low-memory, pure-Rust ClamAV (clamd) and ClamTk alternative using ~6 MiB idle RAM instead of ~1 GiB, with HTTP REST, clamd INSTREAM, ICAP/1.0, Landlock/Seatbelt sandboxing, pure-Rust CDR, QR quishing decoding, and offline zero-day ML.",
+        "description": "Fast, low-memory, pure-Rust ClamAV (clamd) and ClamTk alternative using 6 MiB idle RAM instead of 1 GiB, with HTTP REST, clamd INSTREAM, ICAP/1.0, Landlock and Seatbelt sandboxing, CDR sanitization, QR quishing decoding, and offline zero-day ML.",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -42,18 +42,18 @@
         "mainEntity": [
           {
             "@type": "Question",
-            "name": "Is Scour a drop-in alternative to ClamAV and clamd?",
+            "name": "Is Scour a drop-in replacement for ClamAV and clamd?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes for stateless streaming workloads. Scour compiles official ClamAV signature databases (99.9998% parity) plus YARA and hash feeds into a memory-mapped .scdb file and speaks the clamd INSTREAM and FILDES protocol used by Nextcloud, Postfix, Rspamd, Amavis, and Mailcow, alongside HTTP/1.1 REST and RFC 3507 ICAP/1.0."
+              "text": "Yes for stateless streaming workloads. Scour compiles official ClamAV signature databases (99.9998% parity) plus YARA and hash feeds into a read-only memory-mapped .scdb file and speaks the clamd INSTREAM and FILDES protocol used by Nextcloud, Postfix, Rspamd, Amavis, and Mailcow, alongside HTTP/1.1 REST and RFC 3507 ICAP/1.0."
             }
           },
           {
             "@type": "Question",
-            "name": "Why does ClamAV use ~1 GiB of RAM while Scour uses ~6 MiB?",
+            "name": "Why does ClamAV use nearly 1 GiB of RAM while Scour uses 6 MiB?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "clamd decompresses and builds heap data structures in anonymous RAM on every start (~969 MiB idle, spiking to ~1.9 GiB during reloads). Scour compiles signatures offline into a flat read-only memory-mapped .scdb with 64-bit word-blocked Bloom filters and trigger-only logical indexing, keeping idle resident memory around 6-9 MiB (<1 MiB anonymous) with zero-downtime atomic reloads."
+              "text": "clamd decompresses and builds mutable heap data structures in anonymous RAM on every start (~969 MiB idle, spiking toward 1.9 GiB during reloads). Scour compiles signatures ahead of time into a flat read-only memory-mapped .scdb with 64-bit word-blocked Bloom filters and trigger-only logical indexing, keeping idle resident memory around 6 to 9 MiB with atomic zero-pause reloads."
             }
           },
           {
@@ -61,15 +61,15 @@
             "name": "Can Scour replace ClamTk on Linux or run on macOS?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. scour-desktop is a native GPU-accelerated antivirus UI (Linux Wayland/X11 and macOS Apple Silicon Metal) with real-time folder and USB protection, a forensic quarantine vault with CDR Disarm and Restore, Landlock/Seatbelt Vault Shield, behavioral EDR, and a Zero-Cloud browser companion."
+              "text": "Yes. scour-desktop is a native GPU-accelerated antivirus app for Linux (Wayland and X11) and macOS Apple Silicon (Metal) with real-time folder and USB protection, a forensic quarantine vault with CDR Disarm and Restore, Landlock and Seatbelt Vault Shield, behavioral EDR, and a zero-cloud browser companion."
             }
           },
           {
             "@type": "Question",
-            "name": "Does Scour send scanned files or URLs to any cloud service?",
+            "name": "Does Scour send scanned files or URLs to a cloud service?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. Scanning, CDR sanitization, QR decoding, URL blocklist lookup, AI prompt-injection detection, and embedded MalConv-Nano zero-day ML run 100% locally with zero outbound network access inside the Landlock-sandboxed scanner worker."
+              "text": "No. Scanning, CDR reconstruction, QR decoding, URL blocklist lookup, prompt-injection detection, and embedded MalConv-Nano zero-day ML run locally with zero outbound network access inside the sandboxed scanner worker."
             }
           }
         ]
@@ -79,529 +79,1205 @@
   </script>
 
   <style>
-    :root {
-      --bg: #080d17;
-      --surface: #0f1726;
-      --surface-2: #152136;
-      --border: #22324d;
-      --text: #e6edf7;
-      --muted: #93a4bd;
-      --accent: #22d3ee;
-      --accent-soft: rgba(34, 211, 238, 0.12);
-      --safe: #34d399;
-      --warn: #fbbf24;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    @font-face {
+      font-family: "IBM Plex Sans";
+      font-style: normal;
+      font-weight: 400 700;
+      font-display: swap;
+      src: url("fonts/ibm-plex-sans-latin-ext.woff2") format("woff2");
+      unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
     }
-    * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
+    @font-face {
+      font-family: "IBM Plex Sans";
+      font-style: normal;
+      font-weight: 400 700;
+      font-display: swap;
+      src: url("fonts/ibm-plex-sans-latin.woff2") format("woff2");
+      unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      font-style: normal;
+      font-weight: 400;
+      font-display: swap;
+      src: url("fonts/ibm-plex-mono-400-latin-ext.woff2") format("woff2");
+      unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      font-style: normal;
+      font-weight: 400;
+      font-display: swap;
+      src: url("fonts/ibm-plex-mono-400-latin.woff2") format("woff2");
+      unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      font-style: normal;
+      font-weight: 500;
+      font-display: swap;
+      src: url("fonts/ibm-plex-mono-500-latin-ext.woff2") format("woff2");
+      unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      font-style: normal;
+      font-weight: 500;
+      font-display: swap;
+      src: url("fonts/ibm-plex-mono-500-latin.woff2") format("woff2");
+      unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+    }
+
+    :root {
+      color-scheme: light dark;
+      --bg: #F5F7FA;
+      --surface: #FFFFFF;
+      --surface-subtle: #ECF1F6;
+      --ink: #131D29;
+      --ink-secondary: #3E4F63;
+      --ink-muted: #56687C;
+      --rule: #D3DCE6;
+      --rule-strong: #B5C3D2;
+      --accent: #0B7D73;
+      --accent-hover: #08635B;
+      --accent-ink: #FFFFFF;
+      --accent-tint: #E4F4F2;
+      --bar-baseline: #9FB0C4;
+      --bar-track: #E5ECF3;
+      --code-bg: #171E27;
+      --code-surface: #202936;
+      --code-border: #2F3D4F;
+      --code-ink: #EAF0F7;
+      --code-muted: #93A6BC;
+      --shadow-frame: 0 18px 42px -18px rgba(19, 29, 41, 0.22), 0 4px 12px -4px rgba(19, 29, 41, 0.08);
+      --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #171E27;
+      --surface: #1E2733;
+      --surface-subtle: #25303F;
+      --ink: #F1F5FA;
+      --ink-secondary: #BCCAD9;
+      --ink-muted: #8FA2B8;
+      --rule: #2F3C4E;
+      --rule-strong: #465870;
+      --accent: #38D2C3;
+      --accent-hover: #53DFD2;
+      --accent-ink: #071718;
+      --accent-tint: #193438;
+      --bar-baseline: #5E7188;
+      --bar-track: #263241;
+      --code-bg: #11171F;
+      --code-surface: #1A232E;
+      --code-border: #2C394A;
+      --code-ink: #EBF1F8;
+      --code-muted: #8EA0B5;
+      --shadow-frame: 0 22px 48px -18px rgba(4, 8, 13, 0.65), 0 4px 14px -4px rgba(4, 8, 13, 0.45);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --bg: #171E27;
+        --surface: #1E2733;
+        --surface-subtle: #25303F;
+        --ink: #F1F5FA;
+        --ink-secondary: #BCCAD9;
+        --ink-muted: #8FA2B8;
+        --rule: #2F3C4E;
+        --rule-strong: #465870;
+        --accent: #38D2C3;
+        --accent-hover: #53DFD2;
+        --accent-ink: #071718;
+        --accent-tint: #193438;
+        --bar-baseline: #5E7188;
+        --bar-track: #263241;
+        --code-bg: #11171F;
+        --code-surface: #1A232E;
+        --code-border: #2C394A;
+        --code-ink: #EBF1F8;
+        --code-muted: #8EA0B5;
+        --shadow-frame: 0 22px 48px -18px rgba(4, 8, 13, 0.65), 0 4px 14px -4px rgba(4, 8, 13, 0.45);
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      scroll-behavior: smooth;
+      text-size-adjust: 100%;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    ::selection {
+      background: var(--accent-tint);
+      color: var(--ink);
+    }
+
     body {
       margin: 0;
-      background:
-        radial-gradient(900px 420px at 80% -10%, rgba(34, 211, 238, 0.10), transparent 65%),
-        radial-gradient(700px 360px at 10% 0%, rgba(52, 211, 153, 0.07), transparent 60%),
-        var(--bg);
-      color: var(--text);
+      background: var(--bg);
+      color: var(--ink);
       font-family: var(--sans);
+      font-size: 16px;
       line-height: 1.6;
       -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
     }
-    a { color: var(--accent); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 22px; }
 
-    header {
-      border-bottom: 1px solid var(--border);
-      background: rgba(8, 13, 23, 0.85);
-      backdrop-filter: blur(10px);
+    a {
+      color: var(--accent);
+      text-decoration: none;
+      text-underline-offset: 0.2em;
+    }
+    a:hover { text-decoration: underline; }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 4px;
+    }
+
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 28px;
+    }
+
+    /* Navigation */
+    .site-header {
+      border-bottom: 1px solid var(--rule);
+      background: var(--bg);
       position: sticky;
       top: 0;
-      z-index: 20;
+      z-index: 30;
     }
-    .nav {
+    .nav-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 62px;
-      gap: 16px;
+      min-height: 64px;
+      gap: 24px;
     }
     .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 700;
-      font-size: 17px;
-      color: var(--text);
-      letter-spacing: -0.02em;
-    }
-    .brand-badge {
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: var(--accent-soft);
-      color: var(--accent);
-      border: 1px solid rgba(34, 211, 238, 0.35);
-    }
-    .nav-links { display: flex; gap: 20px; font-size: 14px; color: var(--muted); }
-    .nav-links a { color: var(--muted); }
-    .nav-links a:hover { color: var(--text); text-decoration: none; }
-
-    .hero { padding: 72px 0 44px; }
-    .eyebrow {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 11px;
+      color: var(--ink);
+      font-weight: 600;
+      font-size: 17px;
+      letter-spacing: -0.02em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand img {
+      width: 28px;
+      height: 28px;
+      display: block;
+      border-radius: 7px;
+    }
+    .brand-ver {
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--safe);
-      background: rgba(52, 211, 153, 0.10);
-      border: 1px solid rgba(52, 211, 153, 0.30);
-      padding: 4px 12px;
-      border-radius: 999px;
-      margin-bottom: 18px;
+      font-weight: 400;
+      color: var(--ink-muted);
+    }
+
+    .nav-group {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+    }
+    .nav-links a {
+      color: var(--ink-secondary);
+      font-weight: 500;
+    }
+    .nav-links a:hover {
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 7px;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      color: var(--ink-secondary);
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+    .theme-btn:hover {
+      border-color: var(--rule-strong);
+      color: var(--ink);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 80px 0 72px;
+    }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 56px;
+      align-items: center;
     }
     h1 {
-      margin: 0 0 18px;
-      font-size: clamp(32px, 5vw, 52px);
-      line-height: 1.08;
-      letter-spacing: -0.03em;
-      max-width: 860px;
+      margin: 0 0 20px;
+      font-size: clamp(36px, 4.6vw, 54px);
+      font-weight: 600;
+      line-height: 1.07;
+      letter-spacing: -0.032em;
+      color: var(--ink);
+      text-wrap: balance;
     }
-    h1 span { color: var(--accent); }
-    .lead {
-      font-size: clamp(16px, 2vw, 19px);
-      color: var(--muted);
-      max-width: 760px;
-      margin: 0 0 28px;
+    .hero-lead {
+      margin: 0 0 30px;
+      font-size: 18px;
+      line-height: 1.62;
+      color: var(--ink-secondary);
+      max-width: 54ch;
     }
-    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 36px; }
+    .hero-lead code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      color: var(--ink);
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
     .btn {
       display: inline-flex;
       align-items: center;
       gap: 8px;
       padding: 11px 18px;
-      border-radius: 8px;
-      font-weight: 600;
+      border-radius: 7px;
       font-size: 14px;
-      border: 1px solid var(--border);
+      font-weight: 600;
+      line-height: 1.2;
+      border: 1px solid var(--rule-strong);
       background: var(--surface);
-      color: var(--text);
-      transition: border-color 0.15s, background 0.15s;
+      color: var(--ink);
+      transition: background-color 0.15s ease, border-color 0.15s ease;
     }
-    .btn:hover { border-color: var(--accent); text-decoration: none; background: var(--surface-2); }
-    .btn.primary {
+    .btn:hover {
+      background: var(--surface-subtle);
+      text-decoration: none;
+    }
+    .btn-primary {
       background: var(--accent);
-      color: #04131c;
       border-color: var(--accent);
+      color: var(--accent-ink);
     }
-    .btn.primary:hover { background: #38e0fa; }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .hero-note {
+      margin: 22px 0 0;
+      font-size: 13px;
+      color: var(--ink-muted);
+      max-width: 56ch;
+    }
 
-    .metrics {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
-      gap: 14px;
-      margin: 12px 0 48px;
-    }
-    .metric {
+    /* Proportional linear-scale telemetry plate (the focal hero artifact) */
+    .scale-plate {
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 18px;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 24px 26px;
     }
-    .metric-val {
-      font-family: var(--mono);
-      font-size: 28px;
-      font-weight: 700;
-      color: var(--text);
-      line-height: 1.15;
+    .plate-caption {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0 0 4px;
     }
-    .metric-val em { font-style: normal; color: var(--safe); }
-    .metric-label { font-size: 13px; color: var(--muted); margin-top: 6px; }
-
-    section { padding: 44px 0; border-top: 1px solid rgba(34, 50, 77, 0.55); }
-    h2 {
-      margin: 0 0 10px;
-      font-size: clamp(22px, 3vw, 30px);
-      letter-spacing: -0.02em;
+    .plate-sub {
+      font-size: 13px;
+      color: var(--ink-muted);
+      margin: 0 0 22px;
     }
-    .section-sub { color: var(--muted); margin: 0 0 24px; max-width: 740px; }
-
-    .table-wrap {
-      overflow-x: auto;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      background: var(--surface);
+    .bench-group {
+      padding: 14px 0;
+      border-top: 1px solid var(--rule);
     }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { padding: 13px 16px; text-align: left; border-bottom: 1px solid rgba(34, 50, 77, 0.65); }
-    th {
+    .bench-group:first-of-type { padding-top: 16px; }
+    .bench-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+      margin-bottom: 10px;
+    }
+    .bench-ratio {
       font-family: var(--mono);
       font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--muted);
-      background: rgba(21, 33, 54, 0.7);
+      color: var(--accent);
+      font-weight: 500;
     }
-    tr:last-child td { border-bottom: none; }
-    td.good { color: var(--safe); font-weight: 600; }
-
-    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
-    .tab-btn {
+    .bar-row {
+      display: grid;
+      grid-template-columns: 52px 1fr 76px;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+    .bar-row:last-child { margin-bottom: 0; }
+    .bar-name {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .bar-row.is-scour .bar-name {
+      color: var(--ink);
+      font-weight: 500;
+    }
+    .bar-track {
+      height: 10px;
+      background: var(--bar-track);
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 3px;
+      transform-origin: left center;
+      animation: bar-reveal 0.65s cubic-bezier(0.16, 1, 0.3, 1) both;
+    }
+    .bar-fill.baseline { background: var(--bar-baseline); }
+    .bar-fill.scour {
+      background: var(--accent);
+      min-width: 3px;
+    }
+    .bar-val {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+      color: var(--ink-secondary);
+    }
+    .bar-row.is-scour .bar-val {
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .plate-foot {
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--rule);
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      font-size: 12px;
+      line-height: 1.35;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .plate-foot strong {
+      display: block;
       font-family: var(--mono);
       font-size: 13px;
-      padding: 8px 14px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--muted);
-      cursor: pointer;
+      color: var(--ink);
+      font-weight: 600;
+      margin-bottom: 2px;
     }
+
+    @keyframes bar-reveal {
+      from { transform: scaleX(0.15); opacity: 0.7; }
+      to { transform: scaleX(1); opacity: 1; }
+    }
+
+    /* Sections */
+    .band {
+      padding: 72px 0;
+      border-top: 1px solid var(--rule);
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: clamp(24px, 3vw, 32px);
+      font-weight: 600;
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+      text-wrap: balance;
+    }
+    .band-lead {
+      margin: 0 0 32px;
+      font-size: 16px;
+      color: var(--ink-secondary);
+      max-width: 66ch;
+    }
+
+    /* Migration block */
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      border-bottom: 1px solid var(--rule);
+      margin-bottom: 20px;
+    }
+    .tab-btn {
+      appearance: none;
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 10px 16px 12px;
+      margin-bottom: -1px;
+      font-family: var(--sans);
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      cursor: pointer;
+      transition: color 0.15s ease, border-color 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--ink); }
     .tab-btn.active {
-      color: #04131c;
-      background: var(--accent);
-      border-color: var(--accent);
+      color: var(--ink);
+      border-bottom-color: var(--accent);
       font-weight: 600;
     }
     .tab-panel { display: none; }
     .tab-panel.active { display: block; }
-    .code-box {
-      position: relative;
-      background: #060a12;
-      border: 1px solid var(--border);
+
+    .terminal {
+      background: var(--code-bg);
+      border: 1px solid var(--code-border);
       border-radius: 10px;
-      padding: 18px;
-      overflow-x: auto;
+      overflow: hidden;
     }
-    pre {
-      margin: 0;
+    .terminal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 18px;
+      background: var(--code-surface);
+      border-bottom: 1px solid var(--code-border);
       font-family: var(--mono);
-      font-size: 13px;
-      line-height: 1.55;
-      color: #dbe7f5;
+      font-size: 12px;
+      color: var(--code-muted);
     }
     .copy-btn {
-      position: absolute;
-      top: 10px;
-      right: 10px;
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 4px 10px;
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 11px;
       border-radius: 6px;
-      border: 1px solid var(--border);
+      border: 1px solid var(--code-border);
+      background: transparent;
+      color: var(--code-ink);
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .copy-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: #546881;
+    }
+    .terminal pre {
+      margin: 0;
+      padding: 20px 22px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--code-ink);
+    }
+
+    /* Comparison table — open hairline layout on canvas (no cramped outer box) */
+    .table-scroll {
+      overflow-x: auto;
+      margin: 0 -4px;
+      padding: 0 4px;
+    }
+    .comp-table {
+      width: 100%;
+      min-width: 620px;
+      border-collapse: collapse;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+    }
+    .comp-table th,
+    .comp-table td {
+      padding: 14px 16px 14px 0;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid var(--rule);
+    }
+    .comp-table th:last-child,
+    .comp-table td:last-child {
+      padding-right: 0;
+    }
+    .comp-table thead th {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      border-bottom: 1px solid var(--rule-strong);
+      padding-top: 4px;
+    }
+    .comp-table thead th.col-scour {
+      color: var(--ink);
+    }
+    .comp-table td.col-metric {
+      font-weight: 500;
+      color: var(--ink);
+      width: 26%;
+    }
+    .comp-table td.col-other {
+      color: var(--ink-secondary);
+      width: 24%;
+    }
+    .comp-table td.col-scour {
+      color: var(--ink);
+      font-weight: 500;
+      width: 26%;
+    }
+    .comp-table code {
+      font-family: var(--mono);
+      font-size: 0.9em;
+    }
+    .tradeoffs {
+      margin: 22px 0 0;
+      font-size: 14px;
+      color: var(--ink-secondary);
+      max-width: 72ch;
+    }
+    .tradeoffs strong { color: var(--ink); }
+
+    /* Specification grid — hairline editorial list, not identical rounded cards */
+    .spec-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 32px 48px;
+    }
+    .spec-item {
+      padding-top: 20px;
+      border-top: 1px solid var(--rule);
+    }
+    .spec-item h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+    .spec-item p {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--ink-secondary);
+      line-height: 1.62;
+      max-width: 52ch;
+    }
+    .spec-item code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      color: var(--ink);
+    }
+
+    /* Desktop showcase with real product screenshot */
+    .desktop-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+      gap: 48px;
+      align-items: center;
+    }
+    .desktop-list {
+      margin: 0 0 26px;
+      padding: 0;
+      list-style: none;
+    }
+    .desktop-list li {
+      position: relative;
+      padding: 8px 0 8px 18px;
+      font-size: 15px;
+      color: var(--ink-secondary);
+    }
+    .desktop-list li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 17px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    .desktop-shot {
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--rule);
+      box-shadow: var(--shadow-frame);
       background: var(--surface);
-      color: var(--text);
+    }
+    .desktop-shot img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    /* FAQ */
+    .faq-list {
+      max-width: 74ch;
+    }
+    .faq-item {
+      border-bottom: 1px solid var(--rule);
+    }
+    .faq-item:first-child {
+      border-top: 1px solid var(--rule);
+    }
+    .faq-item summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 18px 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--ink);
       cursor: pointer;
     }
-    .copy-btn:hover { border-color: var(--accent); }
+    .faq-item summary::-webkit-details-marker { display: none; }
+    .faq-chevron {
+      width: 18px;
+      height: 18px;
+      flex-shrink: 0;
+      color: var(--ink-muted);
+      transition: transform 0.2s ease;
+    }
+    .faq-item[open] .faq-chevron { transform: rotate(180deg); }
+    .faq-item p {
+      margin: 0 0 20px;
+      font-size: 15px;
+      color: var(--ink-secondary);
+      line-height: 1.65;
+    }
+    .faq-item code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      color: var(--ink);
+    }
 
-    .grid-3 {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    /* Footer */
+    .site-footer {
+      border-top: 1px solid var(--rule);
+      padding: 36px 0 56px;
+      font-size: 13.5px;
+      color: var(--ink-muted);
+    }
+    .footer-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
       gap: 16px;
+      margin-bottom: 14px;
     }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 20px;
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
     }
-    .card h3 { margin: 0 0 8px; font-size: 16px; color: var(--text); }
-    .card p { margin: 0; font-size: 14px; color: var(--muted); }
+    .footer-links a { color: var(--ink-secondary); }
+    .footer-links a:hover { color: var(--ink); }
+    .disclaimer {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      max-width: 82ch;
+    }
 
-    details {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px 18px;
-      margin-bottom: 10px;
+    @media (max-width: 900px) {
+      .hero { padding: 52px 0 56px; }
+      .hero-grid,
+      .desktop-grid {
+        grid-template-columns: 1fr;
+        gap: 36px;
+      }
+      .spec-grid {
+        grid-template-columns: 1fr;
+        gap: 24px;
+      }
     }
-    summary { cursor: pointer; font-weight: 600; font-size: 15px; }
-    details p { margin: 10px 0 0; color: var(--muted); font-size: 14px; }
-
-    footer {
-      border-top: 1px solid var(--border);
-      padding: 28px 0 48px;
-      color: var(--muted);
-      font-size: 13px;
-    }
-    .disclaimer { font-size: 12px; color: #71839c; margin-top: 10px; }
     @media (max-width: 640px) {
+      .wrap { padding: 0 18px; }
       .nav-links { display: none; }
-      .hero { padding-top: 42px; }
+      .band { padding: 52px 0; }
+      .scale-plate { padding: 20px 18px; }
+      .bar-row { grid-template-columns: 48px 1fr 72px; }
+      .plate-foot { grid-template-columns: 1fr; gap: 10px; }
     }
   </style>
 </head>
 <body>
-  <header>
-    <div class="wrap nav">
-      <div class="brand">
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="#">
+        <img src="assets/scour-logo.svg" alt="" width="28" height="28" />
         <span>scour</span>
-        <span class="brand-badge">v0.9.0 · Apache-2.0</span>
+        <span class="brand-ver">0.9.0</span>
+      </a>
+      <div class="nav-group">
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#migrate">Migrate</a>
+          <a href="#compare">Compare</a>
+          <a href="#architecture">Capabilities</a>
+          <a href="#desktop">Desktop</a>
+          <a href="#faq">FAQ</a>
+          <a href="https://github.com/digital4you/scour">GitHub</a>
+        </nav>
+        <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle light or dark theme">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+        </button>
       </div>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="#benchmarks">Benchmarks</a>
-        <a href="#migrate">Replace ClamAV</a>
-        <a href="#capabilities">Beyond Signatures</a>
-        <a href="#faq">FAQ</a>
-        <a href="https://github.com/digital4you/scour">GitHub</a>
-      </nav>
     </div>
   </header>
 
-  <main class="wrap">
-    <section class="hero" style="border-top:none;">
-      <div class="eyebrow">Pure Rust · Zero Cloud Telemetry · Linux Landlock &amp; macOS Seatbelt</div>
-      <h1>The low-memory <span>ClamAV alternative</span> built in pure Rust.</h1>
-      <p class="lead">
-        Drop-in compatible with official ClamAV® signatures, YARA rules, <code>clamd INSTREAM</code>,
-        <strong>HTTP/1.1 REST</strong>, and <strong>RFC 3507 ICAP/1.0</strong> — using
-        <strong>~6 MiB idle RAM</strong> instead of ~1 GiB, starting in <strong>10 ms</strong>,
-        with a native Linux &amp; macOS desktop antivirus GUI (<code>scour-desktop</code>) to replace ClamTk.
-      </p>
-      <div class="cta-row">
-        <a class="btn primary" href="https://github.com/digital4you/scour">View scour Engine on GitHub</a>
-        <a class="btn" href="https://github.com/digital4you/scour-desktop">Download Desktop GUI (Linux / macOS)</a>
-        <a class="btn" href="https://github.com/digital4you/scour/blob/master/docs/clamav-alternative.md">Migration Guide</a>
-      </div>
+  <main>
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <h1>ClamAV signatures at 6&nbsp;MiB of RAM.</h1>
+          <p class="hero-lead">
+            Scour is an open-source, pure-Rust replacement for <code>clamd</code> and ClamTk. It compiles official ClamAV® databases, YARA rules, and threat feeds into a read-only memory-mapped file, serving HTTP REST, <code>clamd INSTREAM</code>, and ICAP/1.0 inside a Linux Landlock or macOS Seatbelt sandbox.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="#migrate">Replace ClamAV</a>
+            <a class="btn" href="https://github.com/digital4you/scour">View engine on GitHub</a>
+            <a class="btn" href="https://github.com/digital4you/scour-desktop">Download desktop app</a>
+          </div>
+          <p class="hero-note">
+            Apache-2.0 license. Zero cloud telemetry. Runs as a 13&nbsp;MiB container, standalone daemon, CI gate, or Linux and macOS desktop antivirus.
+          </p>
+        </div>
 
-      <div class="metrics">
-        <div class="metric">
-          <div class="metric-val"><em>6.0 MiB</em></div>
-          <div class="metric-label">Idle RSS with full official DB (vs ~969 MiB for <code>clamd 1.5.4</code> — 161&times; less)</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val"><em>10.5 ms</em></div>
-          <div class="metric-label">Cold startup &amp; DB open (vs 14.9 s for <code>clamd</code> — 1,425&times; faster)</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val"><em>100.0%</em></div>
-          <div class="metric-label">Differential parity on 1,257 real samples (99.9998% official rules loaded)</div>
-        </div>
-        <div class="metric">
-          <div class="metric-val"><em>746M+</em></div>
-          <div class="metric-label">ASan + overflow-checked libFuzzer executions across 22 fuzz targets</div>
-        </div>
-      </div>
-    </section>
+        <aside class="scale-plate" aria-label="Measured benchmarks against clamd 1.5.4">
+          <p class="plate-caption">Measured against clamd 1.5.4</p>
+          <p class="plate-sub">Same Linux host, same official signature set. Bars drawn to linear scale.</p>
 
-    <section id="benchmarks">
-      <h2>Scour vs ClamAV (<code>clamd 1.5.4</code>) vs ClamTk</h2>
-      <p class="section-sub">Measured on the same Linux host against the same official signature set.</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Metric / Capability</th>
-              <th>ClamAV (<code>clamd 1.5.4</code>)</th>
-              <th>ClamTk</th>
-              <th>Scour + Scour Desktop</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Idle Resident Memory</td>
-              <td>~969 MiB (956 MiB anon)</td>
-              <td>~1 GiB per scan</td>
-              <td class="good">6.0 MiB (0.52 MiB anon)</td>
-            </tr>
-            <tr>
-              <td>Startup / DB Load</td>
-              <td>14,928 ms</td>
-              <td>~10–15 s</td>
-              <td class="good">10.5 ms (zero-pause live reload)</td>
-            </tr>
-            <tr>
-              <td>367 Real Office Docs (56.9 MiB)</td>
-              <td>122.7 s (2 timeouts)</td>
-              <td>CLI wrapper</td>
-              <td class="good">2.77 s (44&times; faster, 0 FPs)</td>
-            </tr>
-            <tr>
-              <td>Container Image</td>
-              <td>~300–500 MiB (+ DB)</td>
-              <td>N/A</td>
-              <td class="good">~13 MiB FROM scratch (zero shell)</td>
-            </tr>
-            <tr>
-              <td>Protocols</td>
-              <td><code>clamd</code> socket/TCP</td>
-              <td>GUI wrapper</td>
-              <td class="good">HTTP/1.1 REST, <code>clamd</code> INSTREAM, ICAP/1.0</td>
-            </tr>
-            <tr>
-              <td>Sandboxing</td>
-              <td>Separate user</td>
-              <td>None</td>
-              <td class="good">In-process Linux Landlock / macOS Seatbelt</td>
-            </tr>
-            <tr>
-              <td>Beyond Signatures</td>
-              <td>Basic heuristics</td>
-              <td>None (archived upstream)</td>
-              <td class="good">Quad-Family ML, CDR, QR Quishing, Offline URL DB, Prompt Shield, EDR</td>
-            </tr>
-          </tbody>
-        </table>
+          <div class="bench-group">
+            <div class="bench-title">
+              <span>Idle resident memory</span>
+              <span class="bench-ratio">161&times; lower</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-name">clamd</span>
+              <div class="bar-track"><div class="bar-fill baseline" style="width: 100%"></div></div>
+              <span class="bar-val">969 MiB</span>
+            </div>
+            <div class="bar-row is-scour">
+              <span class="bar-name">scour</span>
+              <div class="bar-track"><div class="bar-fill scour" style="width: 0.62%"></div></div>
+              <span class="bar-val">6.0 MiB</span>
+            </div>
+          </div>
+
+          <div class="bench-group">
+            <div class="bench-title">
+              <span>Cold startup &amp; DB open</span>
+              <span class="bench-ratio">1,425&times; faster</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-name">clamd</span>
+              <div class="bar-track"><div class="bar-fill baseline" style="width: 100%"></div></div>
+              <span class="bar-val">14,928 ms</span>
+            </div>
+            <div class="bar-row is-scour">
+              <span class="bar-name">scour</span>
+              <div class="bar-track"><div class="bar-fill scour" style="width: 0.35%"></div></div>
+              <span class="bar-val">10.5 ms</span>
+            </div>
+          </div>
+
+          <div class="bench-group">
+            <div class="bench-title">
+              <span>367 Office documents (56.9 MiB)</span>
+              <span class="bench-ratio">44&times; faster</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-name">clamd</span>
+              <div class="bar-track"><div class="bar-fill baseline" style="width: 100%"></div></div>
+              <span class="bar-val">122.7 s</span>
+            </div>
+            <div class="bar-row is-scour">
+              <span class="bar-name">scour</span>
+              <div class="bar-track"><div class="bar-fill scour" style="width: 2.26%"></div></div>
+              <span class="bar-val">2.77 s</span>
+            </div>
+          </div>
+
+          <div class="plate-foot">
+            <div><strong>1,257 / 1,257</strong>differential parity</div>
+            <div><strong>99.9998%</strong>official rules loaded</div>
+            <div><strong>746M+</strong>ASan fuzz execs</div>
+          </div>
+        </aside>
       </div>
     </section>
 
-    <section id="migrate">
-      <h2>Drop-In Migration in Minutes</h2>
-      <p class="section-sub">Swap out memory-hungry <code>clamav/clamav</code> containers or legacy desktop tools without rewriting your stack.</p>
+    <section class="band" id="migrate">
+      <div class="wrap">
+        <h2>Drop-in migration</h2>
+        <p class="band-lead">
+          Swap out memory-heavy <code>clamav/clamav</code> containers or unmaintained desktop wrappers without rewriting your upload pipeline, mail gateway, or proxy.
+        </p>
 
-      <div class="tabs" role="tablist">
-        <button class="tab-btn active" data-tab="nextcloud" role="tab" aria-selected="true">Nextcloud / Docker</button>
-        <button class="tab-btn" data-tab="rspamd" role="tab" aria-selected="false">Postfix / Rspamd</button>
-        <button class="tab-btn" data-tab="icap" role="tab" aria-selected="false">Squid ICAP/1.0</button>
-        <button class="tab-btn" data-tab="desktop" role="tab" aria-selected="false">Linux &amp; macOS Desktop</button>
-      </div>
+        <div class="tab-bar" role="tablist" aria-label="Deployment configurations">
+          <button class="tab-btn active" type="button" data-tab="nextcloud" role="tab" aria-selected="true">Nextcloud &amp; Docker</button>
+          <button class="tab-btn" type="button" data-tab="rspamd" role="tab" aria-selected="false">Postfix &amp; Rspamd</button>
+          <button class="tab-btn" type="button" data-tab="icap" role="tab" aria-selected="false">Squid ICAP/1.0</button>
+          <button class="tab-btn" type="button" data-tab="desktop-cli" role="tab" aria-selected="false">Linux &amp; macOS desktop</button>
+        </div>
 
-      <div class="tab-panel active" id="tab-nextcloud">
-        <div class="code-box">
-          <button class="copy-btn" data-copy="code-nextcloud">Copy</button>
-          <pre id="code-nextcloud">services:
+        <div class="tab-panel active" id="panel-nextcloud" role="tabpanel">
+          <div class="terminal">
+            <div class="terminal-head">
+              <span>docker-compose.yml — Nextcloud / Paperless-ngx (128 MiB hard cap)</span>
+              <button class="copy-btn" type="button" data-copy="code-nextcloud">Copy</button>
+            </div>
+            <pre id="code-nextcloud">services:
   scour:
     image: ghcr.io/digital4you/scour:latest
-    command: ["serve", "--db=/db/sigs.scdb", "--http=0.0.0.0:8080", "--clamd-tcp=0.0.0.0:3310", "--sandbox=auto"]
+    command:
+      - serve
+      - --db=/db/sigs.scdb
+      - --http=0.0.0.0:8080
+      - --clamd-tcp=0.0.0.0:3310
+      - --sandbox=auto
     read_only: true
     cap_drop: [ALL]
     mem_limit: 128m
     volumes:
       - scour_db:/db:ro
       - scour_spill:/var/spool/scour
-# Point Nextcloud "Antivirus for Files" -> Mode: Daemon, Host: scour, Port: 3310 (INSTREAM)</pre>
-        </div>
-      </div>
 
-      <div class="tab-panel" id="tab-rspamd">
-        <div class="code-box">
-          <button class="copy-btn" data-copy="code-rspamd">Copy</button>
-          <pre id="code-rspamd"># /etc/rspamd/local.d/antivirus.conf
-scour {
+# Nextcloud Antivirus for Files -> Mode: Daemon, Host: scour, Port: 3310 (INSTREAM)</pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="panel-rspamd" role="tabpanel">
+          <div class="terminal">
+            <div class="terminal-head">
+              <span>/etc/rspamd/local.d/antivirus.conf</span>
+              <button class="copy-btn" type="button" data-copy="code-rspamd">Copy</button>
+            </div>
+            <pre id="code-rspamd">scour {
   type = "clamav";
   action = "reject";
+  message = '${SCANNER}: virus found: "${VIRUS}"';
   symbol = "CLAM_VIRUS";
   servers = "127.0.0.1:3310";
-  scan_mime_parts = false; # scour unpacks MIME, TNEF, RAR5, PDF &amp; QR codes natively
+  scan_mime_parts = false; # scour unpacks MIME, TNEF, RAR5, PDF, and QR codes itself
+  max_size = 52428800;
 }</pre>
+          </div>
         </div>
-      </div>
 
-      <div class="tab-panel" id="tab-icap">
-        <div class="code-box">
-          <button class="copy-btn" data-copy="code-icap">Copy</button>
-          <pre id="code-icap"># Start scour with RFC 3507 ICAP/1.0 + JSONL/Syslog CEF audit sinks:
-scour serve --db /var/lib/scour/sigs.scdb --icap-tcp 127.0.0.1:1344 --audit-log /var/log/scour/audit.jsonl
+        <div class="tab-panel" id="panel-icap" role="tabpanel">
+          <div class="terminal">
+            <div class="terminal-head">
+              <span>scour ICAP/1.0 server + squid.conf</span>
+              <button class="copy-btn" type="button" data-copy="code-icap">Copy</button>
+            </div>
+            <pre id="code-icap">scour serve --db /var/lib/scour/sigs.scdb \
+  --url-db /var/lib/scour/urls.scurl --url-policy alert \
+  --icap-tcp 127.0.0.1:1344 \
+  --audit-log /var/log/scour/audit.jsonl
 
 # squid.conf
 icap_enable on
+icap_preview_enable on
 icap_service scour_resp respmod_precache bypass=0 icap://127.0.0.1:1344/respmod
 adaptation_access scour_resp allow all</pre>
+          </div>
         </div>
-      </div>
 
-      <div class="tab-panel" id="tab-desktop">
-        <div class="code-box">
-          <button class="copy-btn" data-copy="code-desktop">Copy</button>
-          <pre id="code-desktop"># Ubuntu / Debian (Signed APT repository with automatic updates):
-curl -fsSL https://digital4you.github.io/scour-desktop/scour-archive-keyring.gpg | sudo tee /usr/share/keyrings/scour-archive-keyring.gpg >/dev/null
-# Or grab .deb / .flatpak / .AppImage / macOS Apple Silicon .dmg from GitHub Releases:
+        <div class="tab-panel" id="panel-desktop-cli" role="tabpanel">
+          <div class="terminal">
+            <div class="terminal-head">
+              <span>Ubuntu / Debian signed APT repository (also available as Flatpak, AppImage &amp; macOS .dmg)</span>
+              <button class="copy-btn" type="button" data-copy="code-desktop-cli">Copy</button>
+            </div>
+            <pre id="code-desktop-cli">curl -fsSL https://digital4you.github.io/scour-desktop/scour-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/scour-archive-keyring.gpg >/dev/null
+
+sudo apt update &amp;&amp; sudo apt install scour-desktop
+
+# Flatpak, AppImage, and Apple Silicon macOS .dmg:
 # https://github.com/digital4you/scour-desktop/releases</pre>
+          </div>
         </div>
       </div>
     </section>
 
-    <section id="capabilities">
-      <h2>Modern Defenses Built In (Zero Cloud, Zero C Runtime)</h2>
-      <p class="section-sub">Everything runs inside one self-contained Rust binary with zero Python, ONNX, or cloud API dependencies.</p>
-      <div class="grid-3">
-        <div class="card">
-          <h3>Content Disarm &amp; Reconstruction (CDR)</h3>
-          <p>Rebuilds PNG/JPEG/GIF/WebP, offset-preserving PDFs, OOXML, OpenDocument (ODT/ODS/ODP), SVG/HTML, and nested ZIPs to strip macros, JS, XXE, and polyglots.</p>
+    <section class="band" id="compare">
+      <div class="wrap">
+        <h2>Scour vs ClamAV and ClamTk</h2>
+        <p class="band-lead">
+          Full benchmark methodology and protocol notes live in the <a href="https://github.com/digital4you/scour/blob/master/docs/clamav-alternative.md">migration guide</a>.
+        </p>
+
+        <div class="table-scroll">
+          <table class="comp-table">
+            <thead>
+              <tr>
+                <th>Area</th>
+                <th>ClamAV (<code>clamd 1.5.4</code>)</th>
+                <th>ClamTk</th>
+                <th class="col-scour">Scour + Scour Desktop</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="col-metric">Idle memory</td>
+                <td class="col-other">969 MiB RSS (956 MiB anon)</td>
+                <td class="col-other">~1 GiB per scan invocation</td>
+                <td class="col-scour">6.0 MiB RSS (0.52 MiB anon)</td>
+              </tr>
+              <tr>
+                <td class="col-metric">Startup &amp; reload</td>
+                <td class="col-other">14.9 s start; RAM doubles on reload</td>
+                <td class="col-other">10–15 s per scan</td>
+                <td class="col-scour">10.5 ms start; zero-pause atomic reload</td>
+              </tr>
+              <tr>
+                <td class="col-metric">Container footprint</td>
+                <td class="col-other">300–500 MiB plus DB</td>
+                <td class="col-other">Desktop only</td>
+                <td class="col-scour">13 MiB <code>FROM scratch</code>, no shell</td>
+              </tr>
+              <tr>
+                <td class="col-metric">Protocols</td>
+                <td class="col-other"><code>clamd</code> TCP / Unix socket</td>
+                <td class="col-other">CLI wrapper</td>
+                <td class="col-scour">HTTP/1.1 REST, <code>clamd</code> INSTREAM, ICAP/1.0</td>
+              </tr>
+              <tr>
+                <td class="col-metric">Sandboxing</td>
+                <td class="col-other">Unprivileged user</td>
+                <td class="col-other">None</td>
+                <td class="col-scour">In-process Linux Landlock &amp; macOS Seatbelt</td>
+              </tr>
+              <tr>
+                <td class="col-metric">Beyond signatures</td>
+                <td class="col-other">Basic heuristic flags</td>
+                <td class="col-other">Archived upstream</td>
+                <td class="col-scour">Quad-family ML, CDR, QR quishing, URL DB, Prompt Shield, EDR</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        <div class="card">
-          <h3>Offline QR "Quishing" &amp; URL Shield</h3>
-          <p>Pure-Rust ISO/IEC 18004 QR decoder extracts URLs from scanned images directly into local SafeLinks-unwrapping <code>.scurl</code> phishing feeds.</p>
-        </div>
-        <div class="card">
-          <h3>Quad-Family Zero-Day ML + NEON/AVX2</h3>
-          <p>Embedded 71 KiB <code>MalConv-Nano</code> Int8 Byte-CNN (AVX2, SSE4.1 &amp; Apple Silicon ARM64 NEON), <code>Scour-ML v3</code>, and a bounded x86_64 decrypt micro-emulator.</p>
-        </div>
-        <div class="card">
-          <h3>AI Prompt-Injection &amp; CI SARIF Gate</h3>
-          <p><code>scour ci-check --sarif</code> blocks Trojan Source BiDi attacks, invisible Unicode Tag smuggling, prompt injections, and malware in GitHub Actions or pre-commit.</p>
-        </div>
-        <div class="card">
-          <h3>Linux Landlock &amp; macOS Seatbelt Shield</h3>
-          <p>Isolates browsers, office viewers, and dev tools so they cannot touch <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.gnupg</code>, keyrings, or persistence folders.</p>
-        </div>
-        <div class="card">
-          <h3>Zero-Cloud Browser Companion &amp; SIEM</h3>
-          <p>Firefox/Chrome extension bridges locally over Native Messaging (<code>scour native-host</code>), while servers stream alerts to JSONL, Syslog CEF, or webhooks.</p>
+
+        <p class="tradeoffs">
+          <strong>Trade-offs to know upfront:</strong> <code>scour serve</code> intentionally exposes stateless streaming (<code>INSTREAM</code> and <code>FILDES</code>) rather than legacy host-path <code>SCAN</code>/<code>MULTISCAN</code> commands so the parser worker stays inside Landlock with zero host filesystem read access. It does not execute ClamAV LLVM bytecode (<code>.cbc</code>) files, and v0.9 has not yet undergone an independent third-party audit.
+        </p>
+      </div>
+    </section>
+
+    <section class="band" id="architecture">
+      <div class="wrap">
+        <h2>Built into one pure-Rust binary</h2>
+        <p class="band-lead">
+          No Python runtime, no ONNX or PyTorch shared libraries, and no cloud lookups. Every parser is memory-safe Rust with strict size, recursion, and allocation limits.
+        </p>
+
+        <div class="spec-grid">
+          <div class="spec-item">
+            <h3>Content Disarm &amp; Reconstruction</h3>
+            <p><code>POST /sanitize</code> and <code>scour sanitize</code> rebuild PNG, JPEG, GIF, WebP, offset-preserving PDFs, OOXML, OpenDocument (ODT/ODS/ODP), SVG/HTML, and nested ZIP archives with active macros, scripts, and polyglots removed.</p>
+          </div>
+          <div class="spec-item">
+            <h3>Offline QR &ldquo;quishing&rdquo; and URL inspection</h3>
+            <p>An embedded ISO/IEC 18004 QR decoder (Versions 1–14, GF(256) Reed-Solomon recovery) extracts URLs from scanned images directly into local SafeLinks-unwrapping <code>.scurl</code> phishing blocklists.</p>
+          </div>
+          <div class="spec-item">
+            <h3>Quad-family static ML &amp; micro-emulation</h3>
+            <p>Ships an embedded 71&nbsp;KiB Int8 <code>MalConv-Nano</code> Byte-CNN accelerated with AVX2, SSE4.1, and Apple Silicon ARM64 NEON, optional <code>Scour-ML v3</code> tree/MLP specialists, and a bounded 256&nbsp;KiB x86_64 decrypt micro-emulator.</p>
+          </div>
+          <div class="spec-item">
+            <h3>AI prompt-injection &amp; CI SARIF gate</h3>
+            <p><code>scour ci-check --sarif</code> flags malware, Trojan Source BiDi overrides (CVE-2021-42574), invisible Unicode Tag ASCII smuggling, and prompt injections directly in GitHub Actions or pre-commit hooks.</p>
+          </div>
+          <div class="spec-item">
+            <h3>Deep zero-C archive &amp; document unpacking</h3>
+            <p>Unpacks ZIP, RAR4/RAR5, 7-Zip, ISO-9660, Apple DMG/HFS+/XAR, MS-CAB, LZH, CHM, UPX, NSIS, OLE2/VBA, OneNote, smuggling-hardened MIME/TNEF, and AES-256 PDFs without external C libraries.</p>
+          </div>
+          <div class="spec-item">
+            <h3>SIEM audit sinks &amp; kernel confinement</h3>
+            <p>Streams threat events to size-rotated JSONL, RFC 5424 Syslog + ArcSight CEF, or webhooks. On endpoints, <code>scour shield</code> confines desktop apps away from <code>~/.ssh</code>, <code>~/.aws</code>, keyrings, and autostart folders.</p>
+          </div>
         </div>
       </div>
     </section>
 
-    <section id="faq">
-      <h2>Frequently Asked Questions</h2>
-      <details open>
-        <summary>Is Scour a drop-in replacement for ClamAV / clamd?</summary>
-        <p>Yes for streaming setups: Scour loads official ClamAV signature databases (99.9998% rule coverage) plus YARA and hash feeds, and exposes <code>clamd</code> <code>INSTREAM</code> / <code>FILDES</code> alongside HTTP/1.1 REST and ICAP/1.0. Legacy host-path <code>SCAN</code>/<code>MULTISCAN</code> commands are intentionally omitted so the scanner stays isolated in Landlock with zero host filesystem read access.</p>
-      </details>
-      <details>
-        <summary>How does Scour achieve 6 MiB idle RAM compared to ~1 GiB for clamd?</summary>
-        <p><code>scour compile</code> builds a flat, read-only memory-mapped database (<code>.scdb</code>) using word-blocked 64-bit Bloom filters and compile-time trigger extraction. The daemon maps <code>.scdb</code> read-only with &lt;1 MiB anonymous RAM and reloads atomically without doubling memory.</p>
-      </details>
-      <details>
-        <summary>Can I use Scour as a Linux ClamTk alternative or on macOS?</summary>
-        <p>Yes. <a href="https://github.com/digital4you/scour-desktop">scour-desktop</a> provides real-time folder and USB monitoring, forensic quarantine inspection with CDR Disarm &amp; Restore, behavioral EDR, Vault Shield, and Live Attack Graph on Linux (`.deb`, `.flatpak`, `.AppImage`) and macOS Apple Silicon (`.dmg`).</p>
-      </details>
-      <details>
-        <summary>Does Scour upload files or URLs to any cloud server?</summary>
-        <p>Never. All scanning, ML inference, CDR reconstruction, QR decoding, URL lookup, and prompt-injection checks run strictly locally on your machine or container.</p>
-      </details>
+    <section class="band" id="desktop">
+      <div class="wrap desktop-grid">
+        <div>
+          <h2>Desktop antivirus for Linux and macOS</h2>
+          <p class="band-lead" style="margin-bottom: 20px;">
+            <a href="https://github.com/digital4you/scour-desktop">scour-desktop</a> is a thin, unprivileged GPUI desktop console backed by a local sandboxed <code>scour agent</code> over a private Unix socket.
+          </p>
+          <ul class="desktop-list">
+            <li>Real-time folder and removable USB watching with desktop notifications and Pause/Resume</li>
+            <li>Forensic quarantine vault with one-click CDR Disarm &amp; Restore and BLAKE3 Restore &amp; Trust</li>
+            <li>Offline Security Tools tab for file sanitization, SafeLinks URL checks, prompt-shield inspection, persistence drift, and lockfile CVE audits</li>
+            <li>KDE Dolphin, GNOME Files, and Zero-Cloud Firefox/Chrome companion extension</li>
+          </ul>
+          <div class="actions">
+            <a class="btn btn-primary" href="https://github.com/digital4you/scour-desktop/releases">Download for Linux or macOS</a>
+            <a class="btn" href="https://github.com/digital4you/scour-desktop">Desktop repository</a>
+          </div>
+        </div>
+
+        <figure class="desktop-shot" style="margin: 0;">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="assets/desktop-dark.webp" id="shot-dark-src" />
+            <img src="assets/desktop-light.webp" alt="scour-desktop overview showing active real-time Landlock protection, scan counters, and watched folders" width="1200" height="812" loading="lazy" id="shot-img" />
+          </picture>
+        </figure>
+      </div>
+    </section>
+
+    <section class="band" id="faq">
+      <div class="wrap">
+        <h2>Questions</h2>
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>
+              <span>Is Scour a drop-in replacement for clamd?</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </summary>
+            <p>Yes for streaming setups. Enable <code>--clamd-tcp</code> or <code>--clamd-socket</code> to serve stateless <code>INSTREAM</code> and <code>FILDES</code> requests from Nextcloud, Postfix, Rspamd, Amavis, or Mailcow while compiling official ClamAV databases (99.9998% rule coverage) plus YARA and hash feeds.</p>
+          </details>
+          <details class="faq-item">
+            <summary>
+              <span>How does Scour run in 6 MiB of RAM instead of ~1 GiB?</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </summary>
+            <p><code>scour compile</code> pre-builds a flat, read-only memory-mapped database (<code>.scdb</code>) using word-blocked 64-bit Bloom filters and compile-time trigger extraction. The daemon maps <code>.scdb</code> read-only with under 1&nbsp;MiB of anonymous RAM and swaps to new databases atomically without doubling memory.</p>
+          </details>
+          <details class="faq-item">
+            <summary>
+              <span>Can it replace ClamTk on Linux or protect macOS?</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </summary>
+            <p>Yes. <code>scour-desktop</code> ships as a signed Ubuntu/Debian APT package, Flatpak (with bundled <code>freshclam</code>), AppImage, and Apple Silicon macOS <code>.dmg</code> using Metal rendering, ARM64 NEON SIMD, and macOS Seatbelt isolation.</p>
+          </details>
+          <details class="faq-item">
+            <summary>
+              <span>Are files or URLs ever uploaded to a cloud server?</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </summary>
+            <p>No. Signature matching, static ML, CDR reconstruction, QR decoding, URL lookups, and prompt-injection checks run strictly locally. Inside the Landlock-sandboxed scanner worker, outbound network syscalls are blocked by the kernel.</p>
+          </details>
+        </div>
+      </div>
     </section>
   </main>
 
-  <footer>
+  <footer class="site-footer">
     <div class="wrap">
-      <div>
-        <strong>scour</strong> &middot; Apache-2.0 Open Source &middot;
-        <a href="https://github.com/digital4you/scour">Engine Repo</a> &middot;
-        <a href="https://github.com/digital4you/scour-desktop">Desktop GUI Repo</a> &middot;
-        <a href="https://github.com/digital4you/scour/blob/master/docs/clamav-alternative.md">ClamAV Migration Guide</a>
+      <div class="footer-row">
+        <span>Scour &mdash; Apache-2.0 open source</span>
+        <div class="footer-links">
+          <a href="https://github.com/digital4you/scour">Engine</a>
+          <a href="https://github.com/digital4you/scour-desktop">Desktop</a>
+          <a href="https://github.com/digital4you/scour/blob/master/docs/clamav-alternative.md">Migration guide</a>
+          <a href="https://github.com/digital4you/scour/blob/master/docs/openapi.yaml">OpenAPI spec</a>
+          <a href="https://github.com/digital4you/scour/blob/master/SECURITY.md">Security</a>
+        </div>
       </div>
-      <div class="disclaimer">
-        Disclaimer: Scour is an independent open-source project compatible with ClamAV® signature databases and the stateless INSTREAM protocol. It is not affiliated with, endorsed by, or sponsored by Cisco Systems, Inc. or the ClamAV® project.
-      </div>
+      <p class="disclaimer">
+        Scour is an independent open-source project compatible with ClamAV® signature databases and the stateless INSTREAM protocol. It is not affiliated with, endorsed by, or sponsored by Cisco Systems, Inc. or the ClamAV® project.
+      </p>
     </div>
   </footer>
 
   <script>
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.getAttribute("data-tab");
-        document.querySelectorAll(".tab-btn").forEach((b) => {
-          b.classList.toggle("active", b === btn);
-          b.setAttribute("aria-selected", b === btn ? "true" : "false");
+    (function () {
+      const root = document.documentElement;
+      const toggle = document.getElementById("theme-toggle");
+      const darkSrc = document.getElementById("shot-dark-src");
+      const shotImg = document.getElementById("shot-img");
+
+      function syncShot(theme) {
+        if (!darkSrc || !shotImg) return;
+        if (theme === "dark") {
+          darkSrc.media = "all";
+          shotImg.src = "assets/desktop-dark.webp";
+        } else if (theme === "light") {
+          darkSrc.media = "not all";
+          shotImg.src = "assets/desktop-light.webp";
+        } else {
+          darkSrc.media = "(prefers-color-scheme: dark)";
+          shotImg.src = "assets/desktop-light.webp";
+        }
+      }
+
+      const saved = localStorage.getItem("scour-theme");
+      if (saved === "dark" || saved === "light") {
+        root.setAttribute("data-theme", saved);
+        syncShot(saved);
+      }
+
+      if (toggle) {
+        toggle.addEventListener("click", () => {
+          const cur = root.getAttribute("data-theme");
+          const sysDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          const next = cur ? (cur === "dark" ? "light" : "dark") : (sysDark ? "light" : "dark");
+          root.setAttribute("data-theme", next);
+          localStorage.setItem("scour-theme", next);
+          syncShot(next);
         });
-        document.querySelectorAll(".tab-panel").forEach((p) => {
-          p.classList.toggle("active", p.id === "tab-" + key);
+      }
+
+      document.querySelectorAll(".tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const key = btn.getAttribute("data-tab");
+          document.querySelectorAll(".tab-btn").forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle("active", active);
+            b.setAttribute("aria-selected", active ? "true" : "false");
+          });
+          document.querySelectorAll(".tab-panel").forEach((p) => {
+            p.classList.toggle("active", p.id === "panel-" + key);
+          });
         });
       });
-    });
-    document.querySelectorAll(".copy-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const el = document.getElementById(btn.getAttribute("data-copy"));
-        if (!el) return;
-        try {
-          await navigator.clipboard.writeText(el.textContent);
-          btn.textContent = "Copied";
-          setTimeout(() => (btn.textContent = "Copy"), 1500);
-        } catch (_) {}
+
+      document.querySelectorAll(".copy-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const el = document.getElementById(btn.getAttribute("data-copy"));
+          if (!el) return;
+          try {
+            await navigator.clipboard.writeText(el.textContent);
+            btn.textContent = "Copied";
+            setTimeout(() => { btn.textContent = "Copy"; }, 1600);
+          } catch (_) {}
+        });
       });
-    });
+    })();
   </script>
 </body>
 </html>

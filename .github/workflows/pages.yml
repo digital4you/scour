@@ -31,3 +31,26 @@ jobs:
           path: site
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  indexnow:
+    name: Submit sitemap URLs to IndexNow
+    needs: [deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for GitHub Pages key file to propagate
+        run: |
+          for i in $(seq 1 10); do
+            if curl -fsS https://digital4you.github.io/scour/847038e6b4cf814c1411cc8b8adc5db2.txt | grep -q "847038e6b4cf814c1411cc8b8adc5db2"; then
+              exit 0
+            fi
+            sleep 3
+          done
+      - name: Submit sitemap URLs via IndexNow
+        uses: jakob-bagterp/index-now-submit-sitemap-urls-action@v2.0.3
+        with:
+          host: digital4you.github.io
+          api_key: 847038e6b4cf814c1411cc8b8adc5db2
+          api_key_location: https://digital4you.github.io/scour/847038e6b4cf814c1411cc8b8adc5db2.txt
+          endpoint: "bing, indexnow"
+          sitemap_locations: https://digital4you.github.io/scour/sitemap.xml
+          retries: "3"

@@ -76,14 +76,28 @@ struct RuntimeSettings {
     policy_strict: bool,
     desktop_notifications: bool,
     ml_enabled: bool,
+    prompt_shield_enabled: bool,
+    url_check_enabled: bool,
     immune_traps_enabled: bool,
     timemachine_enabled: bool,
     edr_enabled: bool,
+    usb_autoscan_enabled: bool,
+    auto_update_enabled: bool,
+    update_interval_mins: u64,
+    scheduled_scan_hours: u64,
+    delta_cache_enabled: bool,
+    watch_paused: bool,
     llm_url: Option<String>,
     llm_model: Option<String>,
+    webhook_url: Option<String>,
+    audit_log_path: Option<String>,
+    syslog_addr: Option<String>,
     watch_paths: Vec<PathBuf>,
     excludes: Vec<String>,
+    trusted_hashes: Vec<String>,
     feeds: Vec<String>,
+    url_feeds: Vec<String>,
+    custom_vault_deny: Vec<String>,
 }
 
 struct EventHub {
@@ -113,6 +127,9 @@ struct AgentState {
     cfg: AgentConfig,
     scanner_url: String,
     scanner_api_key: Option<String>,
+    url_db_path: Option<PathBuf>,
+    config_file: PathBuf,
+    baseline_file: PathBuf,
     settings: RwLock<RuntimeSettings>,
     feed_status: RwLock<Vec<update::FeedResult>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
@@ -122,11 +139,15 @@ struct AgentState {
     edr_findings: RwLock<Vec<crate::edr::ProcessFinding>>,
     last_posture: RwLock<Option<crate::posture::PostureReport>>,
     net_policy: RwLock<(String, std::collections::HashSet<String>, std::collections::HashSet<String>)>,
+    active_scans: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    audit: Arc<crate::audit::AuditSink>,
     honey_dir: PathBuf,
     hub: Mutex<EventHub>,
     suppressed: Mutex<HashMap<PathBuf, Instant>>,
     files_scanned: AtomicU64,
     threats_detected: AtomicU64,
+    persistence_added: AtomicUsize,
+    sensor_connected: AtomicBool,
     updating: AtomicBool,
     notify_capable: bool,
     active_notifs: Arc<AtomicUsize>,
@@ -498,6 +519,7 @@ fn is_shared_temp_path(path: &Path) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn find_bin_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -526,12 +548,17 @@ fn detect_desktop_notify_capable() -> bool {
         }
         false
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        Path::new("/usr/bin/osascript").is_file()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         false
     }
 }
 
+#[cfg(target_os = "linux")]
 fn gvariant_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -702,7 +729,23 @@ fn send_agent_notification(st: &AgentState, path: &Path, res: &ScanResult, quara
                     .status();
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(&safe_body),
+                esc(&safe_title)
+            );
+            let _ = Command::new("/usr/bin/osascript")
+                .args(["-e", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = quarantined;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (safe_title, safe_body, quarantined);
         }
@@ -887,7 +930,22 @@ fn send_urgent_notification(st: &AgentState, title: &str, body_text: &str) {
                     .status();
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(&safe_body),
+                esc(&safe_title)
+            );
+            let _ = Command::new("/usr/bin/osascript")
+                .args(["-e", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (safe_title, safe_body);
         }
@@ -989,13 +1047,44 @@ fn scan_via_worker_with_bytes(st: &AgentState, path: &Path, strict: bool) -> Res
         _ => return Ok(None),
     };
     let size = data.len() as u64;
-    let ml_enabled = st.settings.read().unwrap().ml_enabled;
-    let ml_param = if ml_enabled { "ml=alert" } else { "ml=off" };
-    let url = if strict {
-        format!("{}/scan?policy=strict&{ml_param}", st.scanner_url.trim_end_matches('/'))
-    } else {
-        format!("{}/scan?{ml_param}", st.scanner_url.trim_end_matches('/'))
+    let file_blake3 = blake3::hash(&data).to_hex().to_string();
+    let (ml_enabled, prompt_shield, url_check, is_trusted) = {
+        let s = st.settings.read().unwrap();
+        (
+            s.ml_enabled,
+            s.prompt_shield_enabled,
+            s.url_check_enabled,
+            s.trusted_hashes.iter().any(|h| h.eq_ignore_ascii_case(&file_blake3)),
+        )
     };
+    if is_trusted {
+        st.files_scanned.fetch_add(1, Ordering::Relaxed);
+        return Ok(Some((
+            ScanResult {
+                clean: true,
+                verdict: "clean".into(),
+                matches: Vec::new(),
+                detected_type: "trusted".into(),
+                blake3: file_blake3,
+                size,
+                ml_model: None,
+                ml_score: None,
+            },
+            data,
+        )));
+    }
+    let ml_param = if ml_enabled { "ml=alert" } else { "ml=off" };
+    let mut qs = vec![ml_param];
+    if strict {
+        qs.push("policy=strict");
+    }
+    if prompt_shield {
+        qs.push("alert_prompt_injection=1");
+    }
+    if url_check && strict {
+        qs.push("alert_url=1");
+    }
+    let url = format!("{}/scan?{}", st.scanner_url.trim_end_matches('/'), qs.join("&"));
     let mut req = st.http.post(&url).header("Content-Type", "application/octet-stream");
     if let Some(k) = &st.scanner_api_key {
         req = req.header("X-API-Key", k);
@@ -1069,6 +1158,7 @@ fn handle_detected_file(st: &AgentState, path: &Path, res: &ScanResult, do_quara
         now_unix()
     );
     st.hub.lock().unwrap().publish(ev);
+    st.audit.emit_detection(source, &path.to_string_lossy(), &res.blake3, res.size, &res.matches);
     send_agent_notification(st, path, res, quarantined_id.is_some());
 }
 
@@ -1132,7 +1222,13 @@ impl Drop for WorkerGuard {
     }
 }
 
-fn spawn_local_worker(db: &Path, ml_db: Option<&Path>, api_key: Option<&str>) -> Result<(WorkerGuard, String)> {
+fn spawn_local_worker(
+    db: &Path,
+    ml_db: Option<&Path>,
+    url_db: Option<&Path>,
+    delta_cache: bool,
+    api_key: Option<&str>,
+) -> Result<(WorkerGuard, String)> {
     // Pick an ephemeral loopback port cleanly
     let probe = TcpListener::bind("127.0.0.1:0")?;
     let port = probe.local_addr()?.port();
@@ -1147,6 +1243,14 @@ fn spawn_local_worker(db: &Path, ml_db: Option<&Path>, api_key: Option<&str>) ->
         .stderr(Stdio::inherit());
     if let Some(mp) = ml_db {
         cmd.arg("--ml-db").arg(mp).args(["--ml-policy", "report"]);
+    }
+    if let Some(up) = url_db
+        && up.is_file()
+    {
+        cmd.arg("--url-db").arg(up).args(["--url-policy", "report"]);
+    }
+    if delta_cache {
+        cmd.arg("--delta-cache");
     }
     if let Some(k) = api_key {
         cmd.args(["--api-key", k]);
@@ -1352,7 +1456,28 @@ fn trigger_background_update(st: &Arc<AgentState>) -> bool {
     }
     let st2 = st.clone();
     std::thread::spawn(move || {
-        let feeds = st2.settings.read().unwrap().feeds.clone();
+        let (feeds, url_feeds, url_on, delta_on) = {
+            let s = st2.settings.read().unwrap();
+            (s.feeds.clone(), s.url_feeds.clone(), s.url_check_enabled, s.delta_cache_enabled)
+        };
+        let url_opts = if url_on
+            && !url_feeds.is_empty()
+            && let Some(up) = st2.url_db_path.clone()
+        {
+            Some(update::UrlUpdateOptions {
+                feeds: url_feeds,
+                out_db: up,
+                allow_files: Vec::new(),
+                mirrors: Vec::new(),
+                phishtank_key: std::env::var("PHISHTANK_APP_KEY").ok(),
+                phishtank_user: std::env::var("PHISHTANK_USER").ok(),
+                reload_url: Some(format!("{}/url/reload", st2.scanner_url.trim_end_matches('/'))),
+                popular_top: 10_000,
+                stale_days: 14,
+            })
+        } else {
+            None
+        };
         let opts = UpdateOptions {
             feeds,
             feeds_dir: st2.cfg.feeds_dir.clone(),
@@ -1365,11 +1490,11 @@ fn trigger_background_update(st: &Arc<AgentState>) -> bool {
             include_pua: false,
             include_indicators: false,
             ignore_sigs: Vec::new(),
-            delta: false,
-            abusech_key: None,
+            delta: delta_on,
+            abusech_key: std::env::var("ABUSECH_AUTH_KEY").ok(),
             reload_url: Some(format!("{}/reload", st2.scanner_url.trim_end_matches('/'))),
             api_key: st2.scanner_api_key.clone(),
-            url: None,
+            url: url_opts,
             sim: None,
         };
         let ev = match update::run_update(&opts) {
@@ -1392,6 +1517,258 @@ fn trigger_background_update(st: &Arc<AgentState>) -> bool {
         st2.updating.store(false, Ordering::SeqCst);
     });
     true
+}
+
+fn default_agent_config_path() -> PathBuf {
+    if let Ok(p) = std::env::var("SCOUR_AGENT_CONFIG")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("scour/agent.json");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".config/scour/agent.json");
+    }
+    PathBuf::from("./scour-agent.json")
+}
+
+fn opt_str_json(o: &Option<String>) -> String {
+    o.as_deref().map(json_escape).unwrap_or_else(|| "null".into())
+}
+
+fn config_view_json(set: &RuntimeSettings) -> String {
+    let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    format!(
+        "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"ml_enabled\":{},\"prompt_shield_enabled\":{},\"url_check_enabled\":{},\"immune_traps_enabled\":{},\"timemachine_enabled\":{},\"edr_enabled\":{},\"usb_autoscan_enabled\":{},\"auto_update_enabled\":{},\"update_interval_mins\":{},\"scheduled_scan_hours\":{},\"delta_cache_enabled\":{},\"watch_paused\":{},\"llm_url\":{},\"llm_model\":{},\"webhook_url\":{},\"audit_log_path\":{},\"syslog_addr\":{},\"watch_paths\":{},\"excludes\":{},\"trusted_hashes\":{},\"feeds\":{},\"url_feeds\":{},\"custom_vault_deny\":{}}}",
+        set.auto_quarantine,
+        set.policy_strict,
+        set.desktop_notifications,
+        set.ml_enabled,
+        set.prompt_shield_enabled,
+        set.url_check_enabled,
+        set.immune_traps_enabled,
+        set.timemachine_enabled,
+        set.edr_enabled,
+        set.usb_autoscan_enabled,
+        set.auto_update_enabled,
+        set.update_interval_mins,
+        set.scheduled_scan_hours,
+        set.delta_cache_enabled,
+        set.watch_paused,
+        opt_str_json(&set.llm_url),
+        opt_str_json(&set.llm_model),
+        opt_str_json(&set.webhook_url),
+        opt_str_json(&set.audit_log_path),
+        opt_str_json(&set.syslog_addr),
+        json_str_array(&wp),
+        json_str_array(&set.excludes),
+        json_str_array(&set.trusted_hashes),
+        json_str_array(&set.feeds),
+        json_str_array(&set.url_feeds),
+        json_str_array(&set.custom_vault_deny),
+    )
+}
+
+fn save_persisted_config(st: &AgentState) {
+    let set = st.settings.read().unwrap();
+    let (net_mode, net_blocked, net_allowed) = st.net_policy.read().unwrap().clone();
+    let mut blocked_v: Vec<String> = net_blocked.into_iter().collect();
+    blocked_v.sort();
+    let mut allowed_v: Vec<String> = net_allowed.into_iter().collect();
+    allowed_v.sort();
+    let mut cfg_json = config_view_json(&set);
+    // Inject net_policy fields cleanly before closing `}`
+    if cfg_json.ends_with('}') {
+        cfg_json.pop();
+        cfg_json.push_str(&format!(
+            ",\"net_enforcement_mode\":{},\"net_blocked_apps\":{},\"net_allowed_apps\":{}}}",
+            json_escape(&net_mode),
+            json_str_array(&blocked_v),
+            json_str_array(&allowed_v)
+        ));
+    }
+    if let Some(parent) = st.config_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = st.config_file.with_extension("json.tmp");
+    if std::fs::write(&tmp, cfg_json.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &st.config_file);
+    }
+}
+
+fn load_persisted_config(
+    path: &Path,
+    set: &mut RuntimeSettings,
+    net_policy: &mut (String, std::collections::HashSet<String>, std::collections::HashSet<String>),
+) {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return;
+    };
+    if let Some(v) = json_get_bool(&body, "auto_quarantine") { set.auto_quarantine = v; }
+    if let Some(v) = json_get_bool(&body, "policy_strict") { set.policy_strict = v; }
+    if let Some(v) = json_get_bool(&body, "desktop_notifications") { set.desktop_notifications = v; }
+    if let Some(v) = json_get_bool(&body, "ml_enabled") { set.ml_enabled = v; }
+    if let Some(v) = json_get_bool(&body, "prompt_shield_enabled") { set.prompt_shield_enabled = v; }
+    if let Some(v) = json_get_bool(&body, "url_check_enabled") { set.url_check_enabled = v; }
+    if let Some(v) = json_get_bool(&body, "immune_traps_enabled") { set.immune_traps_enabled = v; }
+    if let Some(v) = json_get_bool(&body, "timemachine_enabled") { set.timemachine_enabled = v; }
+    if let Some(v) = json_get_bool(&body, "edr_enabled") { set.edr_enabled = v; }
+    if let Some(v) = json_get_bool(&body, "usb_autoscan_enabled") { set.usb_autoscan_enabled = v; }
+    if let Some(v) = json_get_bool(&body, "auto_update_enabled") { set.auto_update_enabled = v; }
+    if let Some(v) = json_get_u64(&body, "update_interval_mins") { set.update_interval_mins = v.clamp(15, 10_080); }
+    if let Some(v) = json_get_u64(&body, "scheduled_scan_hours") { set.scheduled_scan_hours = v.min(720); }
+    if let Some(v) = json_get_bool(&body, "delta_cache_enabled") { set.delta_cache_enabled = v; }
+    if let Some(v) = json_get_bool(&body, "watch_paused") { set.watch_paused = v; }
+    if let Some(u) = json_get_str(&body, "llm_url") { set.llm_url = (!u.trim().is_empty()).then_some(u); }
+    if let Some(m) = json_get_str(&body, "llm_model") { set.llm_model = (!m.trim().is_empty()).then_some(m); }
+    if let Some(u) = json_get_str(&body, "webhook_url") { set.webhook_url = (!u.trim().is_empty()).then_some(u); }
+    if let Some(u) = json_get_str(&body, "audit_log_path") { set.audit_log_path = (!u.trim().is_empty()).then_some(u); }
+    if let Some(u) = json_get_str(&body, "syslog_addr") { set.syslog_addr = (!u.trim().is_empty()).then_some(u); }
+    if let Some(ex) = json_get_str_array(&body, "excludes") { set.excludes = ex; }
+    if let Some(th) = json_get_str_array(&body, "trusted_hashes") { set.trusted_hashes = th; }
+    if let Some(fd) = json_get_str_array(&body, "feeds") { if !fd.is_empty() { set.feeds = fd; } }
+    if let Some(uf) = json_get_str_array(&body, "url_feeds") { set.url_feeds = uf; }
+    if let Some(cd) = json_get_str_array(&body, "custom_vault_deny") { set.custom_vault_deny = cd; }
+    if let Some(wp) = json_get_str_array(&body, "watch_paths") {
+        let valid: Vec<PathBuf> = wp
+            .into_iter()
+            .map(|s| clean_canonical_path(Path::new(&s)))
+            .filter(|p| p.exists())
+            .collect();
+        if !valid.is_empty() {
+            set.watch_paths = valid;
+        }
+    }
+    if let Some(m) = json_get_str(&body, "net_enforcement_mode")
+        && (m == "monitor" || m == "enforce")
+    {
+        net_policy.0 = m;
+    }
+    if let Some(b) = json_get_str_array(&body, "net_blocked_apps") {
+        net_policy.1 = b.into_iter().collect();
+    }
+    if let Some(a) = json_get_str_array(&body, "net_allowed_apps") {
+        net_policy.2 = a.into_iter().collect();
+    }
+}
+
+fn spawn_scan_job(st: &Arc<AgentState>, roots: Vec<PathBuf>, do_q: bool, strict: bool, label: String) -> String {
+    let job_id = format!("scan-{}-{}", now_unix(), st.files_scanned.load(Ordering::Relaxed));
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.active_scans.lock().unwrap().insert(job_id.clone(), cancel.clone());
+    let jid = job_id.clone();
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        let mut stack = roots;
+        let mut scanned = 0u64;
+        let mut found = 0u64;
+        let mut cancelled = false;
+        let excludes = st2.settings.read().unwrap().excludes.clone();
+        while let Some(p) = stack.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            if is_excluded(&p, &st2.cfg.quarantine_dir, &st2.cfg.feeds_dir, &excludes) {
+                continue;
+            }
+            let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+            if md.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    for e in rd.flatten() {
+                        stack.push(e.path());
+                    }
+                }
+            } else if md.is_file() {
+                if let Ok(Some(res)) = scan_via_worker(&st2, &p, strict) {
+                    scanned += 1;
+                    if !res.clean {
+                        found += 1;
+                        handle_detected_file(&st2, &p, &res, do_q, "on_demand");
+                    }
+                    if scanned % 20 == 0 || scanned == 1 {
+                        let ev = format!(
+                            "{{\"type\":\"scan_progress\",\"job_id\":{},\"scanned\":{},\"found\":{},\"current\":{},\"timestamp\":{}}}",
+                            json_escape(&jid),
+                            scanned,
+                            found,
+                            json_escape(&p.to_string_lossy()),
+                            now_unix()
+                        );
+                        st2.hub.lock().unwrap().publish(ev);
+                    }
+                }
+            }
+        }
+        st2.active_scans.lock().unwrap().remove(&jid);
+        let ev = format!(
+            "{{\"type\":\"scan_complete\",\"job_id\":{},\"path\":{},\"scanned\":{},\"found\":{},\"cancelled\":{},\"timestamp\":{}}}",
+            json_escape(&jid),
+            json_escape(&label),
+            scanned,
+            found,
+            cancelled,
+            now_unix()
+        );
+        st2.hub.lock().unwrap().publish(ev);
+    });
+    job_id
+}
+
+fn clean_output_path(input: &Path) -> PathBuf {
+    let parent = input.parent().unwrap_or_else(|| Path::new("."));
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("sanitized");
+    if let Some(ext) = input.extension().and_then(|e| e.to_str()) {
+        parent.join(format!("{stem}.clean.{ext}"))
+    } else {
+        parent.join(format!("{stem}.clean"))
+    }
+}
+
+fn load_agent_url_db(st: &AgentState) -> Option<crate::url::db::UrlDb> {
+    st.url_db_path
+        .as_ref()
+        .filter(|p| p.is_file())
+        .and_then(|p| crate::url::db::UrlDb::open(p).ok())
+}
+
+fn current_removable_mounts() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let user = std::env::var("USER").unwrap_or_default();
+        if !user.is_empty() {
+            for base in [format!("/media/{user}"), format!("/run/media/{user}")] {
+                if let Ok(rd) = std::fs::read_dir(&base) {
+                    for ent in rd.flatten() {
+                        if ent.path().is_dir() {
+                            out.push(ent.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(rd) = std::fs::read_dir("/Volumes") {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() && !p.is_symlink() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn check_auth(headers: &[(String, String)], expected: Option<&str>) -> bool {
@@ -1474,11 +1851,14 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             };
             let edr_alerts = st.edr_findings.read().unwrap().len();
             let vaccines_count = list_local_vaccines(&st.cfg.feeds_dir).len();
-            let ai_soc_configured = set.llm_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+            let ai_soc_configured = set.llm_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                || crate::soc::warm_server_status().0;
             let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let desktop_notifs = st.notify_capable && set.desktop_notifications;
+            let netgraph_mode = st.net_policy.read().unwrap().0.clone();
+            let url_db_loaded = st.url_db_path.as_ref().is_some_and(|p| p.is_file());
             let json = format!(
-                "{{\"status\":\"ok\",\"version\":{},\"uptime_s\":{},\"scanner_url\":{},\"scanner_healthy\":{},\"sandbox\":{},\"db_version\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"watching\":{},\"auto_quarantine\":{},\"policy_strict\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"updating\":{},\"desktop_notifications\":{},\"ml_enabled\":{},\"ml_loaded\":{},\"ml_models\":{},\"immune_traps_enabled\":{},\"traps_armed\":{},\"timemachine_enabled\":{},\"timemachine_snapshots\":{},\"timemachine_endangered\":{},\"edr_enabled\":{},\"edr_alerts\":{},\"vaccines_count\":{},\"ai_soc_configured\":{},\"feed_status\":{}}}",
+                "{{\"status\":\"ok\",\"version\":{},\"uptime_s\":{},\"scanner_url\":{},\"scanner_healthy\":{},\"sandbox\":{},\"db_version\":{},\"signatures\":{},\"rule_count\":{},\"hash_count\":{},\"db_bytes\":{},\"watching\":{},\"auto_quarantine\":{},\"policy_strict\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"updating\":{},\"desktop_notifications\":{},\"ml_enabled\":{},\"ml_loaded\":{},\"ml_models\":{},\"prompt_shield_enabled\":{},\"url_check_enabled\":{},\"url_db_loaded\":{},\"usb_autoscan_enabled\":{},\"auto_update_enabled\":{},\"update_interval_mins\":{},\"scheduled_scan_hours\":{},\"watch_paused\":{},\"trusted_hashes_count\":{},\"netgraph_mode\":{},\"persistence_added_count\":{},\"sensor_connected\":{},\"immune_traps_enabled\":{},\"traps_armed\":{},\"timemachine_enabled\":{},\"timemachine_snapshots\":{},\"timemachine_endangered\":{},\"edr_enabled\":{},\"edr_alerts\":{},\"vaccines_count\":{},\"ai_soc_configured\":{},\"feed_status\":{}}}",
                 json_escape(env!("CARGO_PKG_VERSION")),
                 st.started.elapsed().as_secs(),
                 json_escape(&st.scanner_url),
@@ -1500,6 +1880,18 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                 set.ml_enabled,
                 wh.ml_loaded,
                 json_str_array(&wh.ml_models),
+                set.prompt_shield_enabled,
+                set.url_check_enabled,
+                url_db_loaded,
+                set.usb_autoscan_enabled,
+                set.auto_update_enabled,
+                set.update_interval_mins,
+                set.scheduled_scan_hours,
+                set.watch_paused,
+                set.trusted_hashes.len(),
+                json_escape(&netgraph_mode),
+                st.persistence_added.load(Ordering::Relaxed),
+                st.sensor_connected.load(Ordering::Relaxed),
                 set.immune_traps_enabled,
                 traps_armed,
                 set.timemachine_enabled,
@@ -1561,6 +1953,118 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             out.push(']');
             send_http(&mut stream, 200, "OK", "application/json", &out);
         }
+        ("POST", p) if p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/restore-trust")).is_some() => {
+            let id = p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/restore-trust")).unwrap_or("");
+            let hash_opt = st.vault.lock().unwrap().list().iter().find(|e| e.id == id).map(|e| e.blake3.clone());
+            match st.vault.lock().unwrap().restore(id) {
+                Ok(dest) => {
+                    st.suppressed.lock().unwrap().insert(dest.clone(), Instant::now() + Duration::from_secs(15));
+                    if let Some(h) = hash_opt {
+                        let mut set = st.settings.write().unwrap();
+                        if !set.trusted_hashes.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+                            set.trusted_hashes.push(h.clone());
+                        }
+                        drop(set);
+                        save_persisted_config(&st);
+                    }
+                    let ev = format!(
+                        "{{\"type\":\"restored\",\"id\":{},\"path\":{},\"trusted\":true,\"timestamp\":{}}}",
+                        json_escape(id),
+                        json_escape(&dest.to_string_lossy()),
+                        now_unix()
+                    );
+                    st.hub.lock().unwrap().publish(ev);
+                    let resp = format!("{{\"restored\":true,\"trusted\":true,\"path\":{}}}", json_escape(&dest.to_string_lossy()));
+                    send_http(&mut stream, 200, "OK", "application/json", &resp);
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                    send_http(&mut stream, 404, "Not Found", "application/json", &resp);
+                }
+            }
+        }
+        ("POST", p) if p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/disarm-restore")).is_some() => {
+            let id = p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/disarm-restore")).unwrap_or("");
+            let payload_res = st.vault.lock().unwrap().read_payload(id);
+            match payload_res {
+                Ok((entry, bytes)) => {
+                    let opts = crate::cdr::CdrOptions {
+                        strict: json_get_bool(&body, "strict").unwrap_or(false),
+                        strip_prompts: true,
+                    };
+                    match crate::cdr::sanitize(&bytes, &opts) {
+                        Ok(cdr) => {
+                            let orig = PathBuf::from(&entry.original_path);
+                            let dest = clean_output_path(&orig);
+                            if let Some(par) = dest.parent() {
+                                let _ = std::fs::create_dir_all(par);
+                            }
+                            if let Err(e) = std::fs::write(&dest, &cdr.sanitized) {
+                                let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                                send_http(&mut stream, 500, "Internal Server Error", "application/json", &resp);
+                                return;
+                            }
+                            st.suppressed.lock().unwrap().insert(dest.clone(), Instant::now() + Duration::from_secs(15));
+                            let orig_b3 = blake3::hash(&bytes).to_hex().to_string();
+                            let san_b3 = blake3::hash(&cdr.sanitized).to_hex().to_string();
+                            let cdr_j = cdr.summary_json(&orig_b3, &san_b3);
+                            let resp = format!(
+                                "{{\"ok\":true,\"restored_clean_path\":{},\"cdr\":{cdr_j}}}",
+                                json_escape(&dest.display().to_string())
+                            );
+                            send_http(&mut stream, 200, "OK", "application/json", &resp);
+                        }
+                        Err(e) => {
+                            let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                            send_http(&mut stream, 400, "Bad Request", "application/json", &resp);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                    send_http(&mut stream, 404, "Not Found", "application/json", &resp);
+                }
+            }
+        }
+        ("GET", p) if p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/inspect")).is_some() => {
+            let id = p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/inspect")).unwrap_or("");
+            match st.vault.lock().unwrap().read_payload(id) {
+                Ok((entry, bytes)) => {
+                    let sha256: String = {
+                        use sha2::Digest;
+                        sha2::Sha256::digest(&bytes)
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect()
+                    };
+                    let sim_hashes = crate::sim::Hashes::compute(&bytes);
+                    let prompt = crate::prompt_shield::analyze(&bytes);
+                    let cnn_j = crate::ml::embedded_byte_cnn()
+                        .map(|m| m.evaluate(&bytes).to_json())
+                        .unwrap_or_else(|| "null".into());
+                    let ml_j = resolved_ml_path(&st.cfg)
+                        .filter(|p| p.is_file())
+                        .and_then(|p| crate::ml::MlBundle::load_file(&p).ok())
+                        .and_then(|b| crate::ml::evaluate_file(&b, &bytes, None))
+                        .or_else(|| crate::ml::evaluate_embedded_script(&bytes))
+                        .map(|r| r.json())
+                        .unwrap_or_else(|| "null".into());
+                    let cdr_supported = crate::cdr::sanitize(&bytes, &crate::cdr::CdrOptions::default()).is_ok();
+                    let resp = format!(
+                        "{{\"entry\":{},\"sha256\":{},\"hashes\":{},\"byte_cnn\":{cnn_j},\"ml\":{ml_j},\"prompt_shield\":{},\"cdr_supported\":{cdr_supported}}}",
+                        entry.to_json(),
+                        json_escape(&sha256),
+                        sim_hashes.json(),
+                        prompt.json(),
+                    );
+                    send_http(&mut stream, 200, "OK", "application/json", &resp);
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                    send_http(&mut stream, 404, "Not Found", "application/json", &resp);
+                }
+            }
+        }
         ("POST", p) if p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/restore")).is_some() => {
             let id = p.strip_prefix("/agent/quarantine/").and_then(|s| s.strip_suffix("/restore")).unwrap_or("");
             match st.vault.lock().unwrap().restore(id) {
@@ -1593,68 +2097,55 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                 }
             }
         }
-        ("POST", "/agent/scan-path") => {
-            let Some(scan_path_s) = json_get_str(&body, "path") else {
-                send_http(&mut stream, 400, "Bad Request", "application/json", "{\"error\":\"missing path\"}");
-                return;
+        ("POST", p) if p.strip_prefix("/agent/scan/").and_then(|s| s.strip_suffix("/cancel")).is_some() => {
+            let job_id = p.strip_prefix("/agent/scan/").and_then(|s| s.strip_suffix("/cancel")).unwrap_or("");
+            let cancelled = if let Some(flag) = st.active_scans.lock().unwrap().get(job_id) {
+                flag.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
             };
-            let scan_path = PathBuf::from(&scan_path_s);
-            if !scan_path.exists() {
-                send_http(&mut stream, 404, "Not Found", "application/json", "{\"error\":\"path does not exist\"}");
-                return;
-            }
+            let resp = format!("{{\"cancelled\":{cancelled},\"job_id\":{}}}", json_escape(job_id));
+            send_http(&mut stream, 200, "OK", "application/json", &resp);
+        }
+        ("POST", "/agent/pause") => {
+            let paused = json_get_bool(&body, "paused").unwrap_or_else(|| !st.settings.read().unwrap().watch_paused);
+            st.settings.write().unwrap().watch_paused = paused;
+            save_persisted_config(&st);
+            let ev = format!("{{\"type\":\"watch_state\",\"paused\":{paused},\"timestamp\":{}}}", now_unix());
+            st.hub.lock().unwrap().publish(ev);
+            send_http(&mut stream, 200, "OK", "application/json", &format!("{{\"ok\":true,\"watch_paused\":{paused}}}"));
+        }
+        ("POST", "/agent/scan-path") => {
             let do_q = json_get_bool(&body, "quarantine").unwrap_or_else(|| st.settings.read().unwrap().auto_quarantine);
             let strict = json_get_bool(&body, "strict").unwrap_or_else(|| st.settings.read().unwrap().policy_strict);
-            let job_id = format!("scan-{}", now_unix());
-            let jid_ret = job_id.clone();
-            let st2 = st.clone();
-            std::thread::spawn(move || {
-                let mut stack = vec![scan_path.clone()];
-                let mut scanned = 0u64;
-                let mut found = 0u64;
-                let excludes = st2.settings.read().unwrap().excludes.clone();
-                while let Some(p) = stack.pop() {
-                    if is_excluded(&p, &st2.cfg.quarantine_dir, &st2.cfg.feeds_dir, &excludes) {
-                        continue;
+            let (roots, label) = if let Some(preset) = json_get_str(&body, "preset") {
+                match preset.as_str() {
+                    "quick" => {
+                        let wp = st.settings.read().unwrap().watch_paths.clone();
+                        (wp, "Quick Scan (watched & persistence folders)".into())
                     }
-                    let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
-                    if md.is_dir() {
-                        if let Ok(rd) = std::fs::read_dir(&p) {
-                            for e in rd.flatten() {
-                                stack.push(e.path());
-                            }
-                        }
-                    } else if md.is_file() {
-                        if let Ok(Some(res)) = scan_via_worker(&st2, &p, strict) {
-                            scanned += 1;
-                            if !res.clean {
-                                found += 1;
-                                handle_detected_file(&st2, &p, &res, do_q, "on_demand");
-                            }
-                            if scanned % 25 == 0 {
-                                let ev = format!(
-                                    "{{\"type\":\"scan_progress\",\"job_id\":{},\"scanned\":{},\"found\":{},\"current\":{},\"timestamp\":{}}}",
-                                    json_escape(&job_id),
-                                    scanned,
-                                    found,
-                                    json_escape(&p.to_string_lossy()),
-                                    now_unix()
-                                );
-                                st2.hub.lock().unwrap().publish(ev);
-                            }
-                        }
+                    "home" => {
+                        let h = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+                        (vec![h.clone()], format!("Home Scan ({})", h.display()))
+                    }
+                    other => {
+                        send_http(&mut stream, 400, "Bad Request", "application/json", &format!("{{\"error\":{}}}", json_escape(&format!("unknown preset {other}"))));
+                        return;
                     }
                 }
-                let ev = format!(
-                    "{{\"type\":\"scan_complete\",\"job_id\":{},\"path\":{},\"scanned\":{},\"found\":{},\"timestamp\":{}}}",
-                    json_escape(&job_id),
-                    json_escape(&scan_path.to_string_lossy()),
-                    scanned,
-                    found,
-                    now_unix()
-                );
-                st2.hub.lock().unwrap().publish(ev);
-            });
+            } else if let Some(scan_path_s) = json_get_str(&body, "path") {
+                let scan_path = PathBuf::from(&scan_path_s);
+                if !scan_path.exists() {
+                    send_http(&mut stream, 404, "Not Found", "application/json", "{\"error\":\"path does not exist\"}");
+                    return;
+                }
+                (vec![scan_path], scan_path_s)
+            } else {
+                send_http(&mut stream, 400, "Bad Request", "application/json", "{\"error\":\"missing path or preset\"}");
+                return;
+            };
+            let jid_ret = spawn_scan_job(&st, roots, do_q, strict, label);
             let resp = format!("{{\"started\":true,\"job_id\":{}}}", json_escape(&jid_ret));
             send_http(&mut stream, 202, "Accepted", "application/json", &resp);
         }
@@ -1667,60 +2158,38 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
         }
         ("GET", "/agent/config") => {
             let set = st.settings.read().unwrap();
-            let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let llm_url_j = set.llm_url.as_deref().map(json_escape).unwrap_or_else(|| "null".into());
-            let llm_model_j = set.llm_model.as_deref().map(json_escape).unwrap_or_else(|| "null".into());
-            let json = format!(
-                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"ml_enabled\":{},\"immune_traps_enabled\":{},\"timemachine_enabled\":{},\"edr_enabled\":{},\"llm_url\":{llm_url_j},\"llm_model\":{llm_model_j},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
-                set.auto_quarantine,
-                set.policy_strict,
-                set.desktop_notifications,
-                set.ml_enabled,
-                set.immune_traps_enabled,
-                set.timemachine_enabled,
-                set.edr_enabled,
-                json_str_array(&wp),
-                json_str_array(&set.excludes),
-                json_str_array(&set.feeds)
-            );
-            send_http(&mut stream, 200, "OK", "application/json", &json);
+            send_http(&mut stream, 200, "OK", "application/json", &config_view_json(&set));
         }
         ("PATCH", "/agent/config") => {
             let mut set = st.settings.write().unwrap();
-            if let Some(v) = json_get_bool(&body, "auto_quarantine") {
-                set.auto_quarantine = v;
-            }
-            if let Some(v) = json_get_bool(&body, "policy_strict") {
-                set.policy_strict = v;
-            }
-            if let Some(v) = json_get_bool(&body, "desktop_notifications") {
-                set.desktop_notifications = v;
-            }
-            if let Some(v) = json_get_bool(&body, "ml_enabled") {
-                set.ml_enabled = v;
-            }
-            if let Some(v) = json_get_bool(&body, "immune_traps_enabled") {
-                set.immune_traps_enabled = v;
-            }
+            if let Some(v) = json_get_bool(&body, "auto_quarantine") { set.auto_quarantine = v; }
+            if let Some(v) = json_get_bool(&body, "policy_strict") { set.policy_strict = v; }
+            if let Some(v) = json_get_bool(&body, "desktop_notifications") { set.desktop_notifications = v; }
+            if let Some(v) = json_get_bool(&body, "ml_enabled") { set.ml_enabled = v; }
+            if let Some(v) = json_get_bool(&body, "prompt_shield_enabled") { set.prompt_shield_enabled = v; }
+            if let Some(v) = json_get_bool(&body, "url_check_enabled") { set.url_check_enabled = v; }
+            if let Some(v) = json_get_bool(&body, "immune_traps_enabled") { set.immune_traps_enabled = v; }
             if let Some(v) = json_get_bool(&body, "timemachine_enabled") {
                 set.timemachine_enabled = v;
                 st.timemachine.lock().unwrap().enabled = v;
             }
-            if let Some(v) = json_get_bool(&body, "edr_enabled") {
-                set.edr_enabled = v;
-            }
-            if let Some(u) = json_get_str(&body, "llm_url") {
-                set.llm_url = if u.trim().is_empty() { None } else { Some(u) };
-            }
-            if let Some(m) = json_get_str(&body, "llm_model") {
-                set.llm_model = if m.trim().is_empty() { None } else { Some(m) };
-            }
-            if let Some(ex) = json_get_str_array(&body, "excludes") {
-                set.excludes = ex;
-            }
-            if let Some(fd) = json_get_str_array(&body, "feeds") {
-                set.feeds = fd;
-            }
+            if let Some(v) = json_get_bool(&body, "edr_enabled") { set.edr_enabled = v; }
+            if let Some(v) = json_get_bool(&body, "usb_autoscan_enabled") { set.usb_autoscan_enabled = v; }
+            if let Some(v) = json_get_bool(&body, "auto_update_enabled") { set.auto_update_enabled = v; }
+            if let Some(v) = json_get_u64(&body, "update_interval_mins") { set.update_interval_mins = v.clamp(15, 10_080); }
+            if let Some(v) = json_get_u64(&body, "scheduled_scan_hours") { set.scheduled_scan_hours = v.min(720); }
+            if let Some(v) = json_get_bool(&body, "delta_cache_enabled") { set.delta_cache_enabled = v; }
+            if let Some(v) = json_get_bool(&body, "watch_paused") { set.watch_paused = v; }
+            if let Some(u) = json_get_str(&body, "llm_url") { set.llm_url = (!u.trim().is_empty()).then_some(u); }
+            if let Some(m) = json_get_str(&body, "llm_model") { set.llm_model = (!m.trim().is_empty()).then_some(m); }
+            if let Some(u) = json_get_str(&body, "webhook_url") { set.webhook_url = (!u.trim().is_empty()).then_some(u); }
+            if let Some(u) = json_get_str(&body, "audit_log_path") { set.audit_log_path = (!u.trim().is_empty()).then_some(u); }
+            if let Some(u) = json_get_str(&body, "syslog_addr") { set.syslog_addr = (!u.trim().is_empty()).then_some(u); }
+            if let Some(ex) = json_get_str_array(&body, "excludes") { set.excludes = ex; }
+            if let Some(th) = json_get_str_array(&body, "trusted_hashes") { set.trusted_hashes = th; }
+            if let Some(fd) = json_get_str_array(&body, "feeds") { set.feeds = fd; }
+            if let Some(uf) = json_get_str_array(&body, "url_feeds") { set.url_feeds = uf; }
+            if let Some(cd) = json_get_str_array(&body, "custom_vault_deny") { set.custom_vault_deny = cd; }
             if let Some(raw_paths) = json_get_str_array(&body, "watch_paths") {
                 let mut next: Vec<PathBuf> = Vec::new();
                 for rp in raw_paths {
@@ -1749,22 +2218,14 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                 }
                 set.watch_paths = next;
             }
-            let wp: Vec<String> = set.watch_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let llm_url_j = set.llm_url.as_deref().map(json_escape).unwrap_or_else(|| "null".into());
-            let llm_model_j = set.llm_model.as_deref().map(json_escape).unwrap_or_else(|| "null".into());
-            let json = format!(
-                "{{\"auto_quarantine\":{},\"policy_strict\":{},\"desktop_notifications\":{},\"ml_enabled\":{},\"immune_traps_enabled\":{},\"timemachine_enabled\":{},\"edr_enabled\":{},\"llm_url\":{llm_url_j},\"llm_model\":{llm_model_j},\"watch_paths\":{},\"excludes\":{},\"feeds\":{}}}",
-                set.auto_quarantine,
-                set.policy_strict,
-                set.desktop_notifications,
-                set.ml_enabled,
-                set.immune_traps_enabled,
-                set.timemachine_enabled,
-                set.edr_enabled,
-                json_str_array(&wp),
-                json_str_array(&set.excludes),
-                json_str_array(&set.feeds)
-            );
+            st.audit.update_config(crate::audit::AuditConfig {
+                jsonl_path: set.audit_log_path.as_ref().map(PathBuf::from),
+                webhook_url: set.webhook_url.clone(),
+                syslog_addr: set.syslog_addr.clone(),
+            });
+            let json = config_view_json(&set);
+            drop(set);
+            save_persisted_config(&st);
             send_http(&mut stream, 200, "OK", "application/json", &json);
         }
         ("GET", "/agent/immune") => {
@@ -2067,13 +2528,15 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             }
         }
         ("GET", "/agent/shield") => {
-            let inv = crate::shield::list_shield_apps();
+            let custom = st.settings.read().unwrap().custom_vault_deny.clone();
+            let inv = crate::shield::list_shield_apps_with_custom(&custom);
             send_http(&mut stream, 200, "OK", "application/json", &inv.to_json());
         }
         ("POST", "/agent/shield") => {
             let app = json_get_str(&body, "app").unwrap_or_default();
             let enable = json_get_bool(&body, "enable").unwrap_or(true);
-            match crate::shield::set_app_shield(&app, enable, None) {
+            let custom = st.settings.read().unwrap().custom_vault_deny.clone();
+            match crate::shield::set_app_shield_with_deny(&app, enable, None, &custom) {
                 Ok(status) => {
                     let resp = format!(
                         "{{\"ok\":true,\"id\":{},\"name\":{},\"desktop_id\":{},\"shielded\":{}}}",
@@ -2092,7 +2555,13 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
         }
         ("GET", "/agent/netgraph") => {
             let (mode, blocked, allowed) = st.net_policy.read().unwrap().clone();
-            let snap = crate::net_graph::snapshot_attack_graph(&mode, &blocked, &allowed);
+            let udb = load_agent_url_db(&st);
+            let snap = crate::net_graph::snapshot_attack_graph_with_url_db(
+                &mode,
+                &blocked,
+                &allowed,
+                udb.as_ref(),
+            );
             send_http(&mut stream, 200, "OK", "application/json", &snap.to_json());
         }
         ("POST", "/agent/netgraph/policy") => {
@@ -2116,6 +2585,7 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
             let blocked_n = pol.1.len();
             let allowed_n = pol.2.len();
             drop(pol);
+            save_persisted_config(&st);
             let resp = format!(
                 "{{\"ok\":true,\"enforcement_mode\":{},\"blocked_apps\":{blocked_n},\"allowed_apps\":{allowed_n}}}",
                 json_escape(&mode)
@@ -2128,7 +2598,21 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
         ("POST", "/agent/ai-models") => {
             let action = json_get_str(&body, "action").unwrap_or_else(|| "download".into());
             let id = json_get_str(&body, "id").unwrap_or_else(|| "lfm2.5-1.2b".into());
-            if action == "remove" {
+            if action == "start-server" {
+                match crate::soc::start_warm_llama_server(Some(&id)) {
+                    Ok(ep) => {
+                        let resp = format!("{{\"ok\":true,\"endpoint\":{}}}", json_escape(&ep));
+                        send_http(&mut stream, 200, "OK", "application/json", &resp);
+                    }
+                    Err(e) => {
+                        let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                        send_http(&mut stream, 400, "Bad Request", "application/json", &resp);
+                    }
+                }
+            } else if action == "stop-server" {
+                let stopped = crate::soc::stop_warm_llama_server();
+                send_http(&mut stream, 200, "OK", "application/json", &format!("{{\"ok\":true,\"stopped\":{stopped}}}"));
+            } else if action == "remove" {
                 match crate::soc::remove_ai_model(&id) {
                     Ok(removed) => {
                         let resp = format!("{{\"ok\":true,\"id\":{},\"removed\":{removed}}}", json_escape(&id));
@@ -2140,7 +2624,6 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                     }
                 }
             } else {
-                // Trigger background download so the Control API stays responsive
                 let id_clone = id.clone();
                 let st_bg = Arc::clone(&st);
                 std::thread::spawn(move || {
@@ -2166,6 +2649,245 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
                 let resp = format!("{{\"ok\":true,\"started\":true,\"id\":{}}}", json_escape(&id));
                 send_http(&mut stream, 202, "Accepted", "application/json", &resp);
             }
+        }
+        ("POST", "/agent/sanitize") => {
+            let Some(in_path_s) = json_get_str(&body, "path") else {
+                send_http(&mut stream, 400, "Bad Request", "application/json", "{\"error\":\"missing path\"}");
+                return;
+            };
+            let in_path = PathBuf::from(&in_path_s);
+            let out_path = json_get_str(&body, "out_path")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| clean_output_path(&in_path));
+            let opts = crate::cdr::CdrOptions {
+                strict: json_get_bool(&body, "strict").unwrap_or(false),
+                strip_prompts: json_get_bool(&body, "strip_prompts").unwrap_or(true),
+            };
+            match read_regular_file_nofollow(&in_path, 32 << 20).and_then(|bytes| {
+                let orig_b3 = blake3::hash(&bytes).to_hex().to_string();
+                let res = crate::cdr::sanitize(&bytes, &opts)?;
+                let san_b3 = blake3::hash(&res.sanitized).to_hex().to_string();
+                std::fs::write(&out_path, &res.sanitized)?;
+                Ok((res, orig_b3, san_b3))
+            }) {
+                Ok((res, orig_b3, san_b3)) => {
+                    st.suppressed.lock().unwrap().insert(out_path.clone(), Instant::now() + Duration::from_secs(15));
+                    let summary = res.summary_json(&orig_b3, &san_b3);
+                    let resp = format!(
+                        "{{\"ok\":true,\"input_path\":{},\"output_path\":{},\"cdr\":{summary}}}",
+                        json_escape(&in_path.display().to_string()),
+                        json_escape(&out_path.display().to_string())
+                    );
+                    send_http(&mut stream, 200, "OK", "application/json", &resp);
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                    send_http(&mut stream, 400, "Bad Request", "application/json", &resp);
+                }
+            }
+        }
+        ("POST", "/agent/url-check") => {
+            let Some(raw_url) = json_get_str(&body, "url") else {
+                send_http(&mut stream, 400, "Bad Request", "application/json", "{\"error\":\"missing url\"}");
+                return;
+            };
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() || trimmed.len() > 8192 {
+                send_http(&mut stream, 400, "Bad Request", "application/json", "{\"error\":\"invalid url length\"}");
+                return;
+            }
+            if let Some(udb) = load_agent_url_db(&st) {
+                let rep = crate::url::lookup_with(&udb, trimmed.as_bytes(), true);
+                let out = format!("{{\"url_db_loaded\":true,\"result\":{}}}", rep.json(true));
+                send_http(&mut stream, 200, "OK", "application/json", &out);
+            } else {
+                // Offline heuristic + SafeLinks/Proofpoint unwrapper even before URL feeds download!
+                let idx = crate::url::heur::Index::new(crate::url::build::Psl::embedded(), &[]);
+                let mut queue: std::collections::VecDeque<(usize, Vec<u8>, Option<String>)> =
+                    std::collections::VecDeque::new();
+                queue.push_back((0, trimmed.as_bytes().to_vec(), None));
+                let mut max_score = 0u32;
+                let mut levels_j = Vec::new();
+                while let Some((depth, raw, via)) = queue.pop_front() {
+                    if levels_j.len() >= 12 {
+                        break;
+                    }
+                    let canon = crate::url::canon::canonicalize(&raw).ok();
+                    let (score, sigs_j, canon_str) = if let Some(ref c) = canon {
+                        if depth < 4 {
+                            for inner in crate::url::unwrap::extract(&raw, &c.host) {
+                                queue.push_back((depth + 1, inner.url, Some(inner.via.to_string())));
+                            }
+                        }
+                        let a = crate::url::heur::assess(&idx, &raw, c, None, via.as_deref());
+                        if a.score > max_score {
+                            max_score = a.score;
+                        }
+                        let sj: Vec<String> = a
+                            .signals
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "{{\"id\":{},\"weight\":{},\"detail\":{}}}",
+                                    json_escape(s.sig.id()),
+                                    s.weight,
+                                    json_escape(&s.detail)
+                                )
+                            })
+                            .collect();
+                        (a.score, sj.join(","), Some(c.url()))
+                    } else {
+                        (0, String::new(), None)
+                    };
+                    let via_j = via.as_deref().map(json_escape).unwrap_or_else(|| "null".into());
+                    let canon_j = canon_str.as_deref().map(json_escape).unwrap_or_else(|| "null".into());
+                    levels_j.push(format!(
+                        "{{\"depth\":{},\"input\":{},\"canonical\":{canon_j},\"via\":{via_j},\"score\":{score},\"signals\":[{sigs_j}],\"hits\":[]}}",
+                        depth,
+                        json_escape(&String::from_utf8_lossy(&raw)),
+                    ));
+                }
+                let susp = max_score >= crate::url::heur::THRESHOLD;
+                let resp = format!(
+                    "{{\"url_db_loaded\":false,\"result\":{{\"input\":{},\"status\":\"not_listed\",\"suspicious\":{susp},\"score\":{max_score},\"levels\":[{}]}}}}",
+                    json_escape(trimmed),
+                    levels_j.join(",")
+                );
+                send_http(&mut stream, 200, "OK", "application/json", &resp);
+            }
+        }
+        ("POST", "/agent/prompt-check") => {
+            let bytes_res: Result<Vec<u8>> = if let Some(p) = json_get_str(&body, "path") {
+                read_regular_file_nofollow(Path::new(&p), 8 << 20)
+            } else if let Some(t) = json_get_str(&body, "text") {
+                Ok(t.into_bytes())
+            } else {
+                Err(anyhow::anyhow!("missing path or text"))
+            };
+            match bytes_res {
+                Ok(bytes) => {
+                    let rep = crate::prompt_shield::analyze(&bytes);
+                    send_http(&mut stream, 200, "OK", "application/json", &rep.json());
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                    send_http(&mut stream, 400, "Bad Request", "application/json", &resp);
+                }
+            }
+        }
+        ("GET", "/agent/persistence") => {
+            let rep = crate::posture::audit_persistence_with_baseline(&st.baseline_file);
+            st.persistence_added.store(rep.added_since_baseline.len(), Ordering::Relaxed);
+            send_http(&mut stream, 200, "OK", "application/json", &rep.to_json());
+        }
+        ("POST", "/agent/persistence/baseline") => {
+            match crate::posture::save_persistence_baseline(&st.baseline_file) {
+                Ok(rep) => {
+                    st.persistence_added.store(0, Ordering::Relaxed);
+                    send_http(&mut stream, 200, "OK", "application/json", &rep.to_json());
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                    send_http(&mut stream, 500, "Internal Server Error", "application/json", &resp);
+                }
+            }
+        }
+        ("POST", "/agent/posture/apply-dropin") => {
+            let Some(svc) = json_get_str(&body, "service") else {
+                send_http(&mut stream, 400, "Bad Request", "application/json", "{\"error\":\"missing service\"}");
+                return;
+            };
+            let allow_net = json_get_bool(&body, "allow_network").unwrap_or(false);
+            match crate::posture::apply_systemd_dropin(&svc, allow_net) {
+                Ok(path) => {
+                    let resp = format!("{{\"ok\":true,\"path\":{}}}", json_escape(&path.display().to_string()));
+                    send_http(&mut stream, 200, "OK", "application/json", &resp);
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":{}}}", json_escape(&format!("{e:#}")));
+                    send_http(&mut stream, 400, "Bad Request", "application/json", &resp);
+                }
+            }
+        }
+        ("POST", "/agent/posture/lockfiles") => {
+            let Some(p) = json_get_str(&body, "path") else {
+                send_http(&mut stream, 400, "Bad Request", "application/json", "{\"error\":\"missing path\"}");
+                return;
+            };
+            let offline = json_get_bool(&body, "offline").unwrap_or(false);
+            let rep = crate::posture::scan_lockfiles(Path::new(&p), !offline);
+            send_http(&mut stream, 200, "OK", "application/json", &rep.to_json());
+        }
+        ("POST", "/agent/report") => {
+            let fmt = json_get_str(&body, "format").unwrap_or_else(|| "markdown".into());
+            let qid = json_get_str(&body, "quarantine_id");
+            let wh = check_worker_health(&st);
+            let q_entries = st.vault.lock().unwrap().list().to_vec();
+            let edr_f = st.edr_findings.read().unwrap().clone();
+            let pers = crate::posture::audit_persistence_with_baseline(&st.baseline_file);
+            let report_text = if fmt.eq_ignore_ascii_case("json") {
+                format!(
+                    "{{\"generated_at\":{},\"version\":{},\"signatures\":{},\"files_scanned\":{},\"threats_detected\":{},\"quarantine_count\":{},\"edr_findings\":{},\"persistence_total\":{},\"persistence_added\":{}}}",
+                    now_unix(),
+                    json_escape(env!("CARGO_PKG_VERSION")),
+                    wh.signatures,
+                    st.files_scanned.load(Ordering::Relaxed),
+                    st.threats_detected.load(Ordering::Relaxed),
+                    q_entries.len(),
+                    edr_f.len(),
+                    pers.entries.len(),
+                    pers.added_since_baseline.len(),
+                )
+            } else {
+                let mut md = format!(
+                    "# Scour Security Incident & Posture Report\n\n\
+                     - **Engine:** scour v{}\n\
+                     - **Signatures:** {} ({})\n\
+                     - **Files Scanned:** {} | **Threats Detected:** {} | **Quarantined:** {}\n\
+                     - **EDR Findings:** {} | **Persistence Entries:** {} (+{} since baseline)\n\n",
+                    env!("CARGO_PKG_VERSION"),
+                    wh.signatures,
+                    wh.sandbox,
+                    st.files_scanned.load(Ordering::Relaxed),
+                    st.threats_detected.load(Ordering::Relaxed),
+                    q_entries.len(),
+                    edr_f.len(),
+                    pers.entries.len(),
+                    pers.added_since_baseline.len(),
+                );
+                if let Some(ref target_id) = qid {
+                    if let Some(e) = q_entries.iter().find(|x| &x.id == target_id) {
+                        md.push_str(&format!(
+                            "## Quarantined Artifact: {}\n\
+                             - **Original Path:** `{}`\n\
+                             - **Type:** {} | **Size:** {} bytes\n\
+                             - **BLAKE3:** `{}`\n\
+                             - **Matches:** {}\n\n",
+                            e.filename, e.original_path, e.detected_type, e.size, e.blake3, e.matches.join(", ")
+                        ));
+                    }
+                } else if !q_entries.is_empty() {
+                    md.push_str("## Quarantine Vault\n");
+                    for e in &q_entries {
+                        md.push_str(&format!("- `{}` ({}) — {}\n", e.filename, e.blake3, e.matches.join(", ")));
+                    }
+                    md.push('\n');
+                }
+                if !edr_f.is_empty() {
+                    md.push_str("## Active EDR Process Findings\n");
+                    for f in &edr_f {
+                        md.push_str(&format!("- PID {} `{}` (score {}): {}\n", f.pid, f.comm, f.score, f.signals.join(", ")));
+                    }
+                    md.push('\n');
+                }
+                md
+            };
+            let out_resp = format!(
+                "{{\"ok\":true,\"format\":{},\"content\":{}}}",
+                json_escape(&fmt),
+                json_escape(&report_text)
+            );
+            send_http(&mut stream, 200, "OK", "application/json", &out_resp);
         }
         _ => send_http(&mut stream, 404, "Not Found", "application/json", "{\"error\":\"not found\"}"),
     }
@@ -2222,6 +2944,55 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
     // Bind control API FIRST so duplicate instances fail cleanly before spawning child workers
     let listener = ControlListener::bind(&cfg.listen_addr)?;
 
+    let config_file = default_agent_config_path();
+    let baseline_file = cfg
+        .quarantine_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("persistence-baseline.tsv");
+    let url_db_path = cfg.db_path.as_ref().map(|db| {
+        db.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("urls.scurl")
+    });
+
+    // Build initial settings & overlay persisted ~/.config/scour/agent.json before spawning worker!
+    let mut settings = RuntimeSettings {
+        auto_quarantine: cfg.auto_quarantine,
+        policy_strict: cfg.policy_strict,
+        desktop_notifications: cfg.desktop_notifications,
+        ml_enabled: cfg.ml_enabled,
+        prompt_shield_enabled: true,
+        url_check_enabled: true,
+        immune_traps_enabled: true,
+        timemachine_enabled: true,
+        edr_enabled: true,
+        usb_autoscan_enabled: true,
+        auto_update_enabled: true,
+        update_interval_mins: 360,
+        scheduled_scan_hours: 0,
+        delta_cache_enabled: false,
+        watch_paused: false,
+        llm_url: std::env::var("SCOUR_AI_URL").ok().filter(|s| !s.trim().is_empty()),
+        llm_model: std::env::var("SCOUR_AI_MODEL").ok().filter(|s| !s.trim().is_empty()),
+        webhook_url: std::env::var("SCOUR_WEBHOOK_URL").ok().filter(|s| !s.trim().is_empty()),
+        audit_log_path: std::env::var("SCOUR_AUDIT_LOG").ok().filter(|s| !s.trim().is_empty()),
+        syslog_addr: std::env::var("SCOUR_SYSLOG_ADDR").ok().filter(|s| !s.trim().is_empty()),
+        watch_paths: cfg.watch_paths.clone(),
+        excludes: cfg.excludes.clone(),
+        trusted_hashes: Vec::new(),
+        feeds: cfg.feeds.clone(),
+        url_feeds: vec!["cert-pl".into(), "feodo".into()],
+        custom_vault_deny: Vec::new(),
+    };
+    let mut init_net_policy = (
+        "monitor".to_string(),
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    );
+    load_persisted_config(&config_file, &mut settings, &mut init_net_policy);
+
     let mut _child_worker: Option<WorkerGuard> = None;
     let mut bootstrapped_empty_db = false;
     let scanner_url = if let Some(url) = &cfg.scanner_url {
@@ -2240,7 +3011,13 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.join("ml.scml"))
         });
-        let (child, url) = spawn_local_worker(db, resolved_ml.as_deref(), cfg.scanner_api_key.as_deref())?;
+        let (child, url) = spawn_local_worker(
+            db,
+            resolved_ml.as_deref(),
+            url_db_path.as_deref(),
+            settings.delta_cache_enabled,
+            cfg.scanner_api_key.as_deref(),
+        )?;
         eprintln!("scour agent: spawned sandboxed worker at {url}");
         _child_worker = Some(child);
         url
@@ -2255,7 +3032,6 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         .build()
         .into();
 
-    // Always initialize filesystem watcher so watch_paths can be added/removed live via PATCH /agent/config
     let (ev_tx, ev_rx) = mpsc::channel::<PathBuf>();
     let tx = ev_tx.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -2274,7 +3050,7 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
     .context("initializing filesystem watcher")?;
 
     let mut active_watch_paths: Vec<PathBuf> = Vec::new();
-    for raw_wp in &cfg.watch_paths {
+    for raw_wp in &settings.watch_paths {
         let wp = clean_canonical_path(raw_wp);
         if active_watch_paths.contains(&wp) {
             continue;
@@ -2293,6 +3069,7 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
             }
         }
     }
+    settings.watch_paths = active_watch_paths.clone();
 
     // Layer 3: Arm Active Immune Traps (Ransomware Canaries + Honey-Credentials)
     let honey_dir = cfg.quarantine_dir.join(".honey");
@@ -2310,32 +3087,30 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
     // Layer 4: Initialize Ransomware Time-Machine bounded shadow ring buffer
     let tm_dir = cfg.quarantine_dir.join(".timemachine");
     let mut tm = crate::timemachine::TimeMachine::open(tm_dir)?;
+    tm.enabled = settings.timemachine_enabled;
     let seeded = tm.seed_directories(&active_watch_paths, 128);
     if seeded > 0 {
         eprintln!("scour agent: Time-Machine seeded {seeded} clean document snapshots");
     }
 
-    let settings = RuntimeSettings {
-        auto_quarantine: cfg.auto_quarantine,
-        policy_strict: cfg.policy_strict,
-        desktop_notifications: cfg.desktop_notifications,
-        ml_enabled: cfg.ml_enabled,
-        immune_traps_enabled: true,
-        timemachine_enabled: true,
-        edr_enabled: true,
-        llm_url: std::env::var("SCOUR_AI_URL").ok().filter(|s| !s.trim().is_empty()),
-        llm_model: std::env::var("SCOUR_AI_MODEL").ok().filter(|s| !s.trim().is_empty()),
-        watch_paths: active_watch_paths,
-        excludes: cfg.excludes.clone(),
-        feeds: cfg.feeds.clone(),
-    };
+    let audit = crate::audit::AuditSink::start(crate::audit::AuditConfig {
+        jsonl_path: settings.audit_log_path.as_ref().map(PathBuf::from),
+        webhook_url: settings.webhook_url.clone(),
+        syslog_addr: settings.syslog_addr.clone(),
+    });
     let initial_feed_status = update::load_feed_status_file(&cfg.feeds_dir);
     let notify_capable = detect_desktop_notify_capable();
+    let initial_pers_added = crate::posture::audit_persistence_with_baseline(&baseline_file)
+        .added_since_baseline
+        .len();
 
     let st = Arc::new(AgentState {
         scanner_api_key: cfg.scanner_api_key.clone(),
         cfg,
         scanner_url,
+        url_db_path,
+        config_file,
+        baseline_file,
         settings: RwLock::new(settings),
         feed_status: RwLock::new(initial_feed_status),
         watcher: Mutex::new(Some(watcher)),
@@ -2344,16 +3119,16 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         timemachine: Mutex::new(tm),
         edr_findings: RwLock::new(Vec::new()),
         last_posture: RwLock::new(None),
-        net_policy: RwLock::new((
-            "monitor".to_string(),
-            std::collections::HashSet::new(),
-            std::collections::HashSet::new(),
-        )),
+        net_policy: RwLock::new(init_net_policy),
+        active_scans: Mutex::new(HashMap::new()),
+        audit,
         honey_dir,
         hub: Mutex::new(EventHub::new()),
         suppressed: Mutex::new(HashMap::new()),
         files_scanned: AtomicU64::new(0),
         threats_detected: AtomicU64::new(0),
+        persistence_added: AtomicUsize::new(initial_pers_added),
+        sensor_connected: AtomicBool::new(false),
         updating: AtomicBool::new(false),
         notify_capable,
         active_notifs: Arc::new(AtomicUsize::new(0)),
@@ -2361,11 +3136,12 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
         http,
     });
 
-    // Layer 2 & 3 Background Thread: Behavioral EDR Process-Lineage + Periodic Canary Integrity Check
+    // Layer 2, 3 & 8 Background Thread: Behavioral EDR + Active Outbound Enforcement + Canaries
     {
         let st = st.clone();
         std::thread::spawn(move || {
             let mut seen_edr_pids: HashMap<u32, u32> = HashMap::new();
+            let mut enforced_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let (edr_on, traps_on, auto_q, tm_on) = {
@@ -2399,11 +3175,169 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
                     seen_edr_pids.retain(|pid, _| findings.iter().any(|f| f.pid == *pid));
                     *st.edr_findings.write().unwrap() = findings;
                 }
+                // Active Outbound Guard Enforcement when mode == "enforce"
+                let (net_mode, net_blocked, net_allowed) = st.net_policy.read().unwrap().clone();
+                if net_mode == "enforce" {
+                    let udb = load_agent_url_db(&st);
+                    let snap = crate::net_graph::snapshot_attack_graph_with_url_db(
+                        &net_mode,
+                        &net_blocked,
+                        &net_allowed,
+                        udb.as_ref(),
+                    );
+                    let targets = snap.enforcement_targets();
+                    let active_tids: std::collections::HashSet<u32> = targets.iter().map(|c| c.pid).collect();
+                    for conn in targets {
+                        if enforced_pids.insert(conn.pid) {
+                            let res = crate::edr::control_process(conn.pid, "freeze");
+                            let reason = conn
+                                .threat_feed
+                                .as_deref()
+                                .map(|f| format!("C2 threat feed ({f}) -> {}:{}", conn.remote_addr, conn.remote_port))
+                                .unwrap_or_else(|| format!("Blocked app policy -> {}:{}", conn.remote_addr, conn.remote_port));
+                            let ev = format!(
+                                "{{\"type\":\"netgraph_enforced\",\"pid\":{},\"comm\":{},\"remote\":{},\"frozen\":{},\"reason\":{},\"timestamp\":{}}}",
+                                conn.pid,
+                                json_escape(&conn.comm),
+                                json_escape(&format!("{}:{}", conn.remote_addr, conn.remote_port)),
+                                res.is_ok(),
+                                json_escape(&reason),
+                                now_unix()
+                            );
+                            st.hub.lock().unwrap().publish(ev);
+                            st.audit.emit_detection(
+                                "netgraph_enforce",
+                                &format!("{} (PID {}) -> {}:{}", conn.comm, conn.pid, conn.remote_addr, conn.remote_port),
+                                "",
+                                0,
+                                &[reason.clone()],
+                            );
+                            send_urgent_notification(
+                                &st,
+                                "Scour Outbound Guard — Process Frozen",
+                                &format!("PID {} ({}) frozen: {reason}", conn.pid, conn.comm),
+                            );
+                        }
+                    }
+                    enforced_pids.retain(|pid| active_tids.contains(pid));
+                } else {
+                    enforced_pids.clear();
+                }
+
                 if traps_on {
                     let trips = st.immune.lock().unwrap().verify_all(true);
                     for trip in &trips {
                         handle_canary_trip(&st, trip, auto_q, tm_on);
                     }
+                }
+            }
+        });
+    }
+
+    // Kernel Sensor Subscriber Thread (Linux optional `/run/scour-sensor/sensor.sock`)
+    #[cfg(target_os = "linux")]
+    {
+        let st = st.clone();
+        std::thread::spawn(move || {
+            use std::os::unix::net::UnixStream;
+            let sock_path = std::env::var("SCOUR_SENSOR_SOCKET")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("/run/scour-sensor/sensor.sock"));
+            loop {
+                if let Ok(stream) = UnixStream::connect(&sock_path) {
+                    st.sensor_connected.store(true, Ordering::Relaxed);
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            st.hub.lock().unwrap().publish(t.to_string());
+                            if t.contains("\"sensor_exec_alert\"") {
+                                send_urgent_notification(
+                                    &st,
+                                    "Scour Kernel Sensor — Execution Intercepted",
+                                    t,
+                                );
+                            }
+                        }
+                        line.clear();
+                    }
+                    st.sensor_connected.store(false, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
+    }
+
+    // Periodic Auto-Updater + Scheduled Quick Scan + USB Removable Media Auto-Scan Thread
+    {
+        let st = st.clone();
+        std::thread::spawn(move || {
+            let mut last_update = Instant::now();
+            let mut last_sched_scan = Instant::now();
+            let mut last_pers_check = Instant::now();
+            let mut known_mounts: std::collections::HashSet<PathBuf> =
+                current_removable_mounts().into_iter().collect();
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let (auto_up, up_mins, sched_hrs, usb_on, auto_q, strict, wp) = {
+                    let s = st.settings.read().unwrap();
+                    (
+                        s.auto_update_enabled,
+                        s.update_interval_mins,
+                        s.scheduled_scan_hours,
+                        s.usb_autoscan_enabled,
+                        s.auto_quarantine,
+                        s.policy_strict,
+                        s.watch_paths.clone(),
+                    )
+                };
+                if auto_up && up_mins > 0 && last_update.elapsed() >= Duration::from_secs(up_mins * 60) {
+                    last_update = Instant::now();
+                    trigger_background_update(&st);
+                }
+                if sched_hrs > 0 && last_sched_scan.elapsed() >= Duration::from_secs(sched_hrs * 3600) {
+                    last_sched_scan = Instant::now();
+                    if !wp.is_empty() {
+                        spawn_scan_job(&st, wp, auto_q, strict, "Scheduled Quick Scan".into());
+                    }
+                }
+                if last_pers_check.elapsed() >= Duration::from_secs(300) {
+                    last_pers_check = Instant::now();
+                    let rep = crate::posture::audit_persistence_with_baseline(&st.baseline_file);
+                    let prev = st.persistence_added.swap(rep.added_since_baseline.len(), Ordering::Relaxed);
+                    if rep.added_since_baseline.len() > prev {
+                        send_urgent_notification(
+                            &st,
+                            "Scour — New Persistence Entry Detected",
+                            &format!("{} new startup/persistence entry detected since baseline", rep.added_since_baseline.len()),
+                        );
+                    }
+                }
+                if usb_on {
+                    let now_mounts: std::collections::HashSet<PathBuf> =
+                        current_removable_mounts().into_iter().collect();
+                    for m in now_mounts.difference(&known_mounts) {
+                        let ev = format!(
+                            "{{\"type\":\"usb_mounted\",\"path\":{},\"timestamp\":{}}}",
+                            json_escape(&m.display().to_string()),
+                            now_unix()
+                        );
+                        st.hub.lock().unwrap().publish(ev);
+                        send_urgent_notification(
+                            &st,
+                            "Scour — Scanning Removable Media",
+                            &format!("Auto-scanning newly mounted volume {}", m.display()),
+                        );
+                        spawn_scan_job(
+                            &st,
+                            vec![m.clone()],
+                            auto_q,
+                            strict,
+                            format!("USB: {}", m.display()),
+                        );
+                    }
+                    known_mounts = now_mounts;
                 }
             }
         });
@@ -2417,10 +3351,9 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
             loop {
                 match ev_rx.recv_timeout(Duration::from_millis(150)) {
                     Ok(p) => {
-                        // Layer 3 fast-path: intercept canary/honey-file tampering immediately (no debounce!)
-                        let (traps_on, auto_q, tm_on) = {
+                        let (traps_on, auto_q, tm_on, paused) = {
                             let s = st.settings.read().unwrap();
-                            (s.immune_traps_enabled, s.auto_quarantine, s.timemachine_enabled)
+                            (s.immune_traps_enabled, s.auto_quarantine, s.timemachine_enabled, s.watch_paused)
                         };
                         if traps_on {
                             let (is_trap, trip) = {
@@ -2434,6 +3367,9 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
                             if is_trap {
                                 continue;
                             }
+                        }
+                        if paused {
+                            continue;
                         }
                         if pending.len() < MAX_PENDING_WATCH_EVENTS || pending.contains_key(&p) {
                             let delay_ms = if is_shared_temp_path(&p) { 500 } else { 250 };
@@ -2451,7 +3387,6 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
                     .collect();
                 for p in ready {
                     pending.remove(&p);
-                    // Check restored-file suppression window
                     {
                         let mut sup = st.suppressed.lock().unwrap();
                         sup.retain(|_, until| now < *until);
@@ -2459,11 +3394,11 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
                             continue;
                         }
                     }
-                    let (auto_q, strict, excludes, tm_on) = {
+                    let (auto_q, strict, excludes, tm_on, paused) = {
                         let s = st.settings.read().unwrap();
-                        (s.auto_quarantine, s.policy_strict, s.excludes.clone(), s.timemachine_enabled)
+                        (s.auto_quarantine, s.policy_strict, s.excludes.clone(), s.timemachine_enabled, s.watch_paused)
                     };
-                    if is_excluded(&p, &st.cfg.quarantine_dir, &st.cfg.feeds_dir, &excludes) {
+                    if paused || is_excluded(&p, &st.cfg.quarantine_dir, &st.cfg.feeds_dir, &excludes) {
                         continue;
                     }
                     match scan_via_worker_with_bytes(&st, &p, strict) {
@@ -2471,7 +3406,6 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
                             handle_detected_file(&st, &p, &res, auto_q, "realtime");
                         }
                         Ok(Some((res, bytes))) if res.clean && tm_on => {
-                            // Layer 4: Feed clean/encrypted bytes to Ransomware Time-Machine
                             let burst = st.timemachine.lock().unwrap().observe_file(&p, &bytes);
                             if let Some(alert) = burst {
                                 st.threats_detected.fetch_add(1, Ordering::Relaxed);

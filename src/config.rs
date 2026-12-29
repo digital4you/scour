@@ -75,6 +75,10 @@ pub struct FileConfig {
     pub http_api_key: Option<String>,
     pub clamd_socket: Option<PathBuf>,
     pub clamd_tcp: Option<String>,
+    pub icap_tcp: Option<String>,
+    pub audit_log: Option<PathBuf>,
+    pub webhook_url: Option<String>,
+    pub syslog_addr: Option<String>,
     pub sandbox: Option<String>,
     pub threads: Option<usize>,
     pub stream_max: Option<u64>,
@@ -182,6 +186,10 @@ pub fn load_config(path: &Path) -> Result<FileConfig> {
 
             ("clamd_compat", "socket") | ("" | "server", "clamd_socket") => cfg.clamd_socket = Some(PathBuf::from(val)),
             ("clamd_compat", "tcp") | ("" | "server", "clamd_tcp") => cfg.clamd_tcp = Some(val.to_string()),
+            ("icap", "tcp") | ("" | "server", "icap_tcp") => cfg.icap_tcp = Some(val.to_string()),
+            ("audit", "jsonl" | "log") | ("" | "server", "audit_log") => cfg.audit_log = Some(PathBuf::from(val)),
+            ("audit", "webhook" | "webhook_url") | ("" | "server", "webhook_url") => cfg.webhook_url = Some(val.to_string()),
+            ("audit", "syslog" | "syslog_addr") | ("" | "server", "syslog_addr") => cfg.syslog_addr = Some(val.to_string()),
 
             ("" | "limits", "max_file_size") => cfg.limits.max_file_size = parse_size(val)?,
             ("" | "limits", "max_scan_size") => cfg.limits.max_scan_size = parse_size(val)?,

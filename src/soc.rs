@@ -12,8 +12,12 @@
 use anyhow::Context;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 #[cfg(feature = "endpoint")]
 use std::time::Duration;
+
+const WARM_SERVER_PORT: u16 = 11435;
+static WARM_SERVER: Mutex<Option<(String, std::process::Child)>> = Mutex::new(None);
 
 /// Empirically benchmarked (Benchmark F) optional local on-device analyst GGUF presets.
 /// Never bundled inside the binary; strictly opt-in download for post-detection explanations
@@ -71,6 +75,10 @@ pub fn list_ai_models_json() -> String {
     let q = crate::http::json_escape;
     let dir = ai_models_dir();
     let has_llama_cli = find_llama_cli().is_some();
+    let has_llama_server = find_bin_in_path("llama-server").is_some();
+    let has_ollama = find_bin_in_path("ollama").is_some();
+    let (server_running, server_model) = warm_server_status();
+    let server_model_j = server_model.as_deref().map(q).unwrap_or_else(|| "null".into());
     let items: Vec<String> = AI_MODEL_PRESETS
         .iter()
         .map(|m| {
@@ -92,11 +100,91 @@ pub fn list_ai_models_json() -> String {
         })
         .collect();
     format!(
-        "{{\"models_dir\":{},\"llama_cli_available\":{},\"models\":[{}]}}",
+        "{{\"models_dir\":{},\"llama_cli_available\":{},\"llama_server_available\":{},\"llama_server_running\":{},\"llama_server_model\":{server_model_j},\"ollama_available\":{},\"models\":[{}]}}",
         q(&dir.display().to_string()),
         has_llama_cli,
+        has_llama_server,
+        server_running,
+        has_ollama,
         items.join(",")
     )
+}
+
+fn find_bin_in_path(name: &str) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let local = home.join(".local/bin").join(name);
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let p = Path::new(d).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn warm_server_status() -> (bool, Option<String>) {
+    if let Ok(mut g) = WARM_SERVER.lock() {
+        if let Some((model, child)) = g.as_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                return (true, Some(model.clone()));
+            }
+            *g = None;
+        }
+    }
+    (false, None)
+}
+
+/// Start a warm persistent loopback `llama-server` on `127.0.0.1:11435` for sub-second AI dossiers.
+pub fn start_warm_llama_server(preset_id: Option<&str>) -> Result<String> {
+    let srv = find_bin_in_path("llama-server")
+        .ok_or_else(|| anyhow::anyhow!("llama-server not found in PATH or ~/.local/bin (install llama.cpp or use Ollama)"))?;
+    let (id, gguf) = find_installed_gguf(preset_id)
+        .ok_or_else(|| anyhow::anyhow!("no downloaded GGUF model found; download LFM2.5 or Qwen2.5-Coder first"))?;
+    stop_warm_llama_server();
+    let child = std::process::Command::new(srv)
+        .args([
+            "-m",
+            &gguf.display().to_string(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &WARM_SERVER_PORT.to_string(),
+            "-t",
+            "4",
+            "-c",
+            "4096",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    if let Ok(mut g) = WARM_SERVER.lock() {
+        *g = Some((id.clone(), child));
+    }
+    Ok(format!("http://127.0.0.1:{WARM_SERVER_PORT}/v1 ({id})"))
+}
+
+pub fn stop_warm_llama_server() -> bool {
+    if let Ok(mut g) = WARM_SERVER.lock()
+        && let Some((_, mut child)) = g.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return true;
+    }
+    false
 }
 
 #[cfg(feature = "endpoint")]
@@ -328,7 +416,13 @@ pub fn analyze_incident(req: &SocRequest) -> SocDossier {
             Err(e) => (false, None, Some(format!("Local LLM unreachable ({e:#}); showing deterministic SOC analysis."))),
         },
         _ => {
-            if let Some((preset_id, gguf_path)) = find_installed_gguf(req.llm_model.as_deref()) {
+            if let (true, Some(warm_id)) = warm_server_status() {
+                let warm_url = format!("http://127.0.0.1:{WARM_SERVER_PORT}/v1");
+                match query_local_llm(&warm_url, &warm_id, req, &summary) {
+                    Ok(ans) if !ans.is_empty() => (true, Some(format!("{warm_id} (warm)")), Some(ans)),
+                    _ => (false, None, None),
+                }
+            } else if let Some((preset_id, gguf_path)) = find_installed_gguf(req.llm_model.as_deref()) {
                 match query_local_gguf(&gguf_path, req, &summary) {
                     Ok(ans) if !ans.is_empty() => (true, Some(preset_id), Some(ans)),
                     _ => (false, None, None),

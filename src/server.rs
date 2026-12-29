@@ -83,6 +83,8 @@ pub struct Config {
     pub http_api_key: Option<String>,
     pub clamd_socket: Option<PathBuf>,
     pub clamd_tcp: Option<String>,
+    pub icap_tcp: Option<String>,
+    pub audit: crate::audit::AuditConfig,
     pub sandbox: SandboxMode,
     pub threads: usize,
     pub limits: Limits,
@@ -123,6 +125,7 @@ pub(crate) struct Shared {
     pub found: AtomicU64,
     pub started: Instant,
     pub sandbox_status: String,
+    pub audit: Option<Arc<crate::audit::AuditSink>>,
 }
 
 enum ClientStream {
@@ -130,6 +133,7 @@ enum ClientStream {
     #[cfg(unix)]
     ClamdUnix(UnixStream),
     ClamdTcp(TcpStream),
+    IcapTcp(TcpStream),
 }
 
 enum ClamdConn {
@@ -938,12 +942,19 @@ pub fn serve(cfg: Config) -> Result<()> {
     } else {
         None
     };
+    let icap_tcp = if let Some(addr) = cfg.icap_tcp.clone() {
+        let l = TcpListener::bind(&addr).with_context(|| format!("binding icap tcp {addr}"))?;
+        log(&format!("listening on ICAP/1.0 tcp {addr}"));
+        Some(l)
+    } else {
+        None
+    };
     #[cfg(unix)]
     let has_unix = http_unix.is_some() || clamd_unix.is_some();
     #[cfg(not(unix))]
     let has_unix = false;
-    if http_tcp.is_none() && !has_unix && clamd_tcp.is_none() {
-        bail!("no listener configured (use --http, --http-socket, --clamd-socket, and/or --clamd-tcp)");
+    if http_tcp.is_none() && !has_unix && clamd_tcp.is_none() && icap_tcp.is_none() {
+        bail!("no listener configured (use --http, --http-socket, --clamd-socket, --clamd-tcp, and/or --icap-tcp)");
     }
 
     // Apply Linux Landlock self-sandbox BEFORE spawning worker/listener threads so every thread inherits it!
@@ -966,7 +977,12 @@ pub fn serve(cfg: Config) -> Result<()> {
         }
     }
     ro_paths.dedup();
-    let rw_tmp: Vec<&Path> = vec![cfg.tmpdir.as_path()];
+    let mut rw_tmp: Vec<&Path> = vec![cfg.tmpdir.as_path()];
+    if let Some(ap) = &cfg.audit.jsonl_path {
+        if let Some(parent) = ap.parent().filter(|p| !p.as_os_str().is_empty()) {
+            rw_tmp.push(parent);
+        }
+    }
     let mut sock_dirs_owned: Vec<PathBuf> = Vec::new();
     for p in [&cfg.http_socket, &cfg.clamd_socket].into_iter().flatten() {
         if let Some(d) = p.parent() {
@@ -990,6 +1006,11 @@ pub fn serve(cfg: Config) -> Result<()> {
 
     let threads = cfg.threads.max(1);
     let cache = ResultCache::new(cfg.cache_size);
+    let audit = if cfg.audit.is_enabled() {
+        Some(crate::audit::AuditSink::start(cfg.audit.clone()))
+    } else {
+        None
+    };
     let sh = Arc::new(Shared {
         spill: SpillBudget::new(cfg.spill_max),
         image_budget: crate::img::ImageBudget::new(cfg.image_work_memory),
@@ -1004,6 +1025,7 @@ pub fn serve(cfg: Config) -> Result<()> {
         found: AtomicU64::new(0),
         started: Instant::now(),
         sandbox_status,
+        audit,
     });
 
     let (tx, rx) = mpsc::sync_channel::<ClientStream>(threads * 4);
@@ -1021,6 +1043,7 @@ pub fn serve(cfg: Config) -> Result<()> {
                 #[cfg(unix)]
                 ClientStream::ClamdUnix(u) => handle_clamd(ClamdConn::Unix(u), &sh),
                 ClientStream::ClamdTcp(t) => handle_clamd(ClamdConn::Tcp(t), &sh),
+                ClientStream::IcapTcp(t) => crate::icap::handle_icap(t, &sh),
             };
             if let Err(e) = res {
                 log(&format!("connection error: {e:#}"));
@@ -1106,6 +1129,19 @@ pub fn serve(cfg: Config) -> Result<()> {
                 let _ = s.set_write_timeout(Some(timeout));
                 let _ = s.set_nodelay(true);
                 if tx.send(ClientStream::ClamdTcp(s)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    if let Some(l) = icap_tcp {
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let _ = s.set_read_timeout(Some(timeout));
+                let _ = s.set_write_timeout(Some(timeout));
+                let _ = s.set_nodelay(true);
+                if tx.send(ClientStream::IcapTcp(s)).is_err() {
                     return;
                 }
             }

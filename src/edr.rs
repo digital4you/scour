@@ -340,22 +340,132 @@ pub fn scan_process_tree(all_users: bool) -> Vec<ProcessFinding> {
     findings
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn scan_process_tree(_all_users: bool) -> Vec<ProcessFinding> {
+    use std::process::Command;
+    let my_pid = std::process::id();
+    let Ok(out) = Command::new("ps").args(["-axo", "pid=,ppid=,stat=,comm=,args="]).output() else {
+        return Vec::new();
+    };
+    struct MacProc {
+        pid: u32,
+        ppid: u32,
+        state: String,
+        comm: String,
+        cmdline: String,
+    }
+    let mut procs: HashMap<u32, MacProc> = HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(p), Some(pp), Some(st), Some(cm)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (p.parse::<u32>(), pp.parse::<u32>()) else { continue };
+        let args = parts.collect::<Vec<_>>().join(" ");
+        let short_comm = cm.rsplit('/').next().unwrap_or(cm).to_string();
+        procs.insert(
+            pid,
+            MacProc {
+                pid,
+                ppid,
+                state: st.to_string(),
+                comm: short_comm,
+                cmdline: if args.is_empty() { cm.to_string() } else { args },
+            },
+        );
+    }
+
+    let ts = now_unix();
+    let mut findings = Vec::new();
+    for p in procs.values() {
+        if p.pid <= 2 || p.pid == my_pid {
+            continue;
+        }
+        if PROTECTED_COMMS.iter().any(|c| p.comm.eq_ignore_ascii_case(c))
+            || matches!(p.comm.as_str(), "launchd" | "WindowServer" | "Finder" | "Dock")
+        {
+            continue;
+        }
+        let parent_comm = procs.get(&p.ppid).map(|par| par.comm.clone()).unwrap_or_default();
+        let comm_l = p.comm.to_ascii_lowercase();
+        let pcomm_l = parent_comm.to_ascii_lowercase();
+        let cmd_l = p.cmdline.to_ascii_lowercase();
+        let mut score = 0u32;
+        let mut signals = Vec::new();
+
+        if (BROWSER_OR_VIEWER.iter().any(|b| pcomm_l.contains(b)) || pcomm_l == "safari" || pcomm_l == "preview")
+            && SHELL_OR_LOLBIN.iter().any(|s| comm_l == *s)
+        {
+            score += 70;
+            signals.push(format!("browser_or_viewer_spawns_shell ({parent_comm} -> {})", p.comm));
+        }
+        let pipes_to_shell = cmd_l.contains("| sh") || cmd_l.contains("| bash") || cmd_l.contains("| zsh") || cmd_l.contains("| python");
+        if cmd_l.contains("/dev/tcp/")
+            || (cmd_l.contains("base64") && pipes_to_shell)
+            || ((cmd_l.contains("curl ") || cmd_l.contains("wget ")) && pipes_to_shell)
+            || cmd_l.contains("osascript -e") && (cmd_l.contains("password") || cmd_l.contains("keychain"))
+        {
+            score += 70;
+            signals.push("suspicious_shell_or_osascript_pipeline".into());
+        }
+        if cmd_l.contains("dyld_insert_libraries=") {
+            score += 80;
+            signals.push("dyld_insert_libraries_hijack".into());
+        }
+        if cmd_l.starts_with("/tmp/") || cmd_l.starts_with("/private/tmp/") {
+            score += 55;
+            signals.push("tmp_executable".into());
+        }
+        if score >= 55 {
+            findings.push(ProcessFinding {
+                pid: p.pid,
+                ppid: p.ppid,
+                comm: p.comm.clone(),
+                parent_comm,
+                exe: p.cmdline.split_whitespace().next().unwrap_or("").to_string(),
+                cmdline: p.cmdline.chars().take(240).collect(),
+                state: p.state.clone(),
+                score: score.min(100),
+                signals,
+                frozen: p.state.starts_with('T'),
+                timestamp: ts,
+            });
+        }
+    }
+    findings.sort_by(|a, b| b.score.cmp(&a.score));
+    findings
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn scan_process_tree(_all_users: bool) -> Vec<ProcessFinding> {
     Vec::new()
 }
 
 /// Safely freeze (`SIGSTOP`), resume (`SIGCONT`), or terminate (`SIGKILL`) a user-owned process.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn control_process(pid: u32, action: &str) -> Result<String> {
     if pid <= 2 || pid == std::process::id() {
         bail!("refusing to signal protected PID {pid}");
     }
+    #[cfg(target_os = "linux")]
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .with_context(|| format!("PID {pid} not found"))?
         .trim()
         .to_string();
-    if PROTECTED_COMMS.iter().any(|c| comm.eq_ignore_ascii_case(c)) {
+    #[cfg(not(target_os = "linux"))]
+    let comm = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("PID {pid} not found"))?;
+    let short = comm.rsplit('/').next().unwrap_or(&comm);
+    if PROTECTED_COMMS.iter().any(|c| short.eq_ignore_ascii_case(c))
+        || matches!(short, "launchd" | "WindowServer" | "Finder" | "Dock")
+    {
         bail!("refusing to signal protected system process {comm} (PID {pid})");
     }
     let sig = match action.trim().to_ascii_lowercase().as_str() {
@@ -371,9 +481,9 @@ pub fn control_process(pid: u32, action: &str) -> Result<String> {
     Ok(format!("{action} sent to {comm} (PID {pid})"))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn control_process(_pid: u32, _action: &str) -> Result<String> {
-    bail!("process control is only supported on Linux")
+    bail!("process control requires Linux or macOS")
 }
 
 /// Scan readable anonymous/executable memory segments of a live Linux process (`/proc/<pid>/mem`)
@@ -588,7 +698,7 @@ pub fn run_fanotify_gate(
                     let mut file = unsafe { std::fs::File::from_raw_fd(meta.fd) };
                     let mut data = Vec::new();
                     use std::io::Read;
-                    let _ = file.by_ref().take(16 << 20).read_to_end(&mut data);
+                    let _ = std::io::Read::by_ref(&mut file).take(16 << 20).read_to_end(&mut data);
                     // Prevent double-close: we still need meta.fd to send FanotifyResponse, so forget file after reading?
                     // Wait: better to dup or read via pread without closing meta.fd!
                     let _ = std::mem::ManuallyDrop::new(file);
@@ -640,6 +750,216 @@ pub fn run_fanotify_gate(
     _enforce_block: bool,
 ) -> Result<()> {
     bail!("fanotify kernel gate is only supported on Linux")
+}
+
+/// Privileged Linux real-time Kernel Sensor (`scour sensor`):
+/// Runs `fanotify` (`FAN_OPEN_EXEC_PERM`) with zero 5-second polling blind spot and streams
+/// real-time execution & block events as NDJSON over a Unix domain socket (`socket_path`,
+/// default `/run/scour-sensor/sensor.sock`, mode `0666` read-only broadcast) so unprivileged
+/// `scour agent` instances immediately observe millisecond-lived process executions.
+#[cfg(target_os = "linux")]
+pub fn run_kernel_sensor(
+    db: &crate::db::Db,
+    ml: Option<&crate::ml::MlBundle>,
+    watch_mounts: &[std::path::PathBuf],
+    socket_path: &Path,
+    enforce_block: bool,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{Arc, Mutex};
+
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("binding sensor socket {}", socket_path.display()))?;
+    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666));
+
+    let subscribers: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let subs = subscribers.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let _ = s.set_nonblocking(true);
+                if let Ok(mut g) = subs.lock()
+                    && g.len() < 16
+                {
+                    g.push(s);
+                }
+            }
+        });
+    }
+
+    let broadcast = |line: String| {
+        if let Ok(mut g) = subscribers.lock() {
+            g.retain_mut(|s| writeln!(s, "{line}").is_ok());
+        }
+    };
+
+    const FAN_CLOEXEC: u32 = 0x0000_0001;
+    const FAN_CLASS_CONTENT: u32 = 0x0000_0004;
+    const FAN_MARK_ADD: u32 = 0x0000_0001;
+    const FAN_MARK_MOUNT: u32 = 0x0000_0010;
+    const FAN_OPEN_EXEC_PERM: u64 = 0x0004_0000;
+    const FAN_ALLOW: u32 = 0x01;
+    const FAN_DENY: u32 = 0x02;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FanMeta {
+        event_len: u32,
+        vers: u8,
+        reserved: u8,
+        metadata_len: u16,
+        mask: u64,
+        fd: i32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct FanResp {
+        fd: i32,
+        response: u32,
+    }
+
+    let fan_fd = unsafe {
+        libc::fanotify_init(
+            FAN_CLOEXEC | FAN_CLASS_CONTENT,
+            (libc::O_RDONLY | libc::O_LARGEFILE) as u32,
+        )
+    };
+    if fan_fd < 0 {
+        bail!(
+            "fanotify_init failed (requires root / CAP_SYS_ADMIN): {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    let targets: Vec<&Path> = if watch_mounts.is_empty() {
+        vec![Path::new("/")]
+    } else {
+        watch_mounts.iter().map(|p| p.as_path()).collect()
+    };
+    for p in &targets {
+        let c = CString::new(p.as_os_str().as_bytes())?;
+        let rc = unsafe {
+            libc::fanotify_mark(
+                fan_fd,
+                FAN_MARK_ADD | FAN_MARK_MOUNT,
+                FAN_OPEN_EXEC_PERM,
+                libc::AT_FDCWD,
+                c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            unsafe { libc::close(fan_fd) };
+            bail!("fanotify_mark({}) failed: {}", p.display(), std::io::Error::last_os_error());
+        }
+    }
+
+    eprintln!(
+        "scour sensor: fanotify kernel exec sensor streaming on {} (enforce={enforce_block})",
+        socket_path.display()
+    );
+
+    let my_pid = std::process::id() as i32;
+    let limits = crate::engine::Limits::default();
+    let mut buf = vec![0u8; 64 << 10];
+    let q = crate::http::json_escape;
+
+    loop {
+        let n = unsafe { libc::read(fan_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            unsafe { libc::close(fan_fd) };
+            bail!("fanotify read failed: {err}");
+        }
+        let mut off = 0usize;
+        let total = n as usize;
+        while off + std::mem::size_of::<FanMeta>() <= total {
+            let meta = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const FanMeta) };
+            if meta.event_len == 0 {
+                break;
+            }
+            let mut allow = true;
+            if meta.fd >= 0 {
+                if meta.pid != my_pid {
+                    let proc_path = std::fs::read_link(format!("/proc/self/fd/{}", meta.fd))
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "<unknown>".into());
+                    let comm = std::fs::read_to_string(format!("/proc/{}/comm", meta.pid))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    let mut file = unsafe { std::fs::File::from_raw_fd(meta.fd) };
+                    let mut data = Vec::new();
+                    use std::io::Read;
+                    let _ = std::io::Read::by_ref(&mut file).take(16 << 20).read_to_end(&mut data);
+                    let _ = std::mem::ManuallyDrop::new(file);
+                    if !data.is_empty() {
+                        let mut scanner = crate::engine::Scanner::new(db, &limits);
+                        if let Some(b) = ml {
+                            scanner.check_ml(b, crate::url::extract::Policy::Alert);
+                        }
+                        let rep = scanner.scan_report(&data, false);
+                        if !rep.matches.is_empty() {
+                            if enforce_block {
+                                allow = false;
+                            }
+                            let ms = rep.matches.iter().map(|m| q(m)).collect::<Vec<_>>().join(",");
+                            broadcast(format!(
+                                "{{\"type\":\"sensor_exec_alert\",\"pid\":{},\"comm\":{},\"path\":{},\"blocked\":{},\"matches\":[{ms}],\"timestamp\":{}}}",
+                                meta.pid,
+                                q(&comm),
+                                q(&proc_path),
+                                !allow,
+                                now_unix()
+                            ));
+                        } else if proc_path.starts_with("/tmp/") || proc_path.starts_with("/dev/shm/") {
+                            broadcast(format!(
+                                "{{\"type\":\"sensor_tmp_exec\",\"pid\":{},\"comm\":{},\"path\":{},\"blocked\":false,\"timestamp\":{}}}",
+                                meta.pid,
+                                q(&comm),
+                                q(&proc_path),
+                                now_unix()
+                            ));
+                        }
+                    }
+                }
+                let resp = FanResp {
+                    fd: meta.fd,
+                    response: if allow { FAN_ALLOW } else { FAN_DENY },
+                };
+                unsafe {
+                    libc::write(
+                        fan_fd,
+                        &resp as *const FanResp as *const libc::c_void,
+                        std::mem::size_of::<FanResp>(),
+                    );
+                    libc::close(meta.fd);
+                }
+            }
+            off += meta.event_len as usize;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_kernel_sensor(
+    _db: &crate::db::Db,
+    _ml: Option<&crate::ml::MlBundle>,
+    _watch_mounts: &[std::path::PathBuf],
+    _socket_path: &Path,
+    _enforce_block: bool,
+) -> Result<()> {
+    bail!("fanotify kernel sensor is only supported on Linux")
 }
 
 /// Parse `/proc/<pid>/stat` safely even when `comm` contains spaces or parentheses.

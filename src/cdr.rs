@@ -99,21 +99,9 @@ pub fn sanitize(data: &[u8], opts: &CdrOptions) -> Result<CdrResult> {
         });
     }
 
-    // 2. PDF Documents
-    if memchr::memmem::find(&data[..data.len().min(1024)], b"%PDF-").is_some() {
-        let sanitized = sanitize_pdf(data, opts, &mut actions);
-        return Ok(CdrResult {
-            format: "pdf",
-            content_type: "application/pdf",
-            original_len: data.len(),
-            modified: sanitized != data,
-            sanitized,
-            actions,
-            prompt_report,
-        });
-    }
-
-    // 3. Office OOXML (DOCX / XLSX / PPTX / macro-enabled)
+    // 2. Office OOXML (DOCX / XLSX / PPTX), OpenDocument (ODT / ODS / ODP), or Recursive ZIP CDR
+    // Checked BEFORE `%PDF-` prefix scan so a stored ZIP containing an embedded PDF is not
+    // misclassified as a raw PDF document. Malformed `PK\x03\x04` polyglot prefixes fall through.
     if data.starts_with(b"PK\x03\x04") {
         if let Some((fmt_name, ct)) = detect_ooxml(data) {
             let sanitized = sanitize_ooxml(data, opts, &mut actions)?;
@@ -127,6 +115,43 @@ pub fn sanitize(data: &[u8], opts: &CdrOptions) -> Result<CdrResult> {
                 prompt_report,
             });
         }
+        if let Some((fmt_name, ct)) = detect_odf(data) {
+            let sanitized = sanitize_odf(data, opts, &mut actions)?;
+            return Ok(CdrResult {
+                format: fmt_name,
+                content_type: ct,
+                original_len: data.len(),
+                modified: sanitized != data,
+                sanitized,
+                actions,
+                prompt_report,
+            });
+        }
+        if let Ok(sanitized) = sanitize_zip_recursive(data, opts, 0, &mut actions) {
+            return Ok(CdrResult {
+                format: "zip",
+                content_type: "application/zip",
+                original_len: data.len(),
+                modified: sanitized != data,
+                sanitized,
+                actions,
+                prompt_report,
+            });
+        }
+    }
+
+    // 3. PDF Documents
+    if memchr::memmem::find(&data[..data.len().min(1024)], b"%PDF-").is_some() {
+        let sanitized = sanitize_pdf(data, opts, &mut actions);
+        return Ok(CdrResult {
+            format: "pdf",
+            content_type: "application/pdf",
+            original_len: data.len(),
+            modified: sanitized != data,
+            sanitized,
+            actions,
+            prompt_report,
+        });
     }
 
     // 4. SVG / HTML
@@ -167,7 +192,7 @@ pub fn sanitize(data: &[u8], opts: &CdrOptions) -> Result<CdrResult> {
         });
     }
 
-    bail!("unsupported CDR format (supported: PNG, JPEG, GIF, BMP, TIFF, WebP, PDF, DOCX/XLSX/PPTX, SVG, HTML, UTF-8 text)")
+    bail!("unsupported CDR format (supported: PNG, JPEG, GIF, BMP, TIFF, WebP, PDF, DOCX/XLSX/PPTX, ODT/ODS/ODP, ZIP, SVG, HTML, UTF-8 text)")
 }
 
 fn detect_image(data: &[u8]) -> Option<(&'static str, &'static str, ImageFormat)> {
@@ -382,6 +407,208 @@ fn detect_ooxml(data: &[u8]) -> Option<(&'static str, &'static str)> {
         }
     }
     if has_ct { kind } else { None }
+}
+
+fn detect_odf(data: &[u8]) -> Option<(&'static str, &'static str)> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(data)).ok()?;
+    let mut mime = String::new();
+    if let Ok(e) = archive.by_name("mimetype") {
+        let _ = e.take(128).read_to_string(&mut mime);
+    }
+    let m = mime.trim().to_ascii_lowercase();
+    if m.contains("opendocument.text") {
+        Some(("odt", "application/vnd.oasis.opendocument.text"))
+    } else if m.contains("opendocument.spreadsheet") {
+        Some(("ods", "application/vnd.oasis.opendocument.spreadsheet"))
+    } else if m.contains("opendocument.presentation") {
+        Some(("odp", "application/vnd.oasis.opendocument.presentation"))
+    } else {
+        None
+    }
+}
+
+fn sanitize_odf(data: &[u8], opts: &CdrOptions, actions: &mut Vec<String>) -> Result<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(data)).context("opening ODF archive")?;
+    if archive.len() > MAX_OOXML_ENTRIES {
+        bail!("ODF archive has {} entries (exceeds limit {})", archive.len(), MAX_OOXML_ENTRIES);
+    }
+    let mut out_buf = Cursor::new(Vec::with_capacity(data.len()));
+    let mut writer = zip::ZipWriter::new(&mut out_buf);
+    let mut total_unpacked = 0u64;
+    let mut dropped_macros = 0usize;
+    let mut dropped_external = 0usize;
+    let mut stripped_comments = 0usize;
+    let mut stripped_unicode = 0usize;
+
+    // Write `mimetype` uncompressed first per ODF specification
+    if let Ok(e) = archive.by_name("mimetype") {
+        let mut mb = Vec::new();
+        e.take(256).read_to_end(&mut mb)?;
+        let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("mimetype", stored)?;
+        writer.write_all(&mb)?;
+    }
+
+    static RE_ODF_EXT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_ext = RE_ODF_EXT.get_or_init(|| {
+        regex::Regex::new(r#"(?i)xlink:href\s*=\s*"(?:https?|ftp|file|smb)://[^"]*""#).unwrap()
+    });
+    static RE_ODF_SCRIPT_EVT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_evt = RE_ODF_SCRIPT_EVT.get_or_init(|| {
+        regex::Regex::new(r#"(?is)<script:event-listener\b[^>]*/>"#).unwrap()
+    });
+
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        let Ok(raw_name) = entry.name() else { continue };
+        let name = raw_name.into_owned();
+        let lower = name.to_ascii_lowercase();
+        if lower == "mimetype" {
+            continue;
+        }
+        // Drop StarBasic macros, script packages, and embedded OLE objects
+        if lower.starts_with("basic/")
+            || lower.starts_with("scripts/")
+            || lower.starts_with("dialogs/")
+            || lower.starts_with("object ")
+            || lower.contains("/objectreplacements/")
+            || lower.starts_with("objectreplacements/")
+        {
+            dropped_macros += 1;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.take(8 << 20).read_to_end(&mut bytes)?;
+        total_unpacked = total_unpacked.saturating_add(bytes.len() as u64);
+        if total_unpacked > MAX_OOXML_TOTAL_BYTES {
+            bail!("ODF unpacked payload exceeds {} byte CDR safety cap", MAX_OOXML_TOTAL_BYTES);
+        }
+
+        if lower.ends_with(".xml") {
+            let xml = String::from_utf8_lossy(&bytes);
+            let (no_c, nc) = strip_xml_comments(&xml);
+            stripped_comments += nc;
+            let mut s = no_c;
+            if re_evt.is_match(&s) {
+                s = re_evt.replace_all(&s, "").into_owned();
+                dropped_macros += 1;
+            }
+            if (opts.strict || lower.contains("content.xml") || lower.contains("settings.xml"))
+                && re_ext.is_match(&s)
+            {
+                let cnt = re_ext.find_iter(&s).count();
+                dropped_external += cnt;
+                s = re_ext.replace_all(&s, "xlink:href=\"#blocked\"").into_owned();
+            }
+            let (no_dde, _) = strip_ooxml_dde(&s);
+            let (clean_u, nu) = if opts.strip_prompts {
+                crate::prompt_shield::strip_invisible_unicode(&no_dde)
+            } else {
+                (no_dde, 0)
+            };
+            stripped_unicode += nu;
+            bytes = clean_u.into_bytes();
+        }
+
+        let file_opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file(&name, file_opts)?;
+        writer.write_all(&bytes)?;
+    }
+
+    writer.finish()?;
+    if dropped_macros > 0 {
+        actions.push(format!("odf_removed_{dropped_macros}_macro_script_object_parts"));
+    }
+    if dropped_external > 0 {
+        actions.push(format!("odf_neutralized_{dropped_external}_external_links"));
+    }
+    if stripped_comments > 0 {
+        actions.push(format!("odf_stripped_{stripped_comments}_xml_comments"));
+    }
+    if stripped_unicode > 0 {
+        actions.push(format!("odf_stripped_{stripped_unicode}_invisible_unicode_chars"));
+    }
+    actions.push("odf_rebuilt_clean_zip_container".into());
+    Ok(out_buf.into_inner())
+}
+
+const MAX_ZIP_CDR_DEPTH: usize = 3;
+const MAX_ZIP_CDR_ENTRIES: usize = 256;
+
+fn sanitize_zip_recursive(
+    data: &[u8],
+    opts: &CdrOptions,
+    depth: usize,
+    actions: &mut Vec<String>,
+) -> Result<Vec<u8>> {
+    if depth >= MAX_ZIP_CDR_DEPTH {
+        bail!("ZIP CDR max recursion depth reached");
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(data)).context("opening ZIP archive")?;
+    if archive.is_empty() || archive.len() > MAX_ZIP_CDR_ENTRIES {
+        bail!("ZIP entry count {} outside CDR bounds", archive.len());
+    }
+    let mut out_buf = Cursor::new(Vec::with_capacity(data.len()));
+    let mut writer = zip::ZipWriter::new(&mut out_buf);
+    let mut total_unpacked = 0u64;
+    let mut sanitized_members = 0usize;
+    let mut passthrough_members = 0usize;
+
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        let Ok(raw_name) = entry.name() else { continue };
+        let name = raw_name.into_owned();
+        if entry.is_dir() {
+            let file_opts = SimpleFileOptions::default();
+            writer.add_directory(&name, file_opts)?;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.take(16 << 20).read_to_end(&mut bytes)?;
+        total_unpacked = total_unpacked.saturating_add(bytes.len() as u64);
+        if total_unpacked > MAX_OOXML_TOTAL_BYTES {
+            bail!("ZIP unpacked payload exceeds {} byte CDR safety cap", MAX_OOXML_TOTAL_BYTES);
+        }
+
+        let clean_bytes = if bytes.starts_with(b"PK\x03\x04")
+            && detect_ooxml(&bytes).is_none()
+            && detect_odf(&bytes).is_none()
+            && depth + 1 < MAX_ZIP_CDR_DEPTH
+        {
+            let mut sub_acts = Vec::new();
+            match sanitize_zip_recursive(&bytes, opts, depth + 1, &mut sub_acts) {
+                Ok(sb) => {
+                    if sb != bytes {
+                        sanitized_members += 1;
+                    }
+                    sb
+                }
+                Err(_) => {
+                    passthrough_members += 1;
+                    bytes
+                }
+            }
+        } else if let Ok(res) = sanitize(&bytes, opts) {
+            if res.modified {
+                sanitized_members += 1;
+                actions.push(format!("zip_member_{}:{}", name.replace('/', "_"), res.format));
+            }
+            res.sanitized
+        } else {
+            passthrough_members += 1;
+            bytes
+        };
+
+        let file_opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file(&name, file_opts)?;
+        writer.write_all(&clean_bytes)?;
+    }
+
+    writer.finish()?;
+    actions.push(format!(
+        "zip_rebuilt_sanitized_{sanitized_members}_passthrough_{passthrough_members}"
+    ));
+    Ok(out_buf.into_inner())
 }
 
 fn sanitize_ooxml(data: &[u8], opts: &CdrOptions, actions: &mut Vec<String>) -> Result<Vec<u8>> {
@@ -709,5 +936,50 @@ mod tests {
         assert_eq!(r_svg.format, "svg");
         let s_out = String::from_utf8(r_svg.sanitized).unwrap();
         assert!(!s_out.contains("<script") && !s_out.contains("onload") && !s_out.contains("javascript:"));
+
+        // 5. ODT with StarBasic macro + external link
+        let mut odt = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut odt);
+            let o = SimpleFileOptions::default();
+            z.start_file("mimetype", o).unwrap();
+            z.write_all(b"application/vnd.oasis.opendocument.text").unwrap();
+            z.start_file("Basic/Standard/Module1.xml", o).unwrap();
+            z.write_all(b"Sub AutoExec\nShell(\"sh\")\nEnd Sub").unwrap();
+            z.start_file("content.xml", o).unwrap();
+            z.write_all(b"<office:doc><script:event-listener script:event-name=\"dom:load\"/><draw:a xlink:href=\"http://evil.test/steal\"/></office:doc>").unwrap();
+            z.finish().unwrap();
+        }
+        let r_odt = sanitize(&odt.into_inner(), &CdrOptions::default()).unwrap();
+        assert_eq!(r_odt.format, "odt");
+        assert!(r_odt.modified);
+        let mut zodt = zip::ZipArchive::new(Cursor::new(&r_odt.sanitized)).unwrap();
+        assert!(zodt.by_name("Basic/Standard/Module1.xml").is_err());
+        let mut cxml = String::new();
+        zodt.by_name("content.xml").unwrap().read_to_string(&mut cxml).unwrap();
+        assert!(!cxml.contains("evil.test") && !cxml.contains("event-listener"));
+
+        // 6. Recursive ZIP (Stored + Deflated) containing exploit PDF + polyglot PNG
+        let mut outer = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut outer);
+            let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            z.start_file("invoice.pdf", stored).unwrap();
+            z.write_all(pdf).unwrap();
+            let defl = SimpleFileOptions::default();
+            z.start_file("logo.png", defl).unwrap();
+            z.write_all(&png).unwrap();
+            z.finish().unwrap();
+        }
+        let r_zip = sanitize(&outer.into_inner(), &CdrOptions::default()).unwrap();
+        assert_eq!(r_zip.format, "zip");
+        assert!(r_zip.modified);
+        let mut zout = zip::ZipArchive::new(Cursor::new(&r_zip.sanitized)).unwrap();
+        let mut cleaned_pdf = Vec::new();
+        zout.by_name("invoice.pdf").unwrap().read_to_end(&mut cleaned_pdf).unwrap();
+        assert!(memchr::memmem::find(&cleaned_pdf, b"J#61vaScript").is_none());
+        let mut cleaned_png = Vec::new();
+        zout.by_name("logo.png").unwrap().read_to_end(&mut cleaned_png).unwrap();
+        assert!(memchr::memmem::find(&cleaned_png, b"<?php").is_none());
     }
 }

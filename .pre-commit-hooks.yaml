@@ -1,0 +1,7 @@
+- id: scour-ci-check
+  name: Scour malware, Trojan Source BiDi & prompt-injection gate
+  description: Scans staged files for malware, zero-day script ML, BiDi Trojan Source overrides, and invisible Unicode steganography.
+  entry: scour ci-check
+  language: system
+  pass_filenames: true
+  types: [file]

@@ -162,3 +162,10 @@ path = "fuzz_targets/fuzz_ar_rpm_lz4.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_v090"
+path = "fuzz_targets/fuzz_v090.rs"
+test = false
+doc = false
+bench = false

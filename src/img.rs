@@ -44,6 +44,58 @@ impl Drop for ImagePermit<'_> {
     }
 }
 
+/// Hardened image decode shared with `qr` and `cdr`: enforces dimension/allocation caps,
+/// pre-validates JPEG/PNG/TIFF headers against upstream decoder panics, and wraps decoding
+/// in `catch_unwind` so malformed/fuzzed images never abort the scanner.
+pub(crate) fn safe_decode_image(data: &[u8], max_pixels: u64) -> Option<DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format().ok()?;
+    let format = reader.format();
+    if format == Some(ImageFormat::Jpeg) && !jpeg_safe_for_zune(data) {
+        return None;
+    }
+    if format == Some(ImageFormat::Png) && !png_safe_for_decoder(data) {
+        return None;
+    }
+    let is_tiff = format == Some(ImageFormat::Tiff);
+    if is_tiff && !tiff_safe_for_decoder(data) {
+        return None;
+    }
+    let mut limits = ImgLimits::default();
+    limits.max_image_width = Some(MAX_IMG_DIM);
+    limits.max_image_height = Some(MAX_IMG_DIM);
+    limits.max_alloc = Some(MAX_IMG_ALLOC);
+    reader.limits(limits.clone());
+    let mut decoder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.into_decoder().ok())).ok()??;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || w > MAX_IMG_DIM || h > MAX_IMG_DIM {
+        return None;
+    }
+    let pixels = u64::from(w) * u64::from(h);
+    if max_pixels != 0 && pixels > max_pixels {
+        return None;
+    }
+    let decoded_bytes = decoder.total_bytes();
+    limits.reserve(decoded_bytes).ok()?;
+    let (color, original) = (decoder.color_type(), decoder.original_color_type());
+    let tiff = if is_tiff {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| direct_tiff(data, color, original, decoded_bytes, &limits))).ok()?
+    } else {
+        None
+    };
+    if tiff.is_none() {
+        decoder.set_limits(limits).ok()?;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match tiff {
+        Some(tiff) => {
+            drop(decoder);
+            read_direct_tiff(tiff, color, original, w, h)
+        }
+        None => DynamicImage::from_decoder(decoder).ok(),
+    }))
+    .ok()??
+    .into()
+}
+
 /// Compute ClamAV's 64-bit perceptual image fuzzy hash (`fuzzy_img#...`).
 ///
 /// Pipeline (matching ClamAV `libclamav_rust/src/fuzzy_hash.rs`):

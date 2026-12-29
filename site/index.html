@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Scour — Low-Memory ClamAV (clamd) Alternative in Pure Rust (~6 MiB RAM)</title>
+  <meta name="description" content="Scour is a fast, open-source, drop-in ClamAV (clamd) and ClamTk alternative written in pure Rust. Uses ~6 MiB idle RAM instead of ~1 GiB, starts in 10 ms, speaks HTTP REST, clamd INSTREAM, and RFC 3507 ICAP/1.0, and runs inside Linux Landlock or macOS Seatbelt." />
+  <meta name="keywords" content="ClamAV alternative, clamd replacement, low memory antivirus, ClamTk alternative, Linux antivirus, macOS antivirus, Nextcloud ClamAV alternative, Rspamd antivirus, Squid ICAP antivirus, Rust malware scanner, CDR file sanitizer" />
+  <link rel="canonical" href="https://digital4you.github.io/scour/" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Scour — Low-Memory ClamAV (clamd) Alternative in Pure Rust" />
+  <meta property="og:description" content="6 MiB idle RAM vs ~1 GiB clamd (161x less). 10 ms startup. Drop-in clamd INSTREAM, HTTP REST, RFC 3507 ICAP/1.0, pure-Rust CDR, QR quishing decoder, and Linux/macOS desktop GUI." />
+  <meta property="og:url" content="https://digital4you.github.io/scour/" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Scour — Drop-In ClamAV Alternative Using 6 MiB RAM" />
+  <meta name="twitter:description" content="Pure-Rust ClamAV-compatible malware scanner, CDR sanitizer, ICAP/1.0 gateway, and zero-cloud Linux/macOS antivirus GUI." />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Scour",
+        "alternateName": ["scour-desktop", "Scour Antivirus"],
+        "applicationCategory": "SecurityApplication",
+        "operatingSystem": "Linux, macOS, Windows",
+        "license": "https://www.apache.org/licenses/LICENSE-2.0",
+        "softwareVersion": "0.9.0",
+        "url": "https://digital4you.github.io/scour/",
+        "codeRepository": "https://github.com/digital4you/scour",
+        "description": "Fast, low-memory, pure-Rust ClamAV (clamd) and ClamTk alternative using ~6 MiB idle RAM instead of ~1 GiB, with HTTP REST, clamd INSTREAM, ICAP/1.0, Landlock/Seatbelt sandboxing, pure-Rust CDR, QR quishing decoding, and offline zero-day ML.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Is Scour a drop-in alternative to ClamAV and clamd?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes for stateless streaming workloads. Scour compiles official ClamAV signature databases (99.9998% parity) plus YARA and hash feeds into a memory-mapped .scdb file and speaks the clamd INSTREAM and FILDES protocol used by Nextcloud, Postfix, Rspamd, Amavis, and Mailcow, alongside HTTP/1.1 REST and RFC 3507 ICAP/1.0."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Why does ClamAV use ~1 GiB of RAM while Scour uses ~6 MiB?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "clamd decompresses and builds heap data structures in anonymous RAM on every start (~969 MiB idle, spiking to ~1.9 GiB during reloads). Scour compiles signatures offline into a flat read-only memory-mapped .scdb with 64-bit word-blocked Bloom filters and trigger-only logical indexing, keeping idle resident memory around 6-9 MiB (<1 MiB anonymous) with zero-downtime atomic reloads."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can Scour replace ClamTk on Linux or run on macOS?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. scour-desktop is a native GPU-accelerated antivirus UI (Linux Wayland/X11 and macOS Apple Silicon Metal) with real-time folder and USB protection, a forensic quarantine vault with CDR Disarm and Restore, Landlock/Seatbelt Vault Shield, behavioral EDR, and a Zero-Cloud browser companion."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does Scour send scanned files or URLs to any cloud service?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Scanning, CDR sanitization, QR decoding, URL blocklist lookup, AI prompt-injection detection, and embedded MalConv-Nano zero-day ML run 100% locally with zero outbound network access inside the Landlock-sandboxed scanner worker."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #080d17;
+      --surface: #0f1726;
+      --surface-2: #152136;
+      --border: #22324d;
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #22d3ee;
+      --accent-soft: rgba(34, 211, 238, 0.12);
+      --safe: #34d399;
+      --warn: #fbbf24;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(900px 420px at 80% -10%, rgba(34, 211, 238, 0.10), transparent 65%),
+        radial-gradient(700px 360px at 10% 0%, rgba(52, 211, 153, 0.07), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 22px; }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      background: rgba(8, 13, 23, 0.85);
+      backdrop-filter: blur(10px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 62px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 17px;
+      color: var(--text);
+      letter-spacing: -0.02em;
+    }
+    .brand-badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid rgba(34, 211, 238, 0.35);
+    }
+    .nav-links { display: flex; gap: 20px; font-size: 14px; color: var(--muted); }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+
+    .hero { padding: 72px 0 44px; }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--safe);
+      background: rgba(52, 211, 153, 0.10);
+      border: 1px solid rgba(52, 211, 153, 0.30);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0 0 18px;
+      font-size: clamp(32px, 5vw, 52px);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      max-width: 860px;
+    }
+    h1 span { color: var(--accent); }
+    .lead {
+      font-size: clamp(16px, 2vw, 19px);
+      color: var(--muted);
+      max-width: 760px;
+      margin: 0 0 28px;
+    }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 36px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 14px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn:hover { border-color: var(--accent); text-decoration: none; background: var(--surface-2); }
+    .btn.primary {
+      background: var(--accent);
+      color: #04131c;
+      border-color: var(--accent);
+    }
+    .btn.primary:hover { background: #38e0fa; }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+      gap: 14px;
+      margin: 12px 0 48px;
+    }
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+    }
+    .metric-val {
+      font-family: var(--mono);
+      font-size: 28px;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.15;
+    }
+    .metric-val em { font-style: normal; color: var(--safe); }
+    .metric-label { font-size: 13px; color: var(--muted); margin-top: 6px; }
+
+    section { padding: 44px 0; border-top: 1px solid rgba(34, 50, 77, 0.55); }
+    h2 {
+      margin: 0 0 10px;
+      font-size: clamp(22px, 3vw, 30px);
+      letter-spacing: -0.02em;
+    }
+    .section-sub { color: var(--muted); margin: 0 0 24px; max-width: 740px; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 13px 16px; text-align: left; border-bottom: 1px solid rgba(34, 50, 77, 0.65); }
+    th {
+      font-family: var(--mono);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      background: rgba(21, 33, 54, 0.7);
+    }
+    tr:last-child td { border-bottom: none; }
+    td.good { color: var(--safe); font-weight: 600; }
+
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .tab-btn {
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      color: #04131c;
+      background: var(--accent);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .code-box {
+      position: relative;
+      background: #060a12;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      overflow-x: auto;
+    }
+    pre {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      color: #dbe7f5;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 16px; color: var(--text); }
+    .card p { margin: 0; font-size: 14px; color: var(--muted); }
+
+    details {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      margin-bottom: 10px;
+    }
+    summary { cursor: pointer; font-weight: 600; font-size: 15px; }
+    details p { margin: 10px 0 0; color: var(--muted); font-size: 14px; }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 28px 0 48px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .disclaimer { font-size: 12px; color: #71839c; margin-top: 10px; }
+    @media (max-width: 640px) {
+      .nav-links { display: none; }
+      .hero { padding-top: 42px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <div class="brand">
+        <span>scour</span>
+        <span class="brand-badge">v0.9.0 · Apache-2.0</span>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#migrate">Replace ClamAV</a>
+        <a href="#capabilities">Beyond Signatures</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/digital4you/scour">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero" style="border-top:none;">
+      <div class="eyebrow">Pure Rust · Zero Cloud Telemetry · Linux Landlock &amp; macOS Seatbelt</div>
+      <h1>The low-memory <span>ClamAV alternative</span> built in pure Rust.</h1>
+      <p class="lead">
+        Drop-in compatible with official ClamAV® signatures, YARA rules, <code>clamd INSTREAM</code>,
+        <strong>HTTP/1.1 REST</strong>, and <strong>RFC 3507 ICAP/1.0</strong> — using
+        <strong>~6 MiB idle RAM</strong> instead of ~1 GiB, starting in <strong>10 ms</strong>,
+        with a native Linux &amp; macOS desktop antivirus GUI (<code>scour-desktop</code>) to replace ClamTk.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/digital4you/scour">View scour Engine on GitHub</a>
+        <a class="btn" href="https://github.com/digital4you/scour-desktop">Download Desktop GUI (Linux / macOS)</a>
+        <a class="btn" href="https://github.com/digital4you/scour/blob/master/docs/clamav-alternative.md">Migration Guide</a>
+      </div>
+
+      <div class="metrics">
+        <div class="metric">
+          <div class="metric-val"><em>6.0 MiB</em></div>
+          <div class="metric-label">Idle RSS with full official DB (vs ~969 MiB for <code>clamd 1.5.4</code> — 161&times; less)</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val"><em>10.5 ms</em></div>
+          <div class="metric-label">Cold startup &amp; DB open (vs 14.9 s for <code>clamd</code> — 1,425&times; faster)</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val"><em>100.0%</em></div>
+          <div class="metric-label">Differential parity on 1,257 real samples (99.9998% official rules loaded)</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val"><em>746M+</em></div>
+          <div class="metric-label">ASan + overflow-checked libFuzzer executions across 22 fuzz targets</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks">
+      <h2>Scour vs ClamAV (<code>clamd 1.5.4</code>) vs ClamTk</h2>
+      <p class="section-sub">Measured on the same Linux host against the same official signature set.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metric / Capability</th>
+              <th>ClamAV (<code>clamd 1.5.4</code>)</th>
+              <th>ClamTk</th>
+              <th>Scour + Scour Desktop</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Idle Resident Memory</td>
+              <td>~969 MiB (956 MiB anon)</td>
+              <td>~1 GiB per scan</td>
+              <td class="good">6.0 MiB (0.52 MiB anon)</td>
+            </tr>
+            <tr>
+              <td>Startup / DB Load</td>
+              <td>14,928 ms</td>
+              <td>~10–15 s</td>
+              <td class="good">10.5 ms (zero-pause live reload)</td>
+            </tr>
+            <tr>
+              <td>367 Real Office Docs (56.9 MiB)</td>
+              <td>122.7 s (2 timeouts)</td>
+              <td>CLI wrapper</td>
+              <td class="good">2.77 s (44&times; faster, 0 FPs)</td>
+            </tr>
+            <tr>
+              <td>Container Image</td>
+              <td>~300–500 MiB (+ DB)</td>
+              <td>N/A</td>
+              <td class="good">~13 MiB FROM scratch (zero shell)</td>
+            </tr>
+            <tr>
+              <td>Protocols</td>
+              <td><code>clamd</code> socket/TCP</td>
+              <td>GUI wrapper</td>
+              <td class="good">HTTP/1.1 REST, <code>clamd</code> INSTREAM, ICAP/1.0</td>
+            </tr>
+            <tr>
+              <td>Sandboxing</td>
+              <td>Separate user</td>
+              <td>None</td>
+              <td class="good">In-process Linux Landlock / macOS Seatbelt</td>
+            </tr>
+            <tr>
+              <td>Beyond Signatures</td>
+              <td>Basic heuristics</td>
+              <td>None (archived upstream)</td>
+              <td class="good">Quad-Family ML, CDR, QR Quishing, Offline URL DB, Prompt Shield, EDR</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="migrate">
+      <h2>Drop-In Migration in Minutes</h2>
+      <p class="section-sub">Swap out memory-hungry <code>clamav/clamav</code> containers or legacy desktop tools without rewriting your stack.</p>
+
+      <div class="tabs" role="tablist">
+        <button class="tab-btn active" data-tab="nextcloud" role="tab" aria-selected="true">Nextcloud / Docker</button>
+        <button class="tab-btn" data-tab="rspamd" role="tab" aria-selected="false">Postfix / Rspamd</button>
+        <button class="tab-btn" data-tab="icap" role="tab" aria-selected="false">Squid ICAP/1.0</button>
+        <button class="tab-btn" data-tab="desktop" role="tab" aria-selected="false">Linux &amp; macOS Desktop</button>
+      </div>
+
+      <div class="tab-panel active" id="tab-nextcloud">
+        <div class="code-box">
+          <button class="copy-btn" data-copy="code-nextcloud">Copy</button>
+          <pre id="code-nextcloud">services:
+  scour:
+    image: ghcr.io/digital4you/scour:latest
+    command: ["serve", "--db=/db/sigs.scdb", "--http=0.0.0.0:8080", "--clamd-tcp=0.0.0.0:3310", "--sandbox=auto"]
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 128m
+    volumes:
+      - scour_db:/db:ro
+      - scour_spill:/var/spool/scour
+# Point Nextcloud "Antivirus for Files" -> Mode: Daemon, Host: scour, Port: 3310 (INSTREAM)</pre>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-rspamd">
+        <div class="code-box">
+          <button class="copy-btn" data-copy="code-rspamd">Copy</button>
+          <pre id="code-rspamd"># /etc/rspamd/local.d/antivirus.conf
+scour {
+  type = "clamav";
+  action = "reject";
+  symbol = "CLAM_VIRUS";
+  servers = "127.0.0.1:3310";
+  scan_mime_parts = false; # scour unpacks MIME, TNEF, RAR5, PDF &amp; QR codes natively
+}</pre>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-icap">
+        <div class="code-box">
+          <button class="copy-btn" data-copy="code-icap">Copy</button>
+          <pre id="code-icap"># Start scour with RFC 3507 ICAP/1.0 + JSONL/Syslog CEF audit sinks:
+scour serve --db /var/lib/scour/sigs.scdb --icap-tcp 127.0.0.1:1344 --audit-log /var/log/scour/audit.jsonl
+
+# squid.conf
+icap_enable on
+icap_service scour_resp respmod_precache bypass=0 icap://127.0.0.1:1344/respmod
+adaptation_access scour_resp allow all</pre>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-desktop">
+        <div class="code-box">
+          <button class="copy-btn" data-copy="code-desktop">Copy</button>
+          <pre id="code-desktop"># Ubuntu / Debian (Signed APT repository with automatic updates):
+curl -fsSL https://digital4you.github.io/scour-desktop/scour-archive-keyring.gpg | sudo tee /usr/share/keyrings/scour-archive-keyring.gpg >/dev/null
+# Or grab .deb / .flatpak / .AppImage / macOS Apple Silicon .dmg from GitHub Releases:
+# https://github.com/digital4you/scour-desktop/releases</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="capabilities">
+      <h2>Modern Defenses Built In (Zero Cloud, Zero C Runtime)</h2>
+      <p class="section-sub">Everything runs inside one self-contained Rust binary with zero Python, ONNX, or cloud API dependencies.</p>
+      <div class="grid-3">
+        <div class="card">
+          <h3>Content Disarm &amp; Reconstruction (CDR)</h3>
+          <p>Rebuilds PNG/JPEG/GIF/WebP, offset-preserving PDFs, OOXML, OpenDocument (ODT/ODS/ODP), SVG/HTML, and nested ZIPs to strip macros, JS, XXE, and polyglots.</p>
+        </div>
+        <div class="card">
+          <h3>Offline QR "Quishing" &amp; URL Shield</h3>
+          <p>Pure-Rust ISO/IEC 18004 QR decoder extracts URLs from scanned images directly into local SafeLinks-unwrapping <code>.scurl</code> phishing feeds.</p>
+        </div>
+        <div class="card">
+          <h3>Quad-Family Zero-Day ML + NEON/AVX2</h3>
+          <p>Embedded 71 KiB <code>MalConv-Nano</code> Int8 Byte-CNN (AVX2, SSE4.1 &amp; Apple Silicon ARM64 NEON), <code>Scour-ML v3</code>, and a bounded x86_64 decrypt micro-emulator.</p>
+        </div>
+        <div class="card">
+          <h3>AI Prompt-Injection &amp; CI SARIF Gate</h3>
+          <p><code>scour ci-check --sarif</code> blocks Trojan Source BiDi attacks, invisible Unicode Tag smuggling, prompt injections, and malware in GitHub Actions or pre-commit.</p>
+        </div>
+        <div class="card">
+          <h3>Linux Landlock &amp; macOS Seatbelt Shield</h3>
+          <p>Isolates browsers, office viewers, and dev tools so they cannot touch <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.gnupg</code>, keyrings, or persistence folders.</p>
+        </div>
+        <div class="card">
+          <h3>Zero-Cloud Browser Companion &amp; SIEM</h3>
+          <p>Firefox/Chrome extension bridges locally over Native Messaging (<code>scour native-host</code>), while servers stream alerts to JSONL, Syslog CEF, or webhooks.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq">
+      <h2>Frequently Asked Questions</h2>
+      <details open>
+        <summary>Is Scour a drop-in replacement for ClamAV / clamd?</summary>
+        <p>Yes for streaming setups: Scour loads official ClamAV signature databases (99.9998% rule coverage) plus YARA and hash feeds, and exposes <code>clamd</code> <code>INSTREAM</code> / <code>FILDES</code> alongside HTTP/1.1 REST and ICAP/1.0. Legacy host-path <code>SCAN</code>/<code>MULTISCAN</code> commands are intentionally omitted so the scanner stays isolated in Landlock with zero host filesystem read access.</p>
+      </details>
+      <details>
+        <summary>How does Scour achieve 6 MiB idle RAM compared to ~1 GiB for clamd?</summary>
+        <p><code>scour compile</code> builds a flat, read-only memory-mapped database (<code>.scdb</code>) using word-blocked 64-bit Bloom filters and compile-time trigger extraction. The daemon maps <code>.scdb</code> read-only with &lt;1 MiB anonymous RAM and reloads atomically without doubling memory.</p>
+      </details>
+      <details>
+        <summary>Can I use Scour as a Linux ClamTk alternative or on macOS?</summary>
+        <p>Yes. <a href="https://github.com/digital4you/scour-desktop">scour-desktop</a> provides real-time folder and USB monitoring, forensic quarantine inspection with CDR Disarm &amp; Restore, behavioral EDR, Vault Shield, and Live Attack Graph on Linux (`.deb`, `.flatpak`, `.AppImage`) and macOS Apple Silicon (`.dmg`).</p>
+      </details>
+      <details>
+        <summary>Does Scour upload files or URLs to any cloud server?</summary>
+        <p>Never. All scanning, ML inference, CDR reconstruction, QR decoding, URL lookup, and prompt-injection checks run strictly locally on your machine or container.</p>
+      </details>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <strong>scour</strong> &middot; Apache-2.0 Open Source &middot;
+        <a href="https://github.com/digital4you/scour">Engine Repo</a> &middot;
+        <a href="https://github.com/digital4you/scour-desktop">Desktop GUI Repo</a> &middot;
+        <a href="https://github.com/digital4you/scour/blob/master/docs/clamav-alternative.md">ClamAV Migration Guide</a>
+      </div>
+      <div class="disclaimer">
+        Disclaimer: Scour is an independent open-source project compatible with ClamAV® signature databases and the stateless INSTREAM protocol. It is not affiliated with, endorsed by, or sponsored by Cisco Systems, Inc. or the ClamAV® project.
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-tab");
+        document.querySelectorAll(".tab-btn").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+          b.setAttribute("aria-selected", b === btn ? "true" : "false");
+        });
+        document.querySelectorAll(".tab-panel").forEach((p) => {
+          p.classList.toggle("active", p.id === "tab-" + key);
+        });
+      });
+    });
+    document.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const el = document.getElementById(btn.getAttribute("data-copy"));
+        if (!el) return;
+        try {
+          await navigator.clipboard.writeText(el.textContent);
+          btn.textContent = "Copied";
+          setTimeout(() => (btn.textContent = "Copy"), 1500);
+        } catch (_) {}
+      });
+    });
+  </script>
+</body>
+</html>

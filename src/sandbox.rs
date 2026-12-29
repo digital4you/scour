@@ -13,7 +13,7 @@
 //! - ABI v6+:   Abstract Unix socket and cross-sandbox signal scoping.
 
 use anyhow::{bail, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SandboxMode {
@@ -376,6 +376,41 @@ pub fn apply_confined(
     })
 }
 
+/// Generate a macOS Seatbelt (SBPL) profile for Vault Shield / Confine sandboxing.
+pub fn generate_macos_sbpl(
+    home: &Path,
+    deny_paths: &[PathBuf],
+    block_net: bool,
+) -> String {
+    let esc = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
+    let mut s = String::from("(version 1)\n(allow default)\n");
+    if block_net {
+        s.push_str("(deny network-outbound)\n(deny network-inbound)\n(allow network* (local unix))\n");
+    }
+    for dp in deny_paths {
+        let ep = esc(dp);
+        s.push_str(&format!("(deny file-read* file-write* (subpath \"{ep}\"))\n"));
+    }
+    // Always protect macOS persistence & keychains
+    for rel in [
+        "Library/Keychains",
+        "Library/LaunchAgents",
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+    ] {
+        let p = home.join(rel);
+        let ep = esc(&p);
+        s.push_str(&format!("(deny file-read* file-write* (subpath \"{ep}\"))\n"));
+    }
+    s
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn apply_confined(
     _ro_exec_paths: &[&Path],
@@ -383,7 +418,7 @@ pub fn apply_confined(
     _rw_paths: &[&Path],
     _block_net: bool,
 ) -> Result<SandboxReport> {
-    bail!("scour confine requires Linux Landlock")
+    bail!("in-process Landlock confinement requires Linux (use `scour shield` for macOS Seatbelt)")
 }
 
 #[cfg(not(target_os = "linux"))]

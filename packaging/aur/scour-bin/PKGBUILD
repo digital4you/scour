@@ -1,0 +1,21 @@
+# Maintainer: digital4you <https://github.com/digital4you/scour>
+# AUR package template for `scour-bin`. Update sha256sums from SHA256SUMS.txt on release.
+pkgname=scour-bin
+pkgver=0.9.0
+pkgrel=1
+pkgdesc="Fast, low-memory, drop-in ClamAV (clamd) alternative and malware/CDR/ICAP scanner in pure Rust (~6 MiB RAM)"
+arch=('x86_64')
+url="https://digital4you.github.io/scour/"
+license=('Apache-2.0')
+provides=('scour')
+conflicts=('scour')
+source=("https://github.com/digital4you/scour/releases/download/v${pkgver}/scour-${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/scour-${pkgver}-linux-x86_64"
+  install -Dm755 scour "${pkgdir}/usr/bin/scour"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 clamav-alternative.md "${pkgdir}/usr/share/doc/${pkgname}/clamav-alternative.md"
+}

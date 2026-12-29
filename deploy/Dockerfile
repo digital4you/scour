@@ -16,6 +16,11 @@ RUN mkdir -p /rootfs/usr/local/bin /rootfs/lib64 /rootfs/lib/x86_64-linux-gnu &&
     install -d -o 65532 -g 65532 /rootfs/run/scour
 
 FROM scratch
+LABEL org.opencontainers.image.title="scour" \
+      org.opencontainers.image.description="Fast, low-memory, drop-in ClamAV (clamd) alternative and Landlock-sandboxed malware, CDR & ICAP scanning engine in pure Rust (~6 MiB RAM)" \
+      org.opencontainers.image.source="https://github.com/digital4you/scour" \
+      org.opencontainers.image.url="https://digital4you.github.io/scour/" \
+      org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=builder /rootfs/ /
 USER 65532:65532
 EXPOSE 8080

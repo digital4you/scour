@@ -1,8 +1,10 @@
 #[cfg(feature = "endpoint")]
 pub mod agent;
+pub mod audit;
 pub mod cache;
 pub mod cdr;
 pub mod chm;
+pub mod ci;
 pub mod compile;
 pub mod config;
 pub mod containers;
@@ -18,6 +20,7 @@ pub mod filetype;
 pub mod heur;
 pub mod hfs;
 pub mod http;
+pub mod icap;
 pub mod img;
 pub mod immune;
 pub mod lzh;
@@ -25,12 +28,15 @@ pub mod lzx;
 pub mod mime;
 pub mod ml;
 pub mod model;
+#[cfg(feature = "endpoint")]
+pub mod native_host;
 pub mod net_graph;
 pub mod ole2;
 pub mod pattern;
 pub mod pdf;
 pub mod posture;
 pub mod prompt_shield;
+pub mod qr;
 pub mod rar;
 pub mod sandbox;
 pub mod screnc;
@@ -125,6 +131,16 @@ pub mod fuzzing {
         }
         let _ = crate::prompt_shield::analyze(data);
         let _ = crate::cdr::sanitize(data, &crate::cdr::CdrOptions::default());
+        let _ = crate::qr::decode_qr_from_bytes(data);
+        if data.len() >= 21 * 21 + 2 {
+            // Directly fuzz QR luma binarization, finder detection, affine sampler, BCH & GF(256) RS!
+            let w = 21 + (data[0] as usize % 80);
+            let h = 21 + (data[1] as usize % 80);
+            let payload = &data[2..];
+            if payload.len() >= w * h {
+                let _ = crate::qr::decode_qr_from_luma(w, h, &payload[..w * h]);
+            }
+        }
         let _ = crate::rar::extract_rar(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
         let _ = crate::unpack::extract_upx(data, FUZZ_ONE);
         let _ = crate::unpack::extract_nsis(data, FUZZ_ONE, FUZZ_TOT, FUZZ_FILES);
@@ -248,10 +264,40 @@ pub mod fuzzing {
         crate::agent::fuzz_agent_parsers(data);
         #[cfg(feature = "endpoint")]
         crate::update::fuzz_url_feed(data);
+        #[cfg(feature = "endpoint")]
+        crate::native_host::fuzz_native_host(data);
     }
 
-    /// Hammer HTTP/1.1 request, chunked-body, multipart, and auth parsers on arbitrary bytes.
+    /// Hammer HTTP/1.1 + ICAP/1.0 request, chunked-body, multipart, and auth parsers on arbitrary bytes.
     pub fn fuzz_http(data: &[u8]) {
         crate::http::fuzz_http_parsers(data);
+        crate::icap::fuzz_icap_parsers(data);
+    }
+
+    /// Focused high-throughput fuzz target for all v0.9.0 attack surfaces:
+    /// QR decoder (encoded images + raw luma), CDR (normal + strict: PNG/PDF/OOXML/ODF/SVG/recursive ZIP),
+    /// ICAP/1.0 wire framing, Prompt Shield / BiDi / Unicode Tag stego, x86_64 Micro-Emulator,
+    /// Byte-CNN `.scnn` deserializer & inference, and Native Messaging IPC framing.
+    pub fn fuzz_v090_surfaces(data: &[u8]) {
+        let _ = crate::qr::decode_qr_from_bytes(data);
+        if data.len() >= 21 * 21 + 2 {
+            let w = 21 + (data[0] as usize % 96);
+            let h = 21 + (data[1] as usize % 96);
+            let payload = &data[2..];
+            if payload.len() >= w * h {
+                let _ = crate::qr::decode_qr_from_luma(w, h, &payload[..w * h]);
+            }
+        }
+        let _ = crate::cdr::sanitize(data, &crate::cdr::CdrOptions::default());
+        let _ = crate::cdr::sanitize(data, &crate::cdr::CdrOptions { strict: true, strip_prompts: true });
+        let _ = crate::prompt_shield::analyze(data);
+        crate::icap::fuzz_icap_parsers(data);
+        #[cfg(feature = "endpoint")]
+        crate::native_host::fuzz_native_host(data);
+        let _ = crate::ml::micro_emu::emulate_x86_64(data, 4096);
+        let _ = crate::ml::byte_cnn::ByteCnnModel::from_bytes(data);
+        if let Some(cnn) = crate::ml::embedded_byte_cnn() {
+            let _ = cnn.evaluate(data);
+        }
     }
 }

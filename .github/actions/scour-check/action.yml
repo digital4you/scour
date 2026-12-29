@@ -1,0 +1,52 @@
+name: "Scour Security Gate"
+description: "Scan repository files, release artifacts, and PR diffs for malware, ML zero-days, Trojan Source BiDi, and AI prompt injections using pure-Rust scour."
+inputs:
+  paths:
+    description: "Space-separated paths to scan (default: .)"
+    required: false
+    default: "."
+  git-diff:
+    description: "Optional git base ref (e.g. origin/main) to scan only changed files"
+    required: false
+    default: ""
+  db:
+    description: "Optional path to a compiled .scdb signature database"
+    required: false
+    default: ""
+  sarif:
+    description: "Optional output path for SARIF 2.1.0 report"
+    required: false
+    default: "scour-results.sarif"
+  fail-on-prompt:
+    description: "Fail CI if prompt injection / Unicode Tag stego is found (true|false)"
+    required: false
+    default: "true"
+runs:
+  using: "composite"
+  steps:
+    - name: Build or locate scour
+      shell: bash
+      run: |
+        if ! command -v scour >/dev/null 2>&1; then
+          cargo build --release --no-default-features
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+        fi
+    - name: Run scour ci-check
+      shell: bash
+      run: |
+        ARGS=(ci-check)
+        if [[ -n "${{ inputs.db }}" ]]; then
+          ARGS+=(--db "${{ inputs.db }}")
+        fi
+        if [[ -n "${{ inputs.git-diff }}" ]]; then
+          ARGS+=(--git-diff "${{ inputs.git-diff }}")
+        fi
+        if [[ -n "${{ inputs.sarif }}" ]]; then
+          ARGS+=(--sarif "${{ inputs.sarif }}")
+        fi
+        if [[ "${{ inputs.fail-on-prompt }}" == "false" ]]; then
+          ARGS+=(--no-fail-prompt)
+        fi
+        # shellcheck disable=SC2206
+        ARGS+=(${{ inputs.paths }})
+        scour "${ARGS[@]}"

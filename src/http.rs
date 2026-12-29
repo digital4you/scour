@@ -682,6 +682,12 @@ pub(crate) fn handle_http(mut s: HttpConn, sh: &Shared) -> Result<()> {
             }
 
             let clean = rep.matches.is_empty();
+            if !clean
+                && let Some(sink) = &sh.audit
+            {
+                let target = filename.as_deref().unwrap_or("<http-upload>");
+                sink.emit_detection("http", target, &blake3_hex, payload.len() as u64, &rep.matches);
+            }
             let verdict = if clean { "clean" } else { "infected" };
             let matches_json = rep.matches.iter().map(|m| json_escape(m)).collect::<Vec<_>>().join(",");
             let fname_field = match filename {

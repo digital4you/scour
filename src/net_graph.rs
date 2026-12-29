@@ -1,16 +1,14 @@
 //! Layer 8: Kernel Network Telemetry, eBPF Capability Probe, Live Attack Graph & Outbound Guard.
 //!
-//! Zero-C-dependency pure-Rust kernel socket & lineage correlator:
-//! - Correlates Linux `/proc/net/{tcp,tcp6,udp,udp6}` socket inodes with `/proc/<pid>/fd/*`
-//!   and parent-child process lineage to produce a real-time **Process ↔ Network ↔ Lineage Attack Graph**
-//! - Automatically detects high-risk outbound connections (reverse-shell ports, shell/LOLBin
-//!   outbound C2 sockets, browser/PDF-viewer child network exfiltration, deleted/memfd binary
-//!   network activity)
-//! - Auto-probes Linux kernel eBPF CO-RE / BTF (`/sys/kernel/btf/vmlinux`), `BPF_LSM`,
-//!   and process capabilities (`CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`) so `.deb`/systemd
-//!   installs report exact kernel sensor readiness while unprivileged/Flatpak installs work seamlessly
-//! - Supports per-app outbound policy rules (`allow` / `block` / `monitor`) and safe live process
-//!   freezing (`SIGSTOP`) when outbound enforcement mode is enabled.
+//! Zero-C-dependency pure-Rust kernel socket & lineage correlator (Linux + macOS):
+//! - Linux: correlates `/proc/net/{tcp,tcp6,udp,udp6}` socket inodes with `/proc/<pid>/fd/*`
+//!   and parent-child process lineage.
+//! - macOS: correlates active TCP/UDP sockets via `lsof -nP -iTCP -iUDP` + `ps` parent lineage.
+//! - Threat-intel correlation: cross-checks every remote destination IP against Scour's loaded
+//!   local `.scurl` URL/IP blocklist database (Feodo botnet C2 IPs, ThreatFox IOCs, etc.) in
+//!   microseconds with zero network lookups!
+//! - Active Enforcement: when `enforcement_mode == "enforce"`, flags blocked apps and C2-listed
+//!   non-protected processes for immediate `SIGSTOP` freeze + alert emission.
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -19,10 +17,8 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
 const C2_SUSPICIOUS_PORTS: &[u16] = &[4444, 4445, 1337, 31337, 9001, 9002, 5555, 6666, 6667, 12345, 50050];
 
-#[cfg(target_os = "linux")]
 const SHELL_OR_LOLBIN: &[&str] = &[
     "sh", "bash", "dash", "zsh", "fish", "nc", "ncat", "netcat", "socat", "perl", "php",
 ];
@@ -69,14 +65,16 @@ pub struct NetConnection {
     pub risk_score: u32,
     pub risk_signals: Vec<String>,
     pub policy_action: &'static str,
+    pub threat_feed: Option<String>,
 }
 
 impl NetConnection {
     pub fn to_json(&self) -> String {
         let q = crate::http::json_escape;
         let sigs = self.risk_signals.iter().map(|s| q(s)).collect::<Vec<_>>().join(",");
+        let feed_j = self.threat_feed.as_deref().map(q).unwrap_or_else(|| "null".into());
         format!(
-            "{{\"pid\":{},\"ppid\":{},\"comm\":{},\"parent_comm\":{},\"exe\":{},\"proto\":{},\"local_addr\":{},\"remote_addr\":{},\"remote_port\":{},\"state\":{},\"risk_score\":{},\"policy_action\":{},\"risk_signals\":[{sigs}]}}",
+            "{{\"pid\":{},\"ppid\":{},\"comm\":{},\"parent_comm\":{},\"exe\":{},\"proto\":{},\"local_addr\":{},\"remote_addr\":{},\"remote_port\":{},\"state\":{},\"risk_score\":{},\"policy_action\":{},\"threat_feed\":{feed_j},\"risk_signals\":[{sigs}]}}",
             self.pid,
             self.ppid,
             q(&self.comm),
@@ -98,6 +96,7 @@ pub struct AttackGraphSnapshot {
     pub timestamp: u64,
     pub enforcement_mode: String,
     pub ebpf: EbpfCapability,
+    pub url_db_correlated: bool,
     pub total_connections: usize,
     pub flagged_connections: usize,
     pub connections: Vec<NetConnection>,
@@ -108,17 +107,30 @@ impl AttackGraphSnapshot {
         let q = crate::http::json_escape;
         let items = self.connections.iter().map(|c| c.to_json()).collect::<Vec<_>>().join(",");
         format!(
-            "{{\"timestamp\":{},\"enforcement_mode\":{},\"ebpf\":{},\"total_connections\":{},\"flagged_connections\":{},\"connections\":[{items}]}}",
+            "{{\"timestamp\":{},\"enforcement_mode\":{},\"ebpf\":{},\"url_db_correlated\":{},\"total_connections\":{},\"flagged_connections\":{},\"connections\":[{items}]}}",
             self.timestamp,
             q(&self.enforcement_mode),
             self.ebpf.to_json(),
+            self.url_db_correlated,
             self.total_connections,
             self.flagged_connections,
         )
     }
+
+    /// Return connections that violate active outbound policy or match a C2 threat-intel feed
+    /// when `enforcement_mode == "enforce"`.
+    pub fn enforcement_targets(&self) -> Vec<&NetConnection> {
+        if self.enforcement_mode != "enforce" {
+            return Vec::new();
+        }
+        self.connections
+            .iter()
+            .filter(|c| c.policy_action == "block" || c.threat_feed.is_some())
+            .collect()
+    }
 }
 
-/// Probe host Linux kernel eBPF CO-RE / BTF / LSM / capability readiness.
+/// Probe host kernel telemetry capability (Linux eBPF/BTF/BPF-LSM, macOS lsof/Seatbelt).
 pub fn probe_ebpf_capability() -> EbpfCapability {
     #[cfg(target_os = "linux")]
     {
@@ -137,12 +149,14 @@ pub fn probe_ebpf_capability() -> EbpfCapability {
             .find_map(|l| l.strip_prefix("CapEff:"))
             .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
             .unwrap_or(0);
-        // Linux capability bit numbers: CAP_NET_ADMIN=12, CAP_SYS_ADMIN=21, CAP_PERFMON=38, CAP_BPF=39
         let cap_sys_admin = (cap_eff & (1u64 << 21)) != 0;
         let cap_net_admin = (cap_eff & (1u64 << 12)) != 0;
         let cap_perfmon = cap_sys_admin || (cap_eff & (1u64 << 38)) != 0;
         let cap_bpf = cap_sys_admin || (cap_eff & (1u64 << 39)) != 0;
-        let active_sensor = if btf_available && cap_bpf && cap_perfmon {
+        let sensor_sock = std::path::Path::new("/run/scour-sensor/sensor.sock").exists();
+        let active_sensor = if sensor_sock {
+            "fanotify_kernel_sensor+proc_net"
+        } else if btf_available && cap_bpf && cap_perfmon {
             "ebpf_co_re_ready+proc_net"
         } else {
             "proc_net_unprivileged"
@@ -157,11 +171,25 @@ pub fn probe_ebpf_capability() -> EbpfCapability {
             active_sensor,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let kernel_release = std::process::Command::new("uname")
+            .arg("-r")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "darwin".into());
+        EbpfCapability {
+            kernel_release,
+            active_sensor: "macos_lsof_proc",
+            ..Default::default()
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         EbpfCapability {
             kernel_release: std::env::consts::OS.to_string(),
-            active_sensor: "unsupported_non_linux",
+            active_sensor: "unsupported_os",
             ..Default::default()
         }
     }
@@ -173,26 +201,121 @@ pub fn snapshot_attack_graph(
     blocked_apps: &HashSet<String>,
     allowed_apps: &HashSet<String>,
 ) -> AttackGraphSnapshot {
+    snapshot_attack_graph_with_url_db(enforcement_mode, blocked_apps, allowed_apps, None)
+}
+
+/// Capture a live Attack Graph snapshot with optional local `.scurl` C2 IP correlation.
+pub fn snapshot_attack_graph_with_url_db(
+    enforcement_mode: &str,
+    blocked_apps: &HashSet<String>,
+    allowed_apps: &HashSet<String>,
+    url_db: Option<&crate::url::db::UrlDb>,
+) -> AttackGraphSnapshot {
     let ebpf = probe_ebpf_capability();
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
 
     #[cfg(target_os = "linux")]
-    let conns = collect_linux_connections(blocked_apps, allowed_apps);
-    #[cfg(not(target_os = "linux"))]
-    let conns: Vec<NetConnection> = {
+    let mut conns = collect_linux_connections(blocked_apps, allowed_apps);
+    #[cfg(target_os = "macos")]
+    let mut conns = collect_macos_connections(blocked_apps, allowed_apps);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let mut conns: Vec<NetConnection> = {
         let _ = (blocked_apps, allowed_apps);
         Vec::new()
     };
 
-    let flagged = conns.iter().filter(|c| c.risk_score >= 40 || c.policy_action == "block").count();
+    if let Some(udb) = url_db {
+        correlate_with_url_db(&mut conns, udb, blocked_apps, allowed_apps);
+    }
+
+    conns.sort_by(|a, b| b.risk_score.cmp(&a.risk_score).then_with(|| a.pid.cmp(&b.pid)));
+    let flagged = conns
+        .iter()
+        .filter(|c| c.risk_score >= 40 || c.policy_action == "block" || c.threat_feed.is_some())
+        .count();
     AttackGraphSnapshot {
         timestamp: ts,
         enforcement_mode: enforcement_mode.to_string(),
         ebpf,
+        url_db_correlated: url_db.is_some(),
         total_connections: conns.len(),
         flagged_connections: flagged,
         connections: conns,
     }
+}
+
+/// Cross-check outbound connection destination IPs against the local `.scurl` database
+/// (e.g., abuse.ch Feodo Tracker botnet C2 IPs, ThreatFox IOCs).
+pub fn correlate_with_url_db(
+    conns: &mut [NetConnection],
+    url_db: &crate::url::db::UrlDb,
+    blocked_apps: &HashSet<String>,
+    allowed_apps: &HashSet<String>,
+) {
+    for c in conns.iter_mut() {
+        let probe = if c.remote_addr.contains(':') {
+            format!("http://[{}]:{}/", c.remote_addr, c.remote_port)
+        } else {
+            format!("http://{}:{}/", c.remote_addr, c.remote_port)
+        };
+        let rep = crate::url::lookup_with(url_db, probe.as_bytes(), false);
+        if rep.status == crate::url::Status::Listed {
+            if let Some(hit) = rep.levels.iter().flat_map(|l| l.hits.iter()).next() {
+                c.threat_feed = Some(hit.feed.clone());
+                c.risk_score = c.risk_score.saturating_add(95).min(100);
+                c.risk_signals.push(format!("c2_url_db_listed:{}", hit.feed));
+                let cl = c.comm.to_ascii_lowercase();
+                if !allowed_apps.contains(&cl) && !allowed_apps.contains(&c.exe) {
+                    c.policy_action = if blocked_apps.contains(&cl) || blocked_apps.contains(&c.exe) {
+                        "block"
+                    } else {
+                        "alert"
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn score_connection(
+    comm: &str,
+    exe: &str,
+    remote_port: u16,
+    blocked_apps: &HashSet<String>,
+    allowed_apps: &HashSet<String>,
+) -> (u32, Vec<String>, &'static str) {
+    let mut score = 0u32;
+    let mut signals = Vec::new();
+    let cl = comm.to_ascii_lowercase();
+    let el = exe.to_ascii_lowercase();
+
+    if C2_SUSPICIOUS_PORTS.contains(&remote_port) {
+        score += 55;
+        signals.push(format!("suspicious_c2_port:{remote_port}"));
+    }
+    if SHELL_OR_LOLBIN.contains(&cl.as_str()) {
+        score += 60;
+        signals.push(format!("shell_lolbin_outbound:{cl}"));
+    }
+    if el.contains(" (deleted)") || el.starts_with("/memfd:") {
+        score += 75;
+        signals.push("deleted_or_memfd_binary_outbound".into());
+    }
+    if el.starts_with("/tmp/") || el.starts_with("/dev/shm/") || el.starts_with("/private/tmp/") {
+        score += 50;
+        signals.push("temp_dir_binary_outbound".into());
+    }
+
+    let policy_action = if blocked_apps.contains(&cl) || blocked_apps.contains(exe) {
+        "block"
+    } else if allowed_apps.contains(&cl) || allowed_apps.contains(exe) {
+        "allow"
+    } else if score >= 50 {
+        "alert"
+    } else {
+        "monitor"
+    };
+    (score.min(100), signals, policy_action)
 }
 
 #[cfg(target_os = "linux")]
@@ -248,51 +371,21 @@ fn collect_linux_connections(
                 continue;
             }
             let st_code = u8::from_str_radix(cols[3], 16).unwrap_or(0);
-            // Keep active/established/connecting outbound sockets (skip LISTEN=0x0A, CLOSED=0x07)
             if st_code == 0x0a || st_code == 0x07 {
                 continue;
             }
             let Some((loc_ip, loc_port, _)) = parse_proc_addr(cols[1], is_v6) else { continue };
             let Some((rem_ip, rem_port, is_local)) = parse_proc_addr(cols[2], is_v6) else { continue };
             if rem_port == 0 || is_local {
-                continue; // skip loopback & unconnected UDP sockets
+                continue;
             }
             let Ok(inode) = cols[9].parse::<u64>() else { continue };
             let Some(&pid) = inode_to_pid.get(&inode) else { continue };
             let Some(pm) = procs.get(&pid) else { continue };
             let parent_comm = procs.get(&pm.ppid).map(|p| p.comm.clone()).unwrap_or_default();
 
-            let mut score = 0u32;
-            let mut signals = Vec::new();
-            let cl = pm.comm.to_ascii_lowercase();
-            let el = pm.exe.to_ascii_lowercase();
-
-            if C2_SUSPICIOUS_PORTS.contains(&rem_port) {
-                score += 55;
-                signals.push(format!("suspicious_c2_port:{rem_port}"));
-            }
-            if SHELL_OR_LOLBIN.contains(&cl.as_str()) {
-                score += 60;
-                signals.push(format!("shell_lolbin_outbound:{cl}"));
-            }
-            if el.contains(" (deleted)") || el.starts_with("/memfd:") {
-                score += 75;
-                signals.push("deleted_or_memfd_binary_outbound".into());
-            }
-            if el.starts_with("/tmp/") || el.starts_with("/dev/shm/") {
-                score += 50;
-                signals.push("temp_dir_binary_outbound".into());
-            }
-
-            let policy_action = if blocked_apps.contains(&cl) || blocked_apps.contains(&pm.exe) {
-                "block"
-            } else if allowed_apps.contains(&cl) || allowed_apps.contains(&pm.exe) {
-                "allow"
-            } else if score >= 50 {
-                "alert"
-            } else {
-                "monitor"
-            };
+            let (risk_score, risk_signals, policy_action) =
+                score_connection(&pm.comm, &pm.exe, rem_port, blocked_apps, allowed_apps);
 
             let state = match st_code {
                 0x01 => "ESTABLISHED",
@@ -316,17 +409,95 @@ fn collect_linux_connections(
                 remote_addr: rem_ip,
                 remote_port: rem_port,
                 state,
-                risk_score: score.min(100),
-                risk_signals: signals,
+                risk_score,
+                risk_signals,
                 policy_action,
+                threat_feed: None,
             });
             if out.len() >= 256 {
                 break;
             }
         }
     }
-    // Sort highest risk first!
-    out.sort_by(|a, b| b.risk_score.cmp(&a.risk_score).then_with(|| a.pid.cmp(&b.pid)));
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_connections(
+    blocked_apps: &HashSet<String>,
+    allowed_apps: &HashSet<String>,
+) -> Vec<NetConnection> {
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    let mut ppids: HashMap<u32, (u32, String)> = HashMap::new();
+    if let Ok(ps) = Command::new("ps").args(["-axo", "pid=,ppid=,comm="]).output() {
+        for line in String::from_utf8_lossy(&ps.stdout).lines() {
+            let mut it = line.split_whitespace();
+            let (Some(p), Some(pp)) = (it.next(), it.next()) else { continue };
+            let (Ok(pid), Ok(ppid)) = (p.parse::<u32>(), pp.parse::<u32>()) else { continue };
+            let comm = it.collect::<Vec<_>>().join(" ");
+            ppids.insert(pid, (ppid, comm));
+        }
+    }
+
+    let Ok(out_cmd) = Command::new("lsof")
+        .args(["-nP", "-iTCP", "-iUDP", "-F", "pcnPT"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out_cmd.stdout);
+    let mut out = Vec::new();
+    let mut cur_pid = 0u32;
+    let mut cur_comm = String::new();
+    let mut cur_proto: &'static str = "tcp";
+
+    for line in text.lines() {
+        let Some(tag) = line.bytes().next() else { continue };
+        let val = &line[1..];
+        match tag {
+            b'p' => cur_pid = val.parse().unwrap_or(0),
+            b'c' => cur_comm = val.to_string(),
+            b'P' => cur_proto = if val.eq_ignore_ascii_case("UDP") { "udp" } else { "tcp" },
+            b'n' => {
+                let Some((local, remote)) = val.split_once("->") else { continue };
+                let Some((rem_ip_raw, port_s)) = remote.rsplit_once(':') else { continue };
+                let rem_ip = rem_ip_raw.trim_matches(|c| c == '[' || c == ']').to_string();
+                let Ok(rem_port) = port_s.parse::<u16>() else { continue };
+                if rem_ip == "127.0.0.1" || rem_ip == "::1" || rem_port == 0 {
+                    continue;
+                }
+                let (ppid, exe) = ppids.get(&cur_pid).cloned().unwrap_or((0, cur_comm.clone()));
+                let parent_comm = ppids
+                    .get(&ppid)
+                    .map(|(_, c)| c.rsplit('/').next().unwrap_or(c).to_string())
+                    .unwrap_or_default();
+                let (risk_score, risk_signals, policy_action) =
+                    score_connection(&cur_comm, &exe, rem_port, blocked_apps, allowed_apps);
+                out.push(NetConnection {
+                    pid: cur_pid,
+                    ppid,
+                    comm: cur_comm.clone(),
+                    parent_comm,
+                    exe,
+                    proto: cur_proto,
+                    local_addr: local.to_string(),
+                    remote_addr: rem_ip,
+                    remote_port: rem_port,
+                    state: "ESTABLISHED",
+                    risk_score,
+                    risk_signals,
+                    policy_action,
+                    threat_feed: None,
+                });
+                if out.len() >= 256 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
     out
 }
 
@@ -371,10 +542,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attack_graph_and_ebpf_probe_run_cleanly() {
+    fn attack_graph_and_c2_url_db_correlation_work() {
         let snap = snapshot_attack_graph("monitor", &HashSet::new(), &HashSet::new());
         let j = snap.to_json();
         assert!(j.contains("\"ebpf\":{"));
         assert!(j.contains("\"connections\":["));
+
+        // Build tiny .scurl with a simulated Feodo C2 IP and verify correlation + enforcement targets
+        let dir = std::env::temp_dir().join(format!("scour-netgraph-c2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ip_file = dir.join("feodo.txt");
+        let scurl = dir.join("urls.scurl");
+        std::fs::write(&ip_file, "198.51.100.77\n").unwrap();
+        crate::url::build::compile(
+            &crate::url::build::CompileOptions {
+                feeds: vec![crate::url::build::FeedSpec {
+                    name: "feodo".into(),
+                    format: crate::url::build::FeedFormat::Ips,
+                    path: ip_file,
+                    changed: 0,
+                    may_be_static: true,
+                }],
+                allow_files: Vec::new(),
+                default_allow: true,
+                redirector_files: Vec::new(),
+                default_redirectors: true,
+                psl_file: None,
+                popular_file: None,
+                popular_top: 0,
+                stale_days: 0,
+            },
+            &scurl,
+        )
+        .unwrap();
+        let udb = crate::url::db::UrlDb::open(&scurl).unwrap();
+        let mut conns = vec![NetConnection {
+            pid: 4242,
+            ppid: 1,
+            comm: "beacon".into(),
+            parent_comm: "sh".into(),
+            exe: "/tmp/beacon".into(),
+            proto: "tcp",
+            local_addr: "10.0.0.2:55555".into(),
+            remote_addr: "198.51.100.77".into(),
+            remote_port: 443,
+            state: "ESTABLISHED",
+            risk_score: 50,
+            risk_signals: vec!["temp_dir_binary_outbound".into()],
+            policy_action: "alert",
+            threat_feed: None,
+        }];
+        correlate_with_url_db(&mut conns, &udb, &HashSet::new(), &HashSet::new());
+        assert_eq!(conns[0].threat_feed.as_deref(), Some("feodo"));
+        assert_eq!(conns[0].risk_score, 100);
+        let enforced = AttackGraphSnapshot {
+            timestamp: 0,
+            enforcement_mode: "enforce".into(),
+            ebpf: EbpfCapability::default(),
+            url_db_correlated: true,
+            total_connections: 1,
+            flagged_connections: 1,
+            connections: conns,
+        };
+        assert_eq!(enforced.enforcement_targets().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

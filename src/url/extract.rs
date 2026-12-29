@@ -540,6 +540,11 @@ fn extract(data: &[u8], kind: Kind, container: u32, add: &mut Sink) {
     if (kind == Kind::Pdf || container == crate::db::CONT_PDF) && !pdf_uris(data, add) {
         return;
     }
+    if kind == Kind::Graphics {
+        for qr in crate::qr::decode_qr_from_bytes(data) {
+            generic(qr.text.as_bytes(), "qr-code", false, add);
+        }
+    }
     generic(data, "text", kind == Kind::Mail, add);
 }
 

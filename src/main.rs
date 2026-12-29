@@ -367,6 +367,10 @@ fn run() -> Result<()> {
     }
     let cmd = args.0.remove(0);
     match cmd.as_str() {
+        "--version" | "-V" | "version" => {
+            println!("scour {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         "compile" => {
             let out = args.take("-o").context("missing -o OUT")?;
             let include_pua = args.has("--include-pua");
@@ -974,6 +978,37 @@ fn run() -> Result<()> {
                 }
             }
         }
+        "sensor" => {
+            let db_path = args.take("--db").map(PathBuf::from).context("scour sensor requires --db FILE.scdb")?;
+            let ml_db_path = args.take("--ml-db").map(PathBuf::from);
+            let sock = args
+                .take("--socket")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/run/scour-sensor/sensor.sock"));
+            let enforce = args.has("--enforce");
+            let mounts: Vec<PathBuf> = args.take_all("--mount").into_iter().map(PathBuf::from).collect();
+            let db = scour::db::Db::open(&db_path)?;
+            let ml = ml_db_path.and_then(|p| scour::ml::MlBundle::load_file(&p).ok());
+            scour::edr::run_kernel_sensor(&db, ml.as_ref(), &mounts, &sock, enforce)?;
+        }
+        "native-host" => {
+            #[cfg(not(feature = "endpoint"))]
+            bail!("this scour binary was built without the 'endpoint' feature");
+            #[cfg(feature = "endpoint")]
+            {
+                if let Some(ep) = args.take("--endpoint").or_else(|| args.take("--socket")) {
+                    if let Some(sock) = ep.strip_prefix("unix://") {
+                        // SAFETY: single-threaded startup before native-host loop spawns anything
+                        unsafe { std::env::set_var("SCOUR_AGENT_SOCKET", sock) };
+                    } else if ep.starts_with("http://") || ep.starts_with("https://") {
+                        unsafe { std::env::set_var("SCOUR_AGENT_URL", ep) };
+                    } else {
+                        unsafe { std::env::set_var("SCOUR_AGENT_SOCKET", ep) };
+                    }
+                }
+                scour::native_host::run_native_host()?;
+            }
+        }
         "ai-model" => {
             let json = args.has("--json");
             let sub = args.0.first().map(|s| s.as_str()).unwrap_or("list");
@@ -1017,7 +1052,16 @@ fn run() -> Result<()> {
                         println!("Removed {id}: {removed}");
                     }
                 }
-                other => bail!("unknown ai-model subcommand {other:?} (use list|download|remove)"),
+                "serve" | "start-server" => {
+                    let id = args.0.get(1).map(|s| s.as_str());
+                    let ep = scour::soc::start_warm_llama_server(id)?;
+                    println!("Started warm llama-server at {ep}");
+                }
+                "stop-server" => {
+                    let stopped = scour::soc::stop_warm_llama_server();
+                    println!("Stopped warm llama-server: {stopped}");
+                }
+                other => bail!("unknown ai-model subcommand {other:?} (use list|download|remove|serve|stop-server)"),
             }
         }
         "vaccine" => {
@@ -1113,6 +1157,80 @@ fn run() -> Result<()> {
                 if let Some(llm) = &dossier.llm_analysis {
                     println!("\nLocal AI Analyst ({}):\n{llm}", dossier.llm_model.as_deref().unwrap_or("local"));
                 }
+            }
+        }
+        "qr" => {
+            let json = args.has("--json");
+            if args.0.is_empty() {
+                bail!("scour qr requires at least one image FILE");
+            }
+            for p in &args.0 {
+                let bytes = std::fs::read(p).with_context(|| format!("reading {p}"))?;
+                let payloads = scour::qr::decode_qr_from_bytes(&bytes);
+                if json {
+                    let items: Vec<String> = payloads
+                        .iter()
+                        .map(|q| {
+                            format!(
+                                "{{\"version\":{},\"ec_level\":{},\"text\":{}}}",
+                                q.version,
+                                scour::http::json_escape(q.ec_level),
+                                scour::http::json_escape(&q.text)
+                            )
+                        })
+                        .collect();
+                    println!("{{\"path\":{},\"qr_codes\":[{}]}}", scour::http::json_escape(p), items.join(","));
+                } else if payloads.is_empty() {
+                    println!("{p}: no QR code detected");
+                } else {
+                    for q in payloads {
+                        println!("{p}: [QR v{}-{}] {}", q.version, q.ec_level, q.text);
+                    }
+                }
+            }
+        }
+        "ci-check" => {
+            let db_path = args.take("--db").map(PathBuf::from);
+            let ml_db_path = args.take("--ml-db").map(PathBuf::from);
+            let git_diff_base = args.take("--git-diff");
+            let sarif_out = args.take("--sarif").map(PathBuf::from);
+            let fail_on_prompt = !args.has("--no-fail-prompt");
+            let fail_on_bidi = !args.has("--no-fail-bidi");
+            let paths: Vec<PathBuf> = if args.0.is_empty() && git_diff_base.is_none() {
+                vec![PathBuf::from(".")]
+            } else {
+                args.0.iter().map(PathBuf::from).collect()
+            };
+            let rep = scour::ci::run_ci_check(&scour::ci::CiOptions {
+                db_path,
+                ml_db_path,
+                git_diff_base,
+                fail_on_prompt,
+                fail_on_bidi,
+                paths,
+            })?;
+            if let Some(sp) = sarif_out {
+                std::fs::write(&sp, rep.to_sarif_json())
+                    .with_context(|| format!("writing SARIF to {}", sp.display()))?;
+                eprintln!("scour ci-check: wrote SARIF 2.1.0 report to {}", sp.display());
+            }
+            for f in &rep.findings {
+                println!(
+                    "{}:{}: [{}] {}: {}",
+                    f.path,
+                    f.line,
+                    f.level.to_uppercase(),
+                    f.rule_id,
+                    f.message
+                );
+            }
+            eprintln!(
+                "scour ci-check: scanned {} file(s), {} finding(s)",
+                rep.files_scanned,
+                rep.findings.len()
+            );
+            if rep.has_errors() {
+                std::process::exit(1);
             }
         }
         "url" => {
@@ -1439,6 +1557,12 @@ fn run() -> Result<()> {
             let http_api_key = args.take("--api-key").or(fcfg.http_api_key);
             let clamd_socket = args.take("--clamd-socket").map(PathBuf::from).or(fcfg.clamd_socket);
             let clamd_tcp = args.take("--clamd-tcp").or(fcfg.clamd_tcp);
+            let icap_tcp = args.take("--icap-tcp").or(fcfg.icap_tcp);
+            let audit = scour::audit::AuditConfig {
+                jsonl_path: args.take("--audit-log").map(PathBuf::from).or(fcfg.audit_log),
+                webhook_url: args.take("--webhook-url").or(fcfg.webhook_url),
+                syslog_addr: args.take("--syslog-addr").or(fcfg.syslog_addr),
+            };
             let sandbox_str = args.take("--sandbox").or(fcfg.sandbox).unwrap_or_else(|| "auto".into());
             let sandbox = sandbox::SandboxMode::parse(&sandbox_str)?;
             let threads = match args.take("--threads") {
@@ -1496,6 +1620,8 @@ fn run() -> Result<()> {
                 http_api_key,
                 clamd_socket,
                 clamd_tcp,
+                icap_tcp,
+                audit,
                 sandbox,
                 threads,
                 limits,

@@ -26,6 +26,22 @@ jobs:
       - name: Smoke fuzz parsers (15s)
         run: cargo run --profile fuzz --locked --bin fuzz_runner -- --secs 15 --threads 2
 
+  macos-arm64:
+    name: macOS (Apple Silicon ARM64 NEON + Seatbelt)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests (ARM64 NEON + macOS modules)
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked --bin scour
+      - name: Verify CLI & Seatbelt profile smoke test
+        run: |
+          ./target/release/scour --version
+          ./target/release/scour shield --list
+
   docker-build:
     runs-on: ubuntu-latest
     steps:

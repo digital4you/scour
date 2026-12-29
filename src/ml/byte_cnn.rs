@@ -210,13 +210,15 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
         };
         if class == 2 && len >= 64 {
             let e_entry = r64(24);
-            let e_phoff = r64(32) as usize;
+            let e_phoff = usize::try_from(r64(32)).unwrap_or(usize::MAX);
             let e_phentsize = r16(54) as usize;
             let e_phnum = (r16(56) as usize).min(64);
             if e_entry != 0 && e_phentsize >= 56 {
                 for i in 0..e_phnum {
-                    let off = e_phoff.saturating_add(i.saturating_mul(e_phentsize));
-                    if off + 56 > len {
+                    let Some(off) = i.checked_mul(e_phentsize).and_then(|d| e_phoff.checked_add(d)) else {
+                        break;
+                    };
+                    if off.checked_add(56).is_none_or(|end| end > len) {
                         break;
                     }
                     let p_type = r32(off);
@@ -226,9 +228,9 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
                         let p_vaddr = r64(off + 16);
                         let p_filesz = r64(off + 32);
                         if e_entry >= p_vaddr && e_entry < p_vaddr.saturating_add(p_filesz) {
-                            let file_off = p_offset.saturating_add(e_entry - p_vaddr) as usize;
-                            if file_off < len {
-                                return Some(file_off);
+                            let file_off = p_offset.saturating_add(e_entry - p_vaddr);
+                            if let Ok(fo) = usize::try_from(file_off) && fo < len {
+                                return Some(fo);
                             }
                         }
                     }
@@ -241,8 +243,10 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
             let e_phnum = (r16(44) as usize).min(64);
             if e_entry != 0 && e_phentsize >= 32 {
                 for i in 0..e_phnum {
-                    let off = e_phoff.saturating_add(i.saturating_mul(e_phentsize));
-                    if off + 32 > len {
+                    let Some(off) = i.checked_mul(e_phentsize).and_then(|d| e_phoff.checked_add(d)) else {
+                        break;
+                    };
+                    if off.checked_add(32).is_none_or(|end| end > len) {
                         break;
                     }
                     let p_type = r32(off);
@@ -251,9 +255,9 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
                         let p_vaddr = r32(off + 8) as u64;
                         let p_filesz = r32(off + 16) as u64;
                         if e_entry >= p_vaddr && e_entry < p_vaddr.saturating_add(p_filesz) {
-                            let file_off = p_offset.saturating_add(e_entry - p_vaddr) as usize;
-                            if file_off < len {
-                                return Some(file_off);
+                            let file_off = p_offset.saturating_add(e_entry - p_vaddr);
+                            if let Ok(fo) = usize::try_from(file_off) && fo < len {
+                                return Some(fo);
                             }
                         }
                     }
@@ -266,7 +270,7 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
     // 2. PE (Win32 / Win64 / .NET)
     if data.starts_with(b"MZ") {
         let pe_off = u32::from_le_bytes([data[60], data[61], data[62], data[63]]) as usize;
-        if pe_off + 24 + 20 <= len && &data[pe_off..pe_off + 4] == b"PE\x00\x00" {
+        if pe_off.checked_add(44).is_some_and(|end| end <= len) && &data[pe_off..pe_off + 4] == b"PE\x00\x00" {
             let num_sec = (u16::from_le_bytes([data[pe_off + 6], data[pe_off + 7]]) as usize).min(96);
             let opt_size = u16::from_le_bytes([data[pe_off + 20], data[pe_off + 21]]) as usize;
             let ep_rva = u32::from_le_bytes([
@@ -275,11 +279,15 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
                 data[pe_off + 24 + 18],
                 data[pe_off + 24 + 19],
             ]) as u64;
-            let sec_base = pe_off.saturating_add(24).saturating_add(opt_size);
+            let Some(sec_base) = pe_off.checked_add(24).and_then(|p| p.checked_add(opt_size)) else {
+                return None;
+            };
             if ep_rva != 0 {
                 for i in 0..num_sec {
-                    let s = sec_base.saturating_add(i * 40);
-                    if s + 40 > len {
+                    let Some(s) = i.checked_mul(40).and_then(|d| sec_base.checked_add(d)) else {
+                        break;
+                    };
+                    if s.checked_add(40).is_none_or(|end| end > len) {
                         break;
                     }
                     let vsize = u32::from_le_bytes([data[s + 8], data[s + 9], data[s + 10], data[s + 11]]) as u64;
@@ -288,9 +296,9 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
                     let roff = u32::from_le_bytes([data[s + 20], data[s + 21], data[s + 22], data[s + 23]]) as u64;
                     let span = vsize.max(rsize);
                     if ep_rva >= vaddr && ep_rva < vaddr.saturating_add(span) {
-                        let file_off = roff.saturating_add(ep_rva - vaddr) as usize;
-                        if file_off < len {
-                            return Some(file_off);
+                        let file_off = roff.saturating_add(ep_rva - vaddr);
+                        if let Ok(fo) = usize::try_from(file_off) && fo < len {
+                            return Some(fo);
                         }
                     }
                 }
@@ -305,21 +313,21 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
         let ncmds = (u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize).min(128);
         let mut pos = 32usize;
         for _ in 0..ncmds {
-            if pos + 8 > len {
+            if pos.checked_add(8).is_none_or(|end| end > len) {
                 break;
             }
             let cmd = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
             let cmdsize = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
-            if cmdsize < 8 || pos + cmdsize > len {
+            if cmdsize < 8 || pos.checked_add(cmdsize).is_none_or(|end| end > len) {
                 break;
             }
             if cmd == 0x8000_0028 && cmdsize >= 16 {
                 let entryoff = u64::from_le_bytes([
                     data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11],
                     data[pos + 12], data[pos + 13], data[pos + 14], data[pos + 15],
-                ]) as usize;
-                if entryoff < len {
-                    return Some(entryoff);
+                ]);
+                if let Ok(eo) = usize::try_from(entryoff) && eo < len {
+                    return Some(eo);
                 }
             }
             pos += cmdsize;
@@ -481,7 +489,78 @@ unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
     total
 }
 
+/// ARM64 (`aarch64`) baseline NEON SIMD Int8 dot product (works on Apple Silicon,
+/// AWS Graviton, Raspberry Pi, and Android without optional `dotprod`/`i8mm` extensions).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        unsafe {
+            let va = vld1q_s8(pa.add(i));
+            let vb = vld1q_s8(pb.add(i));
+            let p_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+            let p_hi = vmull_high_s8(va, vb);
+            acc0 = vpadalq_s16(acc0, p_lo);
+            acc1 = vpadalq_s16(acc1, p_hi);
+        }
+        i += 16;
+    }
+    let mut total = vaddvq_s32(vaddq_s32(acc0, acc1));
+    while i < n {
+        unsafe {
+            total += (*pa.add(i) as i32) * (*pb.add(i) as i32);
+        }
+        i += 1;
+    }
+    total
+}
+
 impl ByteCnnModel {
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn eval_conv_glu_region_neon(&self, conv: &Conv1dI8, emb_reg: &[i8], out_pool: &mut [f32]) {
+        let pairs = conv.out_ch / 2;
+        let k_len = conv.kernel * conv.emb_dim;
+        let stride_bytes = conv.stride * conv.emb_dim;
+        let steps = (self.window_len - conv.kernel) / conv.stride + 1;
+        let inv_steps = 1.0f32 / (steps as f32);
+
+        let (max_buf, mean_buf) = out_pool.split_at_mut(pairs);
+        max_buf.fill(f32::NEG_INFINITY);
+        mean_buf.fill(0.0);
+
+        let mut combined_scale = [0.0f32; 128];
+        for f in 0..conv.out_ch {
+            combined_scale[f] = self.emb_scale * conv.row_scales[f];
+        }
+
+        for t in 0..steps {
+            let x_win = &emb_reg[t * stride_bytes..t * stride_bytes + k_len];
+            for c in 0..pairs {
+                let w_val = &conv.weights_q[c * k_len..(c + 1) * k_len];
+                let w_gate = &conv.weights_q[(pairs + c) * k_len..(pairs + c + 1) * k_len];
+                let dv = unsafe { dot_i8_neon(x_win, w_val) };
+                let dg = unsafe { dot_i8_neon(x_win, w_gate) };
+                let v = (dv as f32) * combined_scale[c] + conv.bias[c];
+                let g = (dg as f32) * combined_scale[pairs + c] + conv.bias[pairs + c];
+                let act = v * sigmoid_f32(g);
+                if act > max_buf[c] {
+                    max_buf[c] = act;
+                }
+                mean_buf[c] += act;
+            }
+        }
+        for m in mean_buf.iter_mut() {
+            *m *= inv_steps;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn eval_conv_glu_region_avx2(&self, conv: &Conv1dI8, emb_reg: &[i8], out_pool: &mut [f32]) {
@@ -562,6 +641,7 @@ impl ByteCnnModel {
 
     /// Evaluate one Conv1d + GLU branch over one packed `i8` embedded region `[window_len * emb_dim]`,
     /// writing `[max_pool(pairs), mean_pool(pairs)]` into `out_pool` (length `2 * pairs`).
+    #[allow(unreachable_code)]
     fn eval_conv_glu_region(&self, conv: &Conv1dI8, emb_reg: &[i8], out_pool: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -574,6 +654,13 @@ impl ByteCnnModel {
         if std::arch::is_x86_feature_detected!("sse4.1") {
             unsafe {
                 self.eval_conv_glu_region_sse41(conv, emb_reg, out_pool);
+            }
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe {
+                self.eval_conv_glu_region_neon(conv, emb_reg, out_pool);
             }
             return;
         }
@@ -779,6 +866,11 @@ impl ByteCnnModel {
         }
         if fine_pairs == 0 || fine_pairs > 64 || coarse_pairs == 0 || coarse_pairs > 64 || hidden_dim == 0 || hidden_dim > 1024 {
             bail!("unsupported .scnn channel counts: fine={fine_pairs} coarse={coarse_pairs} hid={hidden_dim}");
+        }
+        if fine_k == 0 || fine_k > window_len || fine_s == 0 || fine_s > window_len
+            || coarse_k == 0 || coarse_k > window_len || coarse_s == 0 || coarse_s > window_len
+        {
+            bail!("unsupported .scnn conv kernel/stride: fine=({fine_k},{fine_s}) coarse=({coarse_k},{coarse_s}) W={window_len}");
         }
 
         let temperature = take_f32(&mut cur)?.max(1e-3);
@@ -1025,5 +1117,32 @@ mod tests {
         elf[..4].copy_from_slice(b"\x7fELF");
         let rep = cnn.evaluate(&elf);
         assert!(rep.score.is_finite() && rep.score >= 0.0 && rep.score <= 1.0);
+    }
+
+    #[test]
+    fn find_entry_offset_rejects_max_header_offsets_without_overflow() {
+        // Fuzz regression: ELF64 with e_phoff = u64::MAX previously overflowed `off + 56`.
+        let mut elf64 = vec![0u8; 128];
+        elf64[..4].copy_from_slice(b"\x7fELF");
+        elf64[4] = 2; // 64-bit
+        elf64[5] = 1; // LE
+        elf64[24..32].copy_from_slice(&1u64.to_le_bytes()); // e_entry
+        elf64[32..40].copy_from_slice(&u64::MAX.to_le_bytes()); // e_phoff = MAX
+        elf64[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf64[56..58].copy_from_slice(&4u16.to_le_bytes()); // e_phnum
+        assert_eq!(find_entry_offset(&elf64), None);
+
+        // PE with pe_off = u32::MAX
+        let mut pe = vec![0u8; 128];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(find_entry_offset(&pe), None);
+
+        // Mach-O 64 with cmdsize = u32::MAX
+        let mut macho = vec![0u8; 128];
+        macho[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        macho[16..20].copy_from_slice(&2u32.to_le_bytes());
+        macho[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(find_entry_offset(&macho), None);
     }
 }

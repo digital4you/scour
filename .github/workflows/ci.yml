@@ -40,7 +40,7 @@ jobs:
       - name: Verify CLI & Seatbelt profile smoke test
         run: |
           ./target/release/scour --version
-          ./target/release/scour shield --list
+          ./target/release/scour shield list
 
   docker-build:
     runs-on: ubuntu-latest

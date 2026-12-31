@@ -41,6 +41,7 @@ Scour serves HTTP/1.1 REST (`POST /scan`, `POST /sanitize`, `POST /url`, `GET /h
 - [Engine Repository](https://github.com/digital4you/scour): Pure-Rust `scour` source code (`Apache-2.0`, MSRV Rust 1.101).
 - [Engine Releases](https://github.com/digital4you/scour/releases): Pre-built Linux (`x86_64`) and macOS Apple Silicon (`arm64`) binaries with `SHA256SUMS.txt`.
 - [Container Registry (GHCR)](https://github.com/digital4you/scour/pkgs/container/scour): `ghcr.io/digital4you/scour:latest` (`FROM scratch` scanner) and `ghcr.io/digital4you/scour:latest-full` (updater sidecar).
+- [Digital4You](https://digital4you.ch/): Project maintainer website.
 
 ## Optional
 

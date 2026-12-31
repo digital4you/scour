@@ -43,6 +43,11 @@
         "softwareVersion": "0.9.1",
         "url": "https://digital4you.github.io/scour/",
         "codeRepository": "https://github.com/digital4you/scour",
+        "author": {
+          "@type": "Organization",
+          "name": "Digital4You",
+          "url": "https://digital4you.ch/"
+        },
         "description": "Fast, low-memory, pure-Rust ClamAV (clamd) and ClamTk alternative using 6 MiB idle RAM instead of 1 GiB, with HTTP REST, clamd INSTREAM, ICAP/1.0, Landlock and Seatbelt sandboxing, CDR sanitization, QR quishing decoding, and offline zero-day ML.",
         "offers": {
           "@type": "Offer",
@@ -284,7 +289,8 @@
       text-underline-offset: 0.2em;
     }
     a:hover { text-decoration: underline; }
-    main p a {
+    main p a,
+    .footer-row > span a {
       text-decoration: underline;
       text-decoration-thickness: 1.5px;
       text-underline-offset: 0.2em;
@@ -1266,7 +1272,7 @@ sudo apt update &amp;&amp; sudo apt install scour-desktop
   <footer class="site-footer">
     <div class="wrap">
       <div class="footer-row">
-        <span>Scour &mdash; Apache-2.0 open source</span>
+        <span>Scour &mdash; Apache-2.0 open source by <a href="https://digital4you.ch/">Digital4You</a></span>
         <div class="footer-links">
           <a href="https://github.com/digital4you/scour">Engine</a>
           <a href="https://github.com/digital4you/scour-desktop">Desktop</a>

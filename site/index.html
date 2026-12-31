@@ -3,19 +3,31 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#F5F7FA" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#171E27" media="(prefers-color-scheme: dark)" />
   <title>Scour — Low-Memory ClamAV (clamd) Alternative in Pure Rust</title>
   <meta name="description" content="Scour is an open-source, drop-in ClamAV (clamd) and ClamTk alternative in pure Rust. Runs on 6 MiB idle RAM instead of 1 GiB, starts in 10.5 ms, speaks HTTP REST, clamd INSTREAM, and ICAP/1.0, and includes a native Linux and macOS desktop app." />
   <meta name="google-site-verification" content="Y_5WRIVZXmElGYVWXDhL789_sIL6mUMwN-Rn3mNRzno" />
   <link rel="canonical" href="https://digital4you.github.io/scour/" />
+  <link rel="alternate" type="text/plain" href="llms.txt" title="LLM summary (llms.txt)" />
   <link rel="icon" type="image/svg+xml" href="assets/scour-logo.svg" />
+  <link rel="preload" href="fonts/ibm-plex-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="fonts/ibm-plex-mono-400-latin.woff2" as="font" type="font/woff2" crossorigin />
 
   <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Scour" />
   <meta property="og:title" content="Scour — ClamAV signatures at 6 MiB of RAM" />
   <meta property="og:description" content="Pure-Rust ClamAV (clamd) and ClamTk alternative: 6 MiB idle RSS vs 969 MiB, 10.5 ms cold start, HTTP REST, INSTREAM, ICAP/1.0, CDR, QR quishing, and Linux/macOS desktop GUI." />
   <meta property="og:url" content="https://digital4you.github.io/scour/" />
+  <meta property="og:image" content="https://digital4you.github.io/scour/assets/desktop-dark.webp" />
+  <meta property="og:image:width" content="1080" />
+  <meta property="og:image:height" content="720" />
+  <meta property="og:image:alt" content="scour-desktop overview showing active real-time Landlock protection, scan counters, and watched folders" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Scour — Low-Memory ClamAV Alternative in Pure Rust" />
   <meta name="twitter:description" content="Drop-in ClamAV-compatible malware scanner using 6 MiB idle RAM instead of 1 GiB, with CDR, ICAP/1.0, and a native Linux/macOS desktop app." />
+  <meta name="twitter:image" content="https://digital4you.github.io/scour/assets/desktop-dark.webp" />
+  <meta name="twitter:image:alt" content="scour-desktop overview showing active real-time Landlock protection, scan counters, and watched folders" />
 
   <script type="application/ld+json">
   {
@@ -81,12 +93,44 @@
 
   <style>
     @font-face {
+      font-family: "IBM Plex Sans Fallback";
+      src: local("Arial"), local("Liberation Sans"), local("Helvetica Neue"), local("Helvetica");
+      size-adjust: 101%;
+      ascent-override: 101.5%;
+      descent-override: 27.2%;
+      line-gap-override: 0%;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono Fallback";
+      src: local("Liberation Mono"), local("Courier New"), local("Menlo");
+      size-adjust: 100%;
+      ascent-override: 102.5%;
+      descent-override: 27.5%;
+      line-gap-override: 0%;
+    }
+    @font-face {
       font-family: "IBM Plex Sans";
       font-style: normal;
       font-weight: 400 700;
       font-display: swap;
       src: url("fonts/ibm-plex-sans-latin-ext.woff2") format("woff2");
       unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+    }
+    @font-face {
+      font-family: "IBM Plex Sans Fallback";
+      src: local("Arial"), local("Liberation Sans"), local("Helvetica Neue"), local("Helvetica");
+      size-adjust: 101%;
+      ascent-override: 101.5%;
+      descent-override: 27.2%;
+      line-gap-override: 0%;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono Fallback";
+      src: local("Liberation Mono"), local("Courier New"), local("Menlo");
+      size-adjust: 100%;
+      ascent-override: 102.5%;
+      descent-override: 27.5%;
+      line-gap-override: 0%;
     }
     @font-face {
       font-family: "IBM Plex Sans";
@@ -151,8 +195,8 @@
       --code-ink: #EAF0F7;
       --code-muted: #93A6BC;
       --shadow-frame: 0 18px 42px -18px rgba(19, 29, 41, 0.22), 0 4px 12px -4px rgba(19, 29, 41, 0.08);
-      --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: "IBM Plex Sans", "IBM Plex Sans Fallback", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: "IBM Plex Mono", "IBM Plex Mono Fallback", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
 
     :root[data-theme="dark"] {
@@ -240,6 +284,27 @@
       text-underline-offset: 0.2em;
     }
     a:hover { text-decoration: underline; }
+    main p a {
+      text-decoration: underline;
+      text-decoration-thickness: 1.5px;
+      text-underline-offset: 0.2em;
+    }
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 8px;
+      z-index: 100;
+      padding: 8px 14px;
+      border-radius: 6px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .skip-link:focus {
+      left: 12px;
+      text-decoration: none;
+    }
 
     :focus-visible {
       outline: 2px solid var(--accent);
@@ -828,11 +893,12 @@
     }
   </style>
 </head>
-<body>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <div class="wrap nav-bar">
-      <a class="brand" href="#">
-        <img src="assets/scour-logo.svg" alt="" width="28" height="28" />
+      <a class="brand" href="#top">
+        <img src="assets/scour-logo.svg" alt="" width="28" height="28" decoding="async" />
         <span>scour</span>
         <span class="brand-ver">0.9.1</span>
       </a>
@@ -855,7 +921,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main">
     <section class="hero">
       <div class="wrap hero-grid">
         <div>
@@ -945,13 +1011,13 @@
         </p>
 
         <div class="tab-bar" role="tablist" aria-label="Deployment configurations">
-          <button class="tab-btn active" type="button" data-tab="nextcloud" role="tab" aria-selected="true">Nextcloud &amp; Docker</button>
-          <button class="tab-btn" type="button" data-tab="rspamd" role="tab" aria-selected="false">Postfix &amp; Rspamd</button>
-          <button class="tab-btn" type="button" data-tab="icap" role="tab" aria-selected="false">Squid ICAP/1.0</button>
-          <button class="tab-btn" type="button" data-tab="desktop-cli" role="tab" aria-selected="false">Linux &amp; macOS desktop</button>
+          <button class="tab-btn active" id="tab-nextcloud" type="button" data-tab="nextcloud" role="tab" aria-selected="true" aria-controls="panel-nextcloud" tabindex="0">Nextcloud &amp; Docker</button>
+          <button class="tab-btn" id="tab-rspamd" type="button" data-tab="rspamd" role="tab" aria-selected="false" aria-controls="panel-rspamd" tabindex="-1">Postfix &amp; Rspamd</button>
+          <button class="tab-btn" id="tab-icap" type="button" data-tab="icap" role="tab" aria-selected="false" aria-controls="panel-icap" tabindex="-1">Squid ICAP/1.0</button>
+          <button class="tab-btn" id="tab-desktop-cli" type="button" data-tab="desktop-cli" role="tab" aria-selected="false" aria-controls="panel-desktop-cli" tabindex="-1">Linux &amp; macOS desktop</button>
         </div>
 
-        <div class="tab-panel active" id="panel-nextcloud" role="tabpanel">
+        <div class="tab-panel active" id="panel-nextcloud" role="tabpanel" aria-labelledby="tab-nextcloud">
           <div class="terminal">
             <div class="terminal-head">
               <span>docker-compose.yml — Nextcloud / Paperless-ngx (128 MiB hard cap)</span>
@@ -977,7 +1043,7 @@
           </div>
         </div>
 
-        <div class="tab-panel" id="panel-rspamd" role="tabpanel">
+        <div class="tab-panel" id="panel-rspamd" role="tabpanel" aria-labelledby="tab-rspamd">
           <div class="terminal">
             <div class="terminal-head">
               <span>/etc/rspamd/local.d/antivirus.conf</span>
@@ -995,7 +1061,7 @@
           </div>
         </div>
 
-        <div class="tab-panel" id="panel-icap" role="tabpanel">
+        <div class="tab-panel" id="panel-icap" role="tabpanel" aria-labelledby="tab-icap">
           <div class="terminal">
             <div class="terminal-head">
               <span>scour ICAP/1.0 server + squid.conf</span>
@@ -1014,7 +1080,7 @@ adaptation_access scour_resp allow all</pre>
           </div>
         </div>
 
-        <div class="tab-panel" id="panel-desktop-cli" role="tabpanel">
+        <div class="tab-panel" id="panel-desktop-cli" role="tabpanel" aria-labelledby="tab-desktop-cli">
           <div class="terminal">
             <div class="terminal-head">
               <span>Ubuntu / Debian signed APT repository (also available as Flatpak, AppImage &amp; macOS .dmg)</span>
@@ -1153,8 +1219,8 @@ sudo apt update &amp;&amp; sudo apt install scour-desktop
 
         <figure class="desktop-shot" style="margin: 0;">
           <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="assets/desktop-dark.webp" id="shot-dark-src" />
-            <img src="assets/desktop-light.webp" alt="scour-desktop overview showing active real-time Landlock protection, scan counters, and watched folders" width="1200" height="812" loading="lazy" id="shot-img" />
+            <source media="(prefers-color-scheme: dark)" srcset="assets/desktop-dark-600.webp 600w, assets/desktop-dark.webp 1080w" sizes="(max-width: 900px) calc(100vw - 36px), 582px" id="shot-dark-src" />
+            <img src="assets/desktop-light-600.webp" srcset="assets/desktop-light-600.webp 600w, assets/desktop-light.webp 1080w" sizes="(max-width: 900px) calc(100vw - 36px), 582px" alt="scour-desktop overview showing active real-time Landlock protection, scan counters, and watched folders" width="1080" height="720" loading="lazy" decoding="async" id="shot-img" />
           </picture>
         </figure>
       </div>
@@ -1207,6 +1273,7 @@ sudo apt update &amp;&amp; sudo apt install scour-desktop
           <a href="https://github.com/digital4you/scour/blob/master/docs/clamav-alternative.md">Migration guide</a>
           <a href="https://github.com/digital4you/scour/blob/master/docs/openapi.yaml">OpenAPI spec</a>
           <a href="https://github.com/digital4you/scour/blob/master/SECURITY.md">Security</a>
+          <a href="llms.txt">llms.txt</a>
         </div>
       </div>
       <p class="disclaimer">
@@ -1222,17 +1289,23 @@ sudo apt update &amp;&amp; sudo apt install scour-desktop
       const darkSrc = document.getElementById("shot-dark-src");
       const shotImg = document.getElementById("shot-img");
 
+      const darkSrcset = "assets/desktop-dark-600.webp 600w, assets/desktop-dark.webp 1080w";
+      const lightSrcset = "assets/desktop-light-600.webp 600w, assets/desktop-light.webp 1080w";
+
       function syncShot(theme) {
         if (!darkSrc || !shotImg) return;
         if (theme === "dark") {
           darkSrc.media = "all";
-          shotImg.src = "assets/desktop-dark.webp";
+          shotImg.src = "assets/desktop-dark-600.webp";
+          shotImg.srcset = darkSrcset;
         } else if (theme === "light") {
           darkSrc.media = "not all";
-          shotImg.src = "assets/desktop-light.webp";
+          shotImg.src = "assets/desktop-light-600.webp";
+          shotImg.srcset = lightSrcset;
         } else {
           darkSrc.media = "(prefers-color-scheme: dark)";
-          shotImg.src = "assets/desktop-light.webp";
+          shotImg.src = "assets/desktop-light-600.webp";
+          shotImg.srcset = lightSrcset;
         }
       }
 
@@ -1253,17 +1326,36 @@ sudo apt update &amp;&amp; sudo apt install scour-desktop
         });
       }
 
-      document.querySelectorAll(".tab-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const key = btn.getAttribute("data-tab");
-          document.querySelectorAll(".tab-btn").forEach((b) => {
-            const active = b === btn;
-            b.classList.toggle("active", active);
-            b.setAttribute("aria-selected", active ? "true" : "false");
-          });
-          document.querySelectorAll(".tab-panel").forEach((p) => {
-            p.classList.toggle("active", p.id === "panel-" + key);
-          });
+      const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+      function activateTab(btn, focusBtn) {
+        const key = btn.getAttribute("data-tab");
+        tabButtons.forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", active ? "true" : "false");
+          b.setAttribute("tabindex", active ? "0" : "-1");
+        });
+        document.querySelectorAll(".tab-panel").forEach((p) => {
+          p.classList.toggle("active", p.id === "panel-" + key);
+        });
+        if (focusBtn) btn.focus();
+      }
+      tabButtons.forEach((btn, idx) => {
+        btn.addEventListener("click", () => activateTab(btn, false));
+        btn.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            activateTab(tabButtons[(idx + 1) % tabButtons.length], true);
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            activateTab(tabButtons[(idx - 1 + tabButtons.length) % tabButtons.length], true);
+          } else if (e.key === "Home") {
+            e.preventDefault();
+            activateTab(tabButtons[0], true);
+          } else if (e.key === "End") {
+            e.preventDefault();
+            activateTab(tabButtons[tabButtons.length - 1], true);
+          }
         });
       });
 

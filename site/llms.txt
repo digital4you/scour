@@ -1,0 +1,47 @@
+# Scour
+
+> Scour (`v0.9.1`) is an open-source (Apache-2.0), pure-Rust, drop-in ClamAV (`clamd`) and ClamTk alternative. It compiles official ClamAV signature databases (99.9998% rule coverage), YARA rules, and threat-intelligence hash feeds into a read-only memory-mapped `.scdb` database, running in ~6 MiB idle RSS (vs ~969 MiB for `clamd 1.5.4`) with ~10.5 ms cold startup, zero-pause atomic reloads, and in-process Linux Landlock / macOS Seatbelt sandboxing.
+
+Scour serves HTTP/1.1 REST (`POST /scan`, `POST /sanitize`, `POST /url`, `GET /health`, `GET /stats`, `GET /metrics`), stateless `clamd` (`INSTREAM`, `FILDES`, `PING`, `VERSION`, `STATS`, `IDSESSION`, `RELOAD`) for Nextcloud, Postfix, Rspamd, Amavis, and Mailcow, and RFC 3507 ICAP/1.0 (`OPTIONS`, `REQMOD`, `RESPMOD`) for Squid, HAProxy, and Envoy. All scanning, Content Disarm & Reconstruction (CDR), ISO/IEC 18004 QR "quishing" decoding, offline SafeLinks-unwrapping URL blocklists (`.scurl`), prompt-injection detection, and embedded `MalConv-Nano` Int8 Byte-CNN static ML run locally with zero cloud telemetry and zero C/C++ runtime dependencies.
+
+## Key Benchmarks vs `clamd 1.5.4` (same Linux host, same official signatures)
+
+- Idle resident memory: 6.0 MiB RSS (0.52 MiB anonymous) vs 969 MiB RSS (956 MiB anonymous) — 161x lower.
+- Peak memory under load (`VmHWM`): 62.1 MiB vs 998.8 MiB — 16x lower.
+- Cold startup and DB open: 10.5 ms vs 14,928 ms — 1,425x faster.
+- Apache Tika 367 real Office documents (56.9 MiB): 2.77 s vs 122.7 s — 44x faster, 0 false positives.
+- Differential parity: 1,257 / 1,257 (100.00%) confirmed matches against `clamd 1.5.4`; 99.9998% of official ClamAV rules loaded.
+- Container footprint: ~13 MiB `FROM scratch` image (`ghcr.io/digital4you/scour:latest`), no shell, built with Rust 1.101.
+- Continuous fuzzing: 746M+ ASan `libFuzzer` executions across 21 targets, 0 unresolved crashes.
+
+## Honest Trade-Offs
+
+- Stateless streaming only in `scour serve`: legacy host-filesystem commands (`SCAN`, `MULTISCAN`, `CONTSCAN`) are intentionally omitted so the scanner worker stays confined inside Linux Landlock / macOS Seatbelt with zero host filesystem read access. Use `INSTREAM` / `FILDES`, `scour scan`, or `scour agent`.
+- Bytecode signatures (`.cbc`): ClamAV LLVM bytecode files are not executed.
+- Audit status: `v0.9.x` has not yet undergone an independent third-party security audit; keep default Landlock/Seatbelt and container sandboxing enabled.
+- Affiliation: Independent open-source project compatible with ClamAV signature databases and the stateless `INSTREAM` protocol; not affiliated with or endorsed by Cisco Systems, Inc. or the ClamAV project.
+
+## Documentation
+
+- [Landing Page](https://digital4you.github.io/scour/): Product overview, benchmarks vs ClamAV and ClamTk, drop-in configs, and FAQ.
+- [Engine README](https://github.com/digital4you/scour/blob/master/README.md): Full CLI reference, HTTP/clamd/ICAP APIs, CDR, QR decoding, local URL lookup (`.scurl`), URL heuristics, quad-family ML, and deployment options.
+- [ClamAV & ClamTk Migration Guide](https://github.com/digital4you/scour/blob/master/docs/clamav-alternative.md): Side-by-side comparison and drop-in configurations for Docker Compose (Nextcloud / Paperless-ngx), Postfix + Rspamd, Squid ICAP/1.0, and Linux/macOS desktops.
+- [OpenAPI 3.1 Specification](https://github.com/digital4you/scour/blob/master/docs/openapi.yaml): Complete schema for `/scan`, `/sanitize`, `/url`, `/health`, `/stats`, `/metrics`, and `/reload`.
+- [Security Policy](https://github.com/digital4you/scour/blob/master/SECURITY.md): Threat model, supported formats, fuzzing coverage, hardened deployment tiers, and private vulnerability reporting.
+
+## Desktop Application (`scour-desktop`)
+
+- [Scour Desktop Repository](https://github.com/digital4you/scour-desktop): Native GPU-accelerated (GPUI) antivirus GUI for Linux (Wayland/X11) and macOS Apple Silicon (Metal), backed by a local sandboxed `scour agent` over a private Unix domain socket (`0600`).
+- [Desktop README & Installation](https://github.com/digital4you/scour-desktop/blob/master/README.md): Real-time folder and USB protection, forensic quarantine vault with CDR Disarm & Restore, Vault Shield (Landlock / Seatbelt), Attack Graph, KDE Dolphin / GNOME Files actions, and Zero-Cloud Firefox/Chrome companion extension.
+- [Desktop Releases](https://github.com/digital4you/scour-desktop/releases): Signed Ubuntu/Debian `.deb`, Flatpak (`ch.digital4you.Scour` on Freedesktop 25.08 with bundled `freshclam`), AppImage, Apple Silicon macOS `.dmg`, and Windows `.zip`.
+- [Signed APT Repository](https://digital4you.github.io/scour-desktop/): Ubuntu and Debian `amd64` APT repository for `scour-desktop`.
+
+## Source & Releases
+
+- [Engine Repository](https://github.com/digital4you/scour): Pure-Rust `scour` source code (`Apache-2.0`, MSRV Rust 1.101).
+- [Engine Releases](https://github.com/digital4you/scour/releases): Pre-built Linux (`x86_64`) and macOS Apple Silicon (`arm64`) binaries with `SHA256SUMS.txt`.
+- [Container Registry (GHCR)](https://github.com/digital4you/scour/pkgs/container/scour): `ghcr.io/digital4you/scour:latest` (`FROM scratch` scanner) and `ghcr.io/digital4you/scour:latest-full` (updater sidecar).
+
+## Optional
+
+- [Sitemap](https://digital4you.github.io/scour/sitemap.xml): XML sitemap for the Scour landing site.

@@ -318,9 +318,11 @@ fn test_archives_and_heuristics_and_malformed_inputs() {
     assert_eq!(Scanner::new(&db, &lim).scan(&gz_bytes), Some("Test.Payload".into()));
 
     // Heuristic MaxFileSize alert
-    let mut hlim = Limits::default();
-    hlim.max_file_size = 10;
-    hlim.alert_exceeds_max = true;
+    let hlim = Limits {
+        max_file_size: 10,
+        alert_exceeds_max: true,
+        ..Limits::default()
+    };
     assert_eq!(
         Scanner::new(&db, &hlim).scan(b"0123456789abcdef"),
         Some("Heuristics.Limits.Exceeded.MaxFileSize".into())
@@ -656,8 +658,10 @@ fn test_v7_deep_containers_cdb_deobf_and_policy_signals() {
     assert!(rep.signals.is_polyglot);
     assert_eq!(rep.matches, vec!["Test.SmuggledPayload"]);
 
-    let mut plim = Limits::default();
-    plim.alert_polyglot = true;
+    let plim = Limits {
+        alert_polyglot: true,
+        ..Limits::default()
+    };
     let mut clean_z = std::io::Cursor::new(Vec::new());
     {
         let mut zw = zip::ZipWriter::new(&mut clean_z);
@@ -671,8 +675,10 @@ fn test_v7_deep_containers_cdb_deobf_and_policy_signals() {
 
     // 3. SVG script detection + --alert-svg-script
     let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
-    let mut slim = Limits::default();
-    slim.alert_svg_script = true;
+    let slim = Limits {
+        alert_svg_script: true,
+        ..Limits::default()
+    };
     let srep = Scanner::new(&db, &slim).scan_report(svg, false);
     assert_eq!(srep.detected_type, "svg");
     assert!(srep.signals.has_svg_script);
@@ -969,7 +975,7 @@ rule Real_Malware_Rule {
     std::fs::write(dir.join("local.ign2"), ign2).unwrap();
     let out = dir.join("out.scdb");
     crate::compile::compile_with_opts(
-        &[dir.clone()],
+        std::slice::from_ref(&dir),
         &out,
         crate::compile::CompileOptions {
             include_pua: false,
@@ -1092,7 +1098,7 @@ rule Pe_Imphash_Or_Chain {
 "#;
     std::fs::write(dir.join("mod.yar"), yar).unwrap();
     let out = dir.join("out.scdb");
-    crate::compile::compile(&[dir.clone()], &out).unwrap();
+    crate::compile::compile(std::slice::from_ref(&dir), &out).unwrap();
     let db = crate::db::Db::open(&out).unwrap();
     let lim = Limits::default();
 
@@ -1546,7 +1552,7 @@ fn test_apk_dex_padded_script_and_dos_limits() {
     //    - binary blob with accidental `iex` + backticks must NOT hit ps-obfuscated-cradle
     //    - release notes mentioning exec(), zlib.decompress(), b64decode() far apart must NOT hit py-obfuscated-exec
     //    - bash TCP client using `exec 3<>/dev/tcp/...` without shell redirect must NOT hit unix-reverse-shell
-    let mut bin_blob = vec![0x01u8, 0x02, 0x03, 0x04, 0x80, 0x90, 0xff, 0x10].repeat(512);
+    let mut bin_blob = [0x01u8, 0x02, 0x03, 0x04, 0x80, 0x90, 0xff, 0x10].repeat(512);
     bin_blob.extend_from_slice(b" iex a`b c`d e`f g`h i`j k`l m`n ");
     let rep = Scanner::new(&db, &lim_heur).scan_report(&bin_blob, true);
     assert!(!rep.heuristics.as_ref().is_some_and(|h| h.suspicious()), "binary blob must not trigger script heuristics");

@@ -2035,9 +2035,8 @@ impl<'a> CondParser<'a> {
         let at = self.i;
         let Some(t) = self.toks.get(at..at + 7) else { return Ok(None) };
         if t[0] == "pe" && t[1] == "." && t[2] == "imphash" && t[3] == "(" && t[4] == ")" && matches!(t[5], "==" | "!=") {
-            let h = parse_quoted_md5(t[6]).map_err(|e| {
+            let h = parse_quoted_md5(t[6]).inspect_err(|_| {
                 self.reason = Some(SkipReason::Module("pe"));
-                e
             })?;
             self.i = at + 7;
             self.work += 7;

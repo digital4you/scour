@@ -279,9 +279,7 @@ pub fn find_entry_offset(data: &[u8]) -> Option<usize> {
                 data[pe_off + 24 + 18],
                 data[pe_off + 24 + 19],
             ]) as u64;
-            let Some(sec_base) = pe_off.checked_add(24).and_then(|p| p.checked_add(opt_size)) else {
-                return None;
-            };
+            let sec_base = pe_off.checked_add(24).and_then(|p| p.checked_add(opt_size))?;
             if ep_rva != 0 {
                 for i in 0..num_sec {
                     let Some(s) = i.checked_mul(40).and_then(|d| sec_base.checked_add(d)) else {
@@ -406,7 +404,7 @@ fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
-#[inline]
+#[inline(always)]
 unsafe fn dot_i8_sse41(a: &[i8], b: &[i8]) -> i32 {
     use std::arch::x86_64::*;
     let n = a.len();
@@ -443,7 +441,7 @@ unsafe fn dot_i8_sse41(a: &[i8], b: &[i8]) -> i32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[inline]
+#[inline(always)]
 unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
     use std::arch::x86_64::*;
     let n = a.len();
@@ -489,10 +487,10 @@ unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
     total
 }
 
-/// ARM64 (`aarch64`) baseline NEON SIMD Int8 dot product (works on Apple Silicon,
-/// AWS Graviton, Raspberry Pi, and Android without optional `dotprod`/`i8mm` extensions).
+/// ARM64 (`aarch64`) baseline NEON SIMD Int8 dot product (fallback when `dotprod` is unavailable).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
+#[inline(always)]
 unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
     use std::arch::aarch64::*;
     let n = a.len().min(b.len());
@@ -522,7 +520,88 @@ unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
     total
 }
 
+/// ARM64 (`aarch64`) NEON `dotprod` (`SDOT`) Int8 dot product (Apple Silicon, AWS Graviton 2/3/4,
+/// Cortex-A76+). Uses `vdotq_s32` (stabilized in Rust 1.98) for 16 i8x8->i32 MACs per instruction.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+#[inline(always)]
+unsafe fn dot_i8_neon_dotprod(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        unsafe {
+            let va0 = vld1q_s8(pa.add(i));
+            let vb0 = vld1q_s8(pb.add(i));
+            acc0 = vdotq_s32(acc0, va0, vb0);
+            let va1 = vld1q_s8(pa.add(i + 16));
+            let vb1 = vld1q_s8(pb.add(i + 16));
+            acc1 = vdotq_s32(acc1, va1, vb1);
+        }
+        i += 32;
+    }
+    while i + 16 <= n {
+        unsafe {
+            let va = vld1q_s8(pa.add(i));
+            let vb = vld1q_s8(pb.add(i));
+            acc0 = vdotq_s32(acc0, va, vb);
+        }
+        i += 16;
+    }
+    let mut total = vaddvq_s32(vaddq_s32(acc0, acc1));
+    while i < n {
+        unsafe {
+            total += (*pa.add(i) as i32) * (*pb.add(i) as i32);
+        }
+        i += 1;
+    }
+    total
+}
+
 impl ByteCnnModel {
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn eval_conv_glu_region_neon_dotprod(&self, conv: &Conv1dI8, emb_reg: &[i8], out_pool: &mut [f32]) {
+        let pairs = conv.out_ch / 2;
+        let k_len = conv.kernel * conv.emb_dim;
+        let stride_bytes = conv.stride * conv.emb_dim;
+        let steps = (self.window_len - conv.kernel) / conv.stride + 1;
+        let inv_steps = 1.0f32 / (steps as f32);
+
+        let (max_buf, mean_buf) = out_pool.split_at_mut(pairs);
+        max_buf.fill(f32::NEG_INFINITY);
+        mean_buf.fill(0.0);
+
+        let mut combined_scale = [0.0f32; 128];
+        for f in 0..conv.out_ch {
+            combined_scale[f] = self.emb_scale * conv.row_scales[f];
+        }
+
+        for t in 0..steps {
+            let x_win = &emb_reg[t * stride_bytes..t * stride_bytes + k_len];
+            for c in 0..pairs {
+                let w_val = &conv.weights_q[c * k_len..(c + 1) * k_len];
+                let w_gate = &conv.weights_q[(pairs + c) * k_len..(pairs + c + 1) * k_len];
+                let dv = unsafe { dot_i8_neon_dotprod(x_win, w_val) };
+                let dg = unsafe { dot_i8_neon_dotprod(x_win, w_gate) };
+                let v = (dv as f32) * combined_scale[c] + conv.bias[c];
+                let g = (dg as f32) * combined_scale[pairs + c] + conv.bias[pairs + c];
+                let act = v * sigmoid_f32(g);
+                if act > max_buf[c] {
+                    max_buf[c] = act;
+                }
+                mean_buf[c] += act;
+            }
+        }
+        for m in mean_buf.iter_mut() {
+            *m *= inv_steps;
+        }
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
     unsafe fn eval_conv_glu_region_neon(&self, conv: &Conv1dI8, emb_reg: &[i8], out_pool: &mut [f32]) {
@@ -659,8 +738,14 @@ impl ByteCnnModel {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            unsafe {
-                self.eval_conv_glu_region_neon(conv, emb_reg, out_pool);
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                unsafe {
+                    self.eval_conv_glu_region_neon_dotprod(conv, emb_reg, out_pool);
+                }
+            } else {
+                unsafe {
+                    self.eval_conv_glu_region_neon(conv, emb_reg, out_pool);
+                }
             }
             return;
         }
@@ -748,11 +833,11 @@ impl ByteCnnModel {
         // Exact per-region attribution (~4 us): score each 128-dim block isolated
         let mut region_scores = [0.0f32; 3];
         let mut masked = vec![0.0f32; total_dim];
-        for r in 0..self.num_regions.min(3) {
+        for (r, slot) in region_scores.iter_mut().enumerate().take(self.num_regions.min(3)) {
             masked.fill(0.0);
             let s = r * reg_dim;
             masked[s..s + reg_dim].copy_from_slice(&pooled[s..s + reg_dim]);
-            region_scores[r] = sigmoid_f32(self.eval_head_from_normed(&masked));
+            *slot = sigmoid_f32(self.eval_head_from_normed(&masked));
         }
         let mut best_idx = 0usize;
         for r in 1..3 {
@@ -861,7 +946,7 @@ impl ByteCnnModel {
         let coarse_pairs = take_u32(&mut cur)? as usize;
         let hidden_dim = take_u32(&mut cur)? as usize;
 
-        if window_len < 64 || window_len > 65536 || num_regions != 3 || emb_vocab != 257 || emb_dim == 0 || emb_dim > 64 {
+        if !(64..=65536).contains(&window_len) || num_regions != 3 || emb_vocab != 257 || emb_dim == 0 || emb_dim > 64 {
             bail!("unsupported .scnn geometry: W={window_len} R={num_regions} V={emb_vocab} E={emb_dim}");
         }
         if fine_pairs == 0 || fine_pairs > 64 || coarse_pairs == 0 || coarse_pairs > 64 || hidden_dim == 0 || hidden_dim > 1024 {
@@ -1103,6 +1188,18 @@ mod tests {
                 }
                 if std::arch::is_x86_feature_detected!("avx2") {
                     assert_eq!(s_ref, unsafe { dot_i8_avx2(&a, &b) }, "AVX2 mismatch at len={len}");
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            for len in [1usize, 15, 16, 31, 32, 128, 512, 519] {
+                let a: Vec<i8> = (0..len).map(|i| ((i * 37) as i32 % 255 - 127) as i8).collect();
+                let b: Vec<i8> = (0..len).map(|i| ((i * 53) as i32 % 255 - 127) as i8).collect();
+                let s_ref = dot_i8_scalar(&a, &b);
+                assert_eq!(s_ref, unsafe { dot_i8_neon(&a, &b) }, "NEON mismatch at len={len}");
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    assert_eq!(s_ref, unsafe { dot_i8_neon_dotprod(&a, &b) }, "NEON dotprod mismatch at len={len}");
                 }
             }
         }

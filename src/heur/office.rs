@@ -219,8 +219,8 @@ pub(super) fn biff(c: &mut Collector, data: &[u8], d: usize) {
                 let name = if body[7] & 1 == 0 {
                     String::from_utf8_lossy(&body[8..body.len().min(8 + cch)]).into_owned()
                 } else {
-                    let u: Vec<u16> = body[8..body.len().min(8 + 2 * cch)].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-                    String::from_utf16_lossy(&u)
+                    let b = &body[8..body.len().min(8 + 2 * cch)];
+                    String::from_utf16le_lossy(&b[..b.len() & !1])
                 };
                 macro_sheets.push((lb, body[4] & 3, name));
             }

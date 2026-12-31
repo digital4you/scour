@@ -111,7 +111,7 @@ pub fn decode(cp: u16, raw: &[u8]) -> Option<Vec<u8>> {
             if !raw.len().is_multiple_of(2) {
                 return None;
             }
-            for c in char::decode_utf16(raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))) {
+            for c in char::decode_utf16(raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]]))) {
                 push(&mut out, c.ok()?);
             }
         }

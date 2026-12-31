@@ -188,7 +188,9 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Optio
     Ok(Some(line))
 }
 
-fn read_icap_request<R: BufRead>(reader: &mut R) -> Result<Option<(String, String, Vec<(String, String)>)>> {
+type IcapRequest = (String, String, Vec<(String, String)>);
+
+fn read_icap_request<R: BufRead>(reader: &mut R) -> Result<Option<IcapRequest>> {
     let Some(req_line) = read_bounded_line(reader, MAX_ICAP_LINE_BYTES)? else {
         return Ok(None);
     };

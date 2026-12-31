@@ -1498,6 +1498,7 @@ fn trigger_reload(agent: &ureq::Agent, url: &str, api_key: Option<&str>) -> Resu
     Ok(())
 }
 
+#[optimize(size)]
 pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
     let started = Instant::now();
     std::fs::create_dir_all(&opts.feeds_dir)
@@ -2611,6 +2612,7 @@ fn check_list(l: &UrlList, data: &[u8], content_type: Option<&str>, psl: &Psl, r
 /// Download one list unless its interval has not passed; the stored copy is replaced only
 /// by a download that passes [`check_list`] and brings different entries. `rows`: rows of a
 /// ranking to keep (0 for other lists). Returns a status line.
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn update_list(agent: &ureq::Agent, dir: &Path, l: &UrlList, interval: u64, sources: &[String], key: &str, user_agent: &str, psl: &Psl, now: u64, rows: u64) -> Result<String> {
     let file = list_file(dir, l);

@@ -220,11 +220,10 @@ fn parse_content_info(blob: &[u8], pe_timestamp: u32, stats: &mut AuthStats, dep
                     continue;
                 }
                 let af = children(attr.body);
-                if af.len() >= 2 && af[0].tag == 0x06 && af[0].body == OID_SPC_OPUS_INFO && af[1].tag == 0x31 {
-                    if opus_info_has_program_name(af[1].body) {
+                if af.len() >= 2 && af[0].tag == 0x06 && af[0].body == OID_SPC_OPUS_INFO && af[1].tag == 0x31
+                    && opus_info_has_program_name(af[1].body) {
                         has_program_name = true;
                     }
-                }
             }
         } else if f.tag == 0xa1 {
             // unauthenticatedAttributes
@@ -325,13 +324,11 @@ fn extract_pk7_countersigner_time(set_body: &[u8]) -> Option<f64> {
                     continue;
                 }
                 let af = children(attr.body);
-                if af.len() >= 2 && af[0].tag == 0x06 && af[0].body == OID_SIGNING_TIME && af[1].tag == 0x31 {
-                    if let Some((t_node, _)) = read_der(af[1].body) {
-                        if let Some(ts) = parse_asn1_time(t_node) {
+                if af.len() >= 2 && af[0].tag == 0x06 && af[0].body == OID_SIGNING_TIME && af[1].tag == 0x31
+                    && let Some((t_node, _)) = read_der(af[1].body)
+                        && let Some(ts) = parse_asn1_time(t_node) {
                             return Some(ts);
                         }
-                    }
-                }
             }
         }
     }
@@ -367,11 +364,10 @@ fn extract_rfc3161_time(set_body: &[u8]) -> Option<f64> {
         return None;
     }
     for f in children(tst.body) {
-        if f.tag == 0x18 || f.tag == 0x17 {
-            if let Some(ts) = parse_asn1_time(f) {
+        if (f.tag == 0x18 || f.tag == 0x17)
+            && let Some(ts) = parse_asn1_time(f) {
                 return Some(ts);
             }
-        }
     }
     None
 }

@@ -177,11 +177,10 @@ fn try_decode_binary(w: usize, h: usize, dark: &[bool], results: &mut Vec<QrPayl
                     continue;
                 };
                 tried += 1;
-                if let Some(payload) = sample_and_decode(w, h, dark, tl, tr, bl) {
-                    if !results.iter().any(|r| r.text == payload.text) {
+                if let Some(payload) = sample_and_decode(w, h, dark, tl, tr, bl)
+                    && !results.iter().any(|r| r.text == payload.text) {
                         results.push(payload);
                     }
-                }
             }
         }
     }
@@ -228,7 +227,7 @@ fn locate_finders(w: usize, h: usize, dark: &[bool]) -> Vec<Finder> {
         y += step;
     }
     // Prefer strongly confirmed finders first
-    finders.sort_by(|a, b| b.count.cmp(&a.count));
+    finders.sort_by_key(|a| std::cmp::Reverse(a.count));
     finders
 }
 
@@ -764,8 +763,8 @@ fn gf() -> &'static GfTables {
         let mut exp = [0u8; 512];
         let mut log = [0u8; 256];
         let mut x = 1u16;
-        for i in 0..255 {
-            exp[i] = x as u8;
+        for (i, slot) in exp.iter_mut().enumerate().take(255) {
+            *slot = x as u8;
             log[x as usize] = i as u8;
             x <<= 1;
             if (x & 0x100) != 0 {
@@ -800,13 +799,12 @@ fn rs_correct(msg: &mut [u8], nsym: usize) -> Option<()> {
     // Compute syndromes S_i = sum_j msg[j] * alpha^(i * (n - 1 - j))
     let mut synd = vec![0u8; nsym];
     let mut has_err = false;
-    for i in 0..nsym {
+    for (slot, &alpha_i) in synd.iter_mut().zip(t.exp.iter()) {
         let mut val = 0u8;
-        let alpha_i = t.exp[i];
         for &b in msg.iter() {
             val = gf_mul(val, alpha_i) ^ b;
         }
-        synd[i] = val;
+        *slot = val;
         if val != 0 {
             has_err = true;
         }
@@ -909,9 +907,8 @@ fn rs_correct(msg: &mut [u8], nsym: usize) -> Option<()> {
     }
 
     // Re-verify all syndromes are zero after correction
-    for i in 0..nsym {
+    for &alpha_i in t.exp.iter().take(nsym) {
         let mut val = 0u8;
-        let alpha_i = t.exp[i];
         for &b in msg.iter() {
             val = gf_mul(val, alpha_i) ^ b;
         }
@@ -1023,7 +1020,7 @@ fn parse_data_bits(ver: usize, data: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(String::from_utf8_lossy_owned(bytes))
 }
 
 #[cfg(test)]
@@ -1065,8 +1062,7 @@ mod tests {
         // RS generator polynomial of degree 16
         let mut poly = vec![1u8];
         let t = gf();
-        for i in 0..16 {
-            let root = t.exp[i];
+        for &root in t.exp.iter().take(16) {
             let mut next = vec![0u8; poly.len() + 1];
             for (j, &g) in poly.iter().enumerate() {
                 next[j] ^= g;
@@ -1098,7 +1094,7 @@ mod tests {
         for &(ox, oy) in &[(0usize, 0usize), (dim - 7, 0), (0, dim - 7)] {
             for dy in 0..7 {
                 for dx in 0..7 {
-                    let dark = dx == 0 || dx == 6 || dy == 0 || dy == 6 || (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4);
+                    let dark = dx == 0 || dx == 6 || dy == 0 || dy == 6 || ((2..=4).contains(&dx) && (2..=4).contains(&dy));
                     grid[(oy + dy) * dim + (ox + dx)] = dark;
                 }
             }

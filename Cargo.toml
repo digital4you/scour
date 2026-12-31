@@ -1,8 +1,8 @@
 [package]
 name = "scour"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 default-run = "scour"
 license = "Apache-2.0"
 readme = "README.md"
@@ -46,9 +46,11 @@ libc = "0.2.191"
 lto = "thin"
 codegen-units = 4
 panic = "unwind"
+trim-paths = "object"
 
 [profile.fuzz]
 inherits = "release"
 panic = "unwind"
 debug = true
 overflow-checks = true
+trim-paths = "none"

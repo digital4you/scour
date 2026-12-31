@@ -558,7 +558,7 @@ fn detect_desktop_notify_capable() -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn gvariant_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -607,7 +607,7 @@ fn send_agent_notification(st: &AgentState, path: &Path, res: &ScanResult, quara
     }
     if st
         .active_notifs
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_ACTIVE_NOTIFICATIONS).then_some(n + 1)
         })
         .is_err()
@@ -862,7 +862,7 @@ fn send_urgent_notification(st: &AgentState, title: &str, body_text: &str) {
     }
     if st
         .active_notifs
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_ACTIVE_NOTIFICATIONS).then_some(n + 1)
         })
         .is_err()
@@ -1634,7 +1634,7 @@ fn load_persisted_config(
     if let Some(u) = json_get_str(&body, "syslog_addr") { set.syslog_addr = (!u.trim().is_empty()).then_some(u); }
     if let Some(ex) = json_get_str_array(&body, "excludes") { set.excludes = ex; }
     if let Some(th) = json_get_str_array(&body, "trusted_hashes") { set.trusted_hashes = th; }
-    if let Some(fd) = json_get_str_array(&body, "feeds") { if !fd.is_empty() { set.feeds = fd; } }
+    if let Some(fd) = json_get_str_array(&body, "feeds") && !fd.is_empty() { set.feeds = fd; }
     if let Some(uf) = json_get_str_array(&body, "url_feeds") { set.url_feeds = uf; }
     if let Some(cd) = json_get_str_array(&body, "custom_vault_deny") { set.custom_vault_deny = cd; }
     if let Some(wp) = json_get_str_array(&body, "watch_paths") {
@@ -1687,8 +1687,8 @@ fn spawn_scan_job(st: &Arc<AgentState>, roots: Vec<PathBuf>, do_q: bool, strict:
                         stack.push(e.path());
                     }
                 }
-            } else if md.is_file() {
-                if let Ok(Some(res)) = scan_via_worker(&st2, &p, strict) {
+            } else if md.is_file()
+                && let Ok(Some(res)) = scan_via_worker(&st2, &p, strict) {
                     scanned += 1;
                     if !res.clean {
                         found += 1;
@@ -1706,7 +1706,6 @@ fn spawn_scan_job(st: &Arc<AgentState>, roots: Vec<PathBuf>, do_q: bool, strict:
                         st2.hub.lock().unwrap().publish(ev);
                     }
                 }
-            }
         }
         st2.active_scans.lock().unwrap().remove(&jid);
         let ev = format!(
@@ -1787,6 +1786,7 @@ fn check_auth(headers: &[(String, String)], expected: Option<&str>) -> bool {
     false
 }
 
+#[optimize(size)]
 fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -2566,11 +2566,10 @@ fn handle_control_client(mut stream: ControlStream, st: Arc<AgentState>) {
         }
         ("POST", "/agent/netgraph/policy") => {
             let mut pol = st.net_policy.write().unwrap();
-            if let Some(m) = json_get_str(&body, "enforcement_mode") {
-                if m == "monitor" || m == "enforce" {
+            if let Some(m) = json_get_str(&body, "enforcement_mode")
+                && (m == "monitor" || m == "enforce") {
                     pol.0 = m;
                 }
-            }
             if let (Some(app), Some(action)) = (json_get_str(&body, "app"), json_get_str(&body, "action")) {
                 let key = app.to_ascii_lowercase();
                 pol.1.remove(&key);
@@ -2940,6 +2939,7 @@ pub fn fuzz_agent_parsers(data: &[u8]) {
     debug_assert_eq!(buf.as_slice(), payload);
 }
 
+#[optimize(size)]
 pub fn run_agent(cfg: AgentConfig) -> Result<()> {
     // Bind control API FIRST so duplicate instances fail cleanly before spawning child workers
     let listener = ControlListener::bind(&cfg.listen_addr)?;
@@ -3210,7 +3210,7 @@ pub fn run_agent(cfg: AgentConfig) -> Result<()> {
                                 &format!("{} (PID {}) -> {}:{}", conn.comm, conn.pid, conn.remote_addr, conn.remote_port),
                                 "",
                                 0,
-                                &[reason.clone()],
+                                std::slice::from_ref(&reason),
                             );
                             send_urgent_notification(
                                 &st,

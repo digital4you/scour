@@ -568,8 +568,8 @@ fn inspect_png_text(data: &[u8], rep: &mut PromptReport) {
             let text = String::from_utf8_lossy(&data[body_start..body_end]);
             inspect_unicode_stego(&text, "png_text_chunk", rep);
             score_text_channel(&text, "png_text_chunk", true, rep);
-        } else if ctype == b"zTXt" {
-            if let Some(nul) = memchr::memchr(0, &data[body_start..body_end]) {
+        } else if ctype == b"zTXt"
+            && let Some(nul) = memchr::memchr(0, &data[body_start..body_end]) {
                 let comp_start = body_start + nul + 2;
                 if comp_start < body_end {
                     let mut dec = Vec::new();
@@ -581,7 +581,6 @@ fn inspect_png_text(data: &[u8], rep: &mut PromptReport) {
                     }
                 }
             }
-        }
         off = body_end + 4;
     }
 }

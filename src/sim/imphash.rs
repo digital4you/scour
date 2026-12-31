@@ -569,11 +569,10 @@ impl<'a> YaraPe<'a> {
                 t += step;
                 if ord {
                     let o = v as u16;
-                    if let Some(n) = ordinal_name(lib, o) {
-                        if n.as_bytes().eq_ignore_ascii_case(fn_lower) {
+                    if let Some(n) = ordinal_name(lib, o)
+                        && n.as_bytes().eq_ignore_ascii_case(fn_lower) {
                             return true;
                         }
-                    }
                     continue;
                 }
                 let Some(foff) = self.rva_to_off(v) else { continue };

@@ -1,5 +1,5 @@
 # Multi-stage production build -> ~13 MiB FROM scratch image (zero shell, zero coreutils, non-root)
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1.101-slim-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

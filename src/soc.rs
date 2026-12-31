@@ -135,14 +135,13 @@ fn find_bin_in_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn warm_server_status() -> (bool, Option<String>) {
-    if let Ok(mut g) = WARM_SERVER.lock() {
-        if let Some((model, child)) = g.as_mut() {
+    if let Ok(mut g) = WARM_SERVER.lock()
+        && let Some((model, child)) = g.as_mut() {
             if child.try_wait().ok().flatten().is_none() {
                 return (true, Some(model.clone()));
             }
             *g = None;
         }
-    }
     (false, None)
 }
 
@@ -253,14 +252,13 @@ fn find_llama_cli() -> Option<PathBuf> {
 
 fn find_installed_gguf(preferred: Option<&str>) -> Option<(String, PathBuf)> {
     let dir = ai_models_dir();
-    if let Some(pref) = preferred {
-        if let Some(m) = AI_MODEL_PRESETS.iter().find(|p| p.id.eq_ignore_ascii_case(pref) || p.filename.eq_ignore_ascii_case(pref)) {
+    if let Some(pref) = preferred
+        && let Some(m) = AI_MODEL_PRESETS.iter().find(|p| p.id.eq_ignore_ascii_case(pref) || p.filename.eq_ignore_ascii_case(pref)) {
             let path = dir.join(m.filename);
             if path.is_file() {
                 return Some((m.id.to_string(), path));
             }
         }
-    }
     for m in AI_MODEL_PRESETS {
         let path = dir.join(m.filename);
         if path.is_file() {

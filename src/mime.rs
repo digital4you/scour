@@ -181,7 +181,7 @@ pub(crate) fn parameter_values(header_val: &str, parameter: &str) -> Vec<String>
                     j += 1;
                 }
             }
-            (String::from_utf8_lossy(&v).into_owned(), None)
+            (String::from_utf8_lossy_owned(v), None)
         } else {
             // Unquoted token: emit literal token up to whitespace, plus a variant
             // stripping trailing/escape backslashes to defeat MIME-client smuggling
@@ -217,11 +217,10 @@ pub(crate) fn parameter_values(header_val: &str, parameter: &str) -> Vec<String>
             let sec: u32 = if num_s.is_empty() { 0 } else if let Ok(n) = num_s.parse() { n } else { continue };
             let (mut val, _) = parse_val(v);
             if extended && sec == 0 {
-                if let Some((_, after1)) = val.split_once('\'') {
-                    if let Some((_, after2)) = after1.split_once('\'') {
+                if let Some((_, after1)) = val.split_once('\'')
+                    && let Some((_, after2)) = after1.split_once('\'') {
                         val = pct_decode(after2);
                     }
-                }
             } else if extended {
                 val = pct_decode(&val);
             }
@@ -252,17 +251,16 @@ fn pct_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
+        if b[i] == b'%' && i + 2 < b.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
-        }
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy_owned(out)
 }
 
 /// `cut`: `data` is a part of a multipart body without the line break before the boundary.
@@ -378,14 +376,13 @@ fn parse_entity<F: FnMut(Vec<u8>, Option<&Attachment>) -> bool>(
         None
     };
 
-    if let Some(bytes) = decoded {
-        if !bytes.is_empty() {
+    if let Some(bytes) = decoded
+        && !bytes.is_empty() {
             if ct_lower.starts_with("message/rfc822") && (cte.contains("base64") || cte.contains("quoted-printable")) {
                 parse_entity(&bytes, max_part_size, depth + 1, path, owner, false, visitor);
             }
             visitor.emit(bytes, owner);
         }
-    }
 
     // Also detect inline uuencoded blocks (`begin <mode> <filename>\n...end`)
     if visitor.remaining > 0 {
@@ -481,13 +478,12 @@ pub fn decode_quoted_printable(input: &[u8], max_out: usize) -> Vec<u8> {
                 i += 2;
                 continue;
             }
-            if i + 2 < input.len() {
-                if let (Some(hi), Some(lo)) = (hex(input[i + 1]), hex(input[i + 2])) {
+            if i + 2 < input.len()
+                && let (Some(hi), Some(lo)) = (hex(input[i + 1]), hex(input[i + 2])) {
                     out.push((hi << 4) | lo);
                     i += 3;
                     continue;
                 }
-            }
         }
         out.push(input[i]);
         i += 1;

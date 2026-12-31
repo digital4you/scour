@@ -132,6 +132,7 @@ fn strip_inline_comment(s: &str) -> &str {
     s
 }
 
+#[optimize(size)]
 pub fn load_config(path: &Path) -> Result<FileConfig> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
     let mut cfg = FileConfig::default();

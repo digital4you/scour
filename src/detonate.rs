@@ -51,6 +51,7 @@ impl DetonationReport {
 
 /// Detonate a suspicious binary or script in an isolated, networkless ephemeral micro-sandbox.
 #[cfg(target_os = "linux")]
+#[optimize(size)]
 pub fn detonate_file(
     sample_path: &Path,
     timeout_ms: u64,
@@ -395,6 +396,7 @@ pub fn detonate_file(
 /// denies all network access and real `$HOME`, mounts decoy honey-files in an isolated
 /// temp jail, enforces strict wall-clock timeout, verifies decoy integrity, and re-scans drops.
 #[cfg(target_os = "macos")]
+#[optimize(size)]
 pub fn detonate_file(
     sample_path: &Path,
     timeout_ms: u64,
@@ -624,12 +626,11 @@ fn find_bin(name: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn micro_sandbox_catches_simulated_ransomware_script_safely() {
         if find_bin("bwrap").is_none() {
             return;

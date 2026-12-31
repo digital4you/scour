@@ -284,8 +284,8 @@ fn unfilter_x86(buf: &mut [u8], filter: u8, cto: u8) {
     let mut i = 0usize;
     while i + 5 <= buf.len() {
         let op = buf[i];
-        if op == 0xE8 || (check_e9 && op == 0xE9) {
-            if !use_cto || buf[i + 1] == cto {
+        if (op == 0xE8 || (check_e9 && op == 0xE9))
+            && (!use_cto || buf[i + 1] == cto) {
                 let raw = if be_addr {
                     u32::from_be_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]) & 0x00FF_FFFF
                 } else {
@@ -296,7 +296,6 @@ fn unfilter_x86(buf: &mut [u8], filter: u8, cto: u8) {
                 i += 5;
                 continue;
             }
-        }
         i += 1;
     }
 }
@@ -386,7 +385,7 @@ fn rebuild_pe_from_upx(orig_file: &[u8], unpacked: &[u8], upx0_va: u32, max_out:
 
     let dos_stub_len = if orig_file.len() >= 0x40 && &orig_file[..2] == b"MZ" {
         let orig_pe = u32::from_le_bytes([orig_file[0x3c], orig_file[0x3d], orig_file[0x3e], orig_file[0x3f]]) as usize;
-        if orig_pe >= 0x40 && orig_pe <= 0x200 && orig_pe < orig_file.len() { orig_pe } else { 0x80 }
+        if (0x40..=0x200).contains(&orig_pe) && orig_pe < orig_file.len() { orig_pe } else { 0x80 }
     } else {
         0x80
     };
@@ -398,11 +397,10 @@ fn rebuild_pe_from_upx(orig_file: &[u8], unpacked: &[u8], upx0_va: u32, max_out:
         let s = &hdr_bytes[sec_off + i * 40..sec_off + (i + 1) * 40];
         let raw_sz = u32::from_le_bytes([s[16], s[17], s[18], s[19]]) as usize;
         let raw_off = u32::from_le_bytes([s[20], s[21], s[22], s[23]]) as usize;
-        if let Some(end) = raw_off.checked_add(raw_sz) {
-            if end > out_len {
+        if let Some(end) = raw_off.checked_add(raw_sz)
+            && end > out_len {
                 out_len = end;
             }
-        }
     }
     if out_len == 0 || out_len > max_out {
         return None;
@@ -554,7 +552,7 @@ fn extract_upx_elf(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
                 rd_u16_end(data, 60, be)?,
             )
         };
-        if shnum == 0 && phnum > 0 && phnum <= 6 && phent >= 32 && phent <= 64 {
+        if shnum == 0 && phnum > 0 && phnum <= 6 && (32..=64).contains(&phent) {
             let ph_end = phoff.checked_add(phnum.checked_mul(phent)?)?;
             let lim = ph_end.saturating_add(64).min(data.len().saturating_sub(36));
             let mut off = ph_end;
@@ -566,13 +564,10 @@ fn extract_upx_elf(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
                 if (64..=max_out).contains(&p_fsize)
                     && (64..=max_out).contains(&p_bsize)
                     && matches!(b_m, 2 | 5 | 8 | 14)
-                {
-                    if let Some(unpacked) = unpack_upx_elf_blocks(data, off + 24, be, max_out) {
-                        if unpacked.starts_with(b"\x7fELF") {
+                    && let Some(unpacked) = unpack_upx_elf_blocks(data, off + 24, be, max_out)
+                        && unpacked.starts_with(b"\x7fELF") {
                             return Some(unpacked);
                         }
-                    }
-                }
                 off += 4;
             }
         }
@@ -603,7 +598,7 @@ pub fn extract_upx(data: &[u8], max_out: usize) -> Vec<Vec<u8>> {
     let nsecs = u16::from_le_bytes([data[pe_off + 6], data[pe_off + 7]]) as usize;
     let opt_sz = u16::from_le_bytes([data[pe_off + 20], data[pe_off + 21]]) as usize;
     let sec_off = pe_off + 24 + opt_sz;
-    if nsecs < 2 || nsecs > 32 || sec_off.saturating_add(nsecs * 40) > data.len() {
+    if !(2..=32).contains(&nsecs) || sec_off.saturating_add(nsecs * 40) > data.len() {
         return out;
     }
 
@@ -1102,7 +1097,7 @@ fn decompress_nsis_lzma(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
             return None;
         }
         let dict = u32::from_le_bytes([src[off + 1], src[off + 2], src[off + 3], src[off + 4]]);
-        if dict < 4096 || dict > (64 << 20) || !dict.is_power_of_two() {
+        if !(4096..=(64 << 20)).contains(&dict) || !dict.is_power_of_two() {
             return None;
         }
         let mut hdr = Vec::with_capacity(13 + src.len() - off - 5);
@@ -1299,7 +1294,7 @@ pub fn extract_nsis(data: &[u8], max_one: usize, max_total: usize, max_files: us
 
 /// Extract embedded PE / DOS executables hidden inside another PE's sections or resources
 /// (common in droppers, SFX stubs, and unpacked UPX payloads).
-pub fn extract_embedded_pe<'a>(data: &'a [u8]) -> Vec<&'a [u8]> {
+pub fn extract_embedded_pe(data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     if data.len() < 0x240 {
         return out;
@@ -1315,7 +1310,7 @@ pub fn extract_embedded_pe<'a>(data: &'a [u8]) -> Vec<&'a [u8]> {
         let sub = &data[start..];
         // Case 1: Embedded Win32/Win64 PE (`MZ` + valid `e_lfanew` -> `PE\0\0`)
         let lfanew = u32::from_le_bytes([sub[0x3c], sub[0x3d], sub[0x3e], sub[0x3f]]) as usize;
-        if lfanew >= 0x40 && lfanew <= 0x1000 && lfanew + 24 <= sub.len() && &sub[lfanew..lfanew + 4] == b"PE\0\0" {
+        if (0x40..=0x1000).contains(&lfanew) && lfanew + 24 <= sub.len() && &sub[lfanew..lfanew + 4] == b"PE\0\0" {
             let nsecs = u16::from_le_bytes([sub[lfanew + 6], sub[lfanew + 7]]) as usize;
             let opt_sz = u16::from_le_bytes([sub[lfanew + 20], sub[lfanew + 21]]) as usize;
             let sec_off = lfanew + 24 + opt_sz;
@@ -1325,11 +1320,10 @@ pub fn extract_embedded_pe<'a>(data: &'a [u8]) -> Vec<&'a [u8]> {
                     let s = &sub[sec_off + i * 40..sec_off + (i + 1) * 40];
                     let rs = u32::from_le_bytes([s[16], s[17], s[18], s[19]]) as usize;
                     let ro = u32::from_le_bytes([s[20], s[21], s[22], s[23]]) as usize;
-                    if let Some(e) = ro.checked_add(rs) {
-                        if e > pe_end && e <= sub.len() {
+                    if let Some(e) = ro.checked_add(rs)
+                        && e > pe_end && e <= sub.len() {
                             pe_end = e;
                         }
-                    }
                 }
                 if pe_end >= 0x100 && pe_end <= sub.len() {
                     out.push(&sub[..pe_end]);
@@ -1343,7 +1337,7 @@ pub fn extract_embedded_pe<'a>(data: &'a [u8]) -> Vec<&'a [u8]> {
             let cblp = u16::from_le_bytes([sub[2], sub[3]]) as usize;
             let cp = u16::from_le_bytes([sub[4], sub[5]]) as usize;
             let cparhdr = u16::from_le_bytes([sub[8], sub[9]]) as usize;
-            if cp >= 1 && cp <= 1024 && cblp < 512 && cparhdr >= 2 && cparhdr <= 64 {
+            if (1..=1024).contains(&cp) && cblp < 512 && (2..=64).contains(&cparhdr) {
                 let raw_len = if cblp == 0 { cp * 512 } else { (cp - 1) * 512 + cblp };
                 let dos_len = raw_len.min(sub.len());
                 if dos_len >= 64 {

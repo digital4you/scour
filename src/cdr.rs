@@ -319,19 +319,18 @@ fn sanitize_pdf(data: &[u8], opts: &CdrOptions, actions: &mut Vec<String>) -> Ve
                 {
                     break;
                 }
-                if b == b'#' && j + 2 < out.len() {
-                    if let (Some(hi), Some(lo)) = (hex_nibble(out[j + 1]), hex_nibble(out[j + 2])) {
+                if b == b'#' && j + 2 < out.len()
+                    && let (Some(hi), Some(lo)) = (hex_nibble(out[j + 1]), hex_nibble(out[j + 2])) {
                         decoded.push(((hi << 4) | lo).to_ascii_lowercase());
                         j += 3;
                         continue;
                     }
-                }
                 decoded.push(b.to_ascii_lowercase());
                 j += 1;
             }
-            if dangerous.iter().any(|&d| d == decoded.as_slice()) {
+            if dangerous.contains(&decoded.as_slice()) {
                 let raw_len = j - start; // includes leading `/`
-                let key_name = String::from_utf8_lossy(&decoded).to_string();
+                let key_name = String::from_utf8_lossy_owned(decoded);
                 *disarmed_counts.entry(key_name).or_insert(0) += 1;
                 // Equal-length inert key: `/X...` preserves exact PDF xref offsets!
                 let repl = make_inert_pdf_name(raw_len);
@@ -368,13 +367,8 @@ fn sanitize_pdf(data: &[u8], opts: &CdrOptions, actions: &mut Vec<String>) -> Ve
 fn make_inert_pdf_name(len: usize) -> Vec<u8> {
     const PREFIX: &[u8] = b"/ScourDisarmedKey";
     let mut v = Vec::with_capacity(len);
-    for idx in 0..len {
-        if idx < PREFIX.len() {
-            v.push(PREFIX[idx]);
-        } else {
-            v.push(b'X');
-        }
-    }
+    v.extend_from_slice(&PREFIX[..len.min(PREFIX.len())]);
+    v.resize(len, b'X');
     v
 }
 

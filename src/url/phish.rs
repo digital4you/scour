@@ -510,8 +510,8 @@ fn from_utf16(t: &[u8]) -> Option<Vec<u8>> {
             if pairs < 4 {
                 return None;
             }
-            let odd = head.chunks_exact(2).filter(|c| c[1] == 0 && c[0] != 0).count();
-            let even = head.chunks_exact(2).filter(|c| c[0] == 0 && c[1] != 0).count();
+            let odd = head.as_chunks::<2>().0.iter().filter(|c| c[1] == 0 && c[0] != 0).count();
+            let even = head.as_chunks::<2>().0.iter().filter(|c| c[0] == 0 && c[1] != 0).count();
             if odd * 4 >= pairs * 3 {
                 (true, 0)
             } else if even * 4 >= pairs * 3 {
@@ -521,8 +521,9 @@ fn from_utf16(t: &[u8]) -> Option<Vec<u8>> {
             }
         }
     };
-    let units = t[skip..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
-    Some(char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect::<String>().into_bytes())
+    let body = &t[skip..];
+    let even = &body[..body.len() & !1];
+    Some(if le { String::from_utf16le_lossy(even) } else { String::from_utf16be_lossy(even) }.into_bytes())
 }
 
 /// The links of an HTML (or plain) text part: `<a href>` with its `title`, text and image / frame

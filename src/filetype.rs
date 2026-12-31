@@ -257,7 +257,7 @@ fn text_byte(c: u8) -> bool {
 fn text_class(head: &[u8]) -> TextClass {
     if head.iter().all(|&c| text_byte(c)) {
         TextClass::Ascii
-    } else if head.starts_with(&[0xFF, 0xFE]) || head.chunks_exact(2).skip(1).all(|u| u != [0xFF, 0xFE] && (u[0] != 0 || text_byte(u[1]) || head.starts_with(&[0xFE, 0xFF]))) {
+    } else if head.starts_with(&[0xFF, 0xFE]) || head.as_chunks::<2>().0.iter().skip(1).all(|&u| u != [0xFF, 0xFE] && (u[0] != 0 || text_byte(u[1]) || head.starts_with(&[0xFE, 0xFF]))) {
         TextClass::Utf16
     } else {
         TextClass::Binary
@@ -268,7 +268,7 @@ fn text_class(head: &[u8]) -> TextClass {
 /// other unit 0xFF (which no ASCII marker matches).
 fn utf16_view(head: &[u8]) -> Vec<u8> {
     let be = head.starts_with(&[0xFE, 0xFF]);
-    head.chunks_exact(2)
+    head.as_chunks::<2>().0.iter()
         .map(|u| {
             let (lo, hi) = if be { (u[1], u[0]) } else { (u[0], u[1]) };
             if hi == 0 { lo } else { 0xFF }
@@ -2082,18 +2082,18 @@ pub fn elf_info(b: &[u8]) -> Option<ExeInfo> {
             }
             let (off, vaddr, filesz) = if class64 {
                 let (Some(o), Some(v), Some(f)) = (
-                    p.checked_add(8).and_then(&r64),
-                    p.checked_add(16).and_then(&r64),
-                    p.checked_add(32).and_then(&r64),
+                    p.checked_add(8).and_then(r64),
+                    p.checked_add(16).and_then(r64),
+                    p.checked_add(32).and_then(r64),
                 ) else {
                     break;
                 };
                 (o, v, f)
             } else {
                 let (Some(o), Some(v), Some(f)) = (
-                    p.checked_add(4).and_then(&r32),
-                    p.checked_add(8).and_then(&r32),
-                    p.checked_add(16).and_then(&r32),
+                    p.checked_add(4).and_then(r32),
+                    p.checked_add(8).and_then(r32),
+                    p.checked_add(16).and_then(r32),
                 ) else {
                     break;
                 };
@@ -2114,16 +2114,16 @@ pub fn elf_info(b: &[u8]) -> Option<ExeInfo> {
             let Some(s) = shoff.checked_add(i.checked_mul(shentsize)?) else { break };
             let (off, size) = if class64 {
                 let (Some(o), Some(sz)) = (
-                    s.checked_add(24).and_then(&r64),
-                    s.checked_add(32).and_then(&r64),
+                    s.checked_add(24).and_then(r64),
+                    s.checked_add(32).and_then(r64),
                 ) else {
                     break;
                 };
                 (o, sz)
             } else {
                 let (Some(o), Some(sz)) = (
-                    s.checked_add(16).and_then(&r32),
-                    s.checked_add(20).and_then(&r32),
+                    s.checked_add(16).and_then(r32),
+                    s.checked_add(20).and_then(r32),
                 ) else {
                     break;
                 };
@@ -2219,21 +2219,19 @@ fn macho_single_info(b: &[u8]) -> Option<ExeInfo> {
                         if so + 80 > off + cmdsize {
                             break;
                         }
-                        if let (Some(sz), Some(foff)) = (r64(so + 40), r32(so + 48)) {
-                            if let Ok(sz32) = u32::try_from(sz) {
+                        if let (Some(sz), Some(foff)) = (r64(so + 40), r32(so + 48))
+                            && let Ok(sz32) = u32::try_from(sz) {
                                 sections.push(Section { raw_off: foff, raw_size: sz32 });
                             }
-                        }
                     }
                 }
             }
             0x8000_0028 => {
                 // LC_MAIN: entryoff is u64 at off + 8 (direct file offset!)
-                if cmdsize >= 24 {
-                    if let Some(entryoff) = r64(off + 8) {
+                if cmdsize >= 24
+                    && let Some(entryoff) = r64(off + 8) {
                         ep = Some(entryoff);
                     }
-                }
             }
             _ => {}
         }

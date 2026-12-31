@@ -28,7 +28,7 @@ fn rd64(b: &[u8], o: usize) -> Option<u64> {
     b.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 
-fn sector_slice<'a>(data: &'a [u8], sect: u32, sect_size: usize) -> Option<&'a [u8]> {
+fn sector_slice(data: &[u8], sect: u32, sect_size: usize) -> Option<&[u8]> {
     let off = (sect as usize).checked_add(1)?.checked_mul(sect_size)?;
     data.get(off..off.checked_add(sect_size)?)
 }
@@ -82,8 +82,14 @@ fn read_mini_chain(mini_stream: &[u8], minifat: &[u32], start: u32, mini_size: u
 
 fn decode_utf16_name(raw: &[u8], byte_len: usize) -> String {
     let len = byte_len.min(raw.len()) & !1;
-    let units: Vec<u16> = raw[..len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-    String::from_utf16_lossy(&units)
+    let slice = &raw[..len];
+    let end = slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|&c| c == [0, 0])
+        .map_or(slice.len(), |i| i * 2);
+    String::from_utf16le_lossy(&slice[..end])
 }
 
 /// Extract all streams from an OLE2 compound file, plus decompressed MS-OVBA
@@ -113,11 +119,10 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
     // 1. Collect FAT sector numbers from header DIFAT (109 entries) + DIFAT chain
     let mut fat_sectors: Vec<u32> = Vec::new();
     for i in 0..109 {
-        if let Some(s) = rd32(data, 76 + i * 4) {
-            if s < FATSECT {
+        if let Some(s) = rd32(data, 76 + i * 4)
+            && s < FATSECT {
                 fat_sectors.push(s);
             }
-        }
     }
     let mut dif_cur = difat_first;
     let mut dif_steps = 0u32;
@@ -126,11 +131,10 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         dif_steps += 1;
         let Some(slice) = sector_slice(data, dif_cur, sect_size) else { break };
         for i in 0..entries_per_sect - 1 {
-            if let Some(s) = rd32(slice, i * 4) {
-                if s < FATSECT {
+            if let Some(s) = rd32(slice, i * 4)
+                && s < FATSECT {
                     fat_sectors.push(s);
                 }
-            }
         }
         let next = rd32(slice, (entries_per_sect - 1) * 4).unwrap_or(ENDOFCHAIN);
         if next == dif_cur {
@@ -147,7 +151,7 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
             break;
         }
         let Some(slice) = sector_slice(data, fs, sect_size) else { continue };
-        for chunk in slice.chunks_exact(4) {
+        for chunk in slice.as_chunks::<4>().0 {
             if fat.len() >= fat_cap {
                 break;
             }
@@ -178,7 +182,7 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
     }
     if minifat_first < FATSECT && !mini_stream.is_empty() {
         let mf_bytes = read_chain(data, &fat, minifat_first, sect_size, (1 << 20).min(max_total_size));
-        minifat = mf_bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        minifat = mf_bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     }
 
     // 5. Extract all stream entries
@@ -187,7 +191,7 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
     let mut vba_offsets: Vec<(String, usize)> = Vec::new();
 
     let storages = parent_storages(&dir_bytes);
-    for (index, entry) in dir_bytes.chunks_exact(128).enumerate().skip(1) {
+    for (index, entry) in dir_bytes.as_chunks::<128>().0.iter().enumerate().skip(1) {
         if streams.len() >= MAX_STREAMS || total >= max_total_size {
             break;
         }
@@ -219,21 +223,18 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         total += content.len();
 
         // If this is the VBA `dir` stream (MS-OVBA compressed), decompress it to find exact module offsets!
-        if name.eq_ignore_ascii_case("dir") && content.first() == Some(&0x01) {
-            if let Some(dir_decomp) = decompress_vba(&content, 2 << 20) {
+        if name.eq_ignore_ascii_case("dir") && content.first() == Some(&0x01)
+            && let Some(dir_decomp) = decompress_vba(&content, 2 << 20) {
                 parse_vba_dir_offsets(&dir_decomp, &mut vba_offsets);
             }
-        }
 
         // Unwrap OLE 1.0 Native Package (`\x01Ole10Native`) embedded payloads (common in .doc/.xls/.ppt droppers)
-        if name.ends_with("Ole10Native") || name.eq_ignore_ascii_case("Ole10Native") {
-            if let Some((emb_name, emb_data)) = extract_ole10native(&content) {
-                if !emb_data.is_empty() && total + emb_data.len() <= max_total_size {
+        if (name.ends_with("Ole10Native") || name.eq_ignore_ascii_case("Ole10Native"))
+            && let Some((emb_name, emb_data)) = extract_ole10native(&content)
+                && !emb_data.is_empty() && total + emb_data.len() <= max_total_size {
                     total += emb_data.len();
                     streams.push(OleStream { name: emb_name, data: emb_data, storage: u32::MAX });
                 }
-            }
-        }
 
         // Unwrap PowerPoint Binary (`PowerPoint Document`) `ExOleObjStg` (0x1011) compressed embedded OLE2 storages!
         if name.eq_ignore_ascii_case("PowerPoint Document") {
@@ -244,15 +245,14 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         }
 
         // Extract embedded MS-CAB archives inside `.msi` OLE2 streams when prefixed
-        if !content.starts_with(b"MSCF\0\0\0\0") && content.len() > 48 {
-            if let Some(cab_off) = memchr::memmem::find(&content, b"MSCF\0\0\0\0") {
+        if !content.starts_with(b"MSCF\0\0\0\0") && content.len() > 48
+            && let Some(cab_off) = memchr::memmem::find(&content, b"MSCF\0\0\0\0") {
                 let cab = &content[cab_off..];
                 if cab.len() <= max_stream_size && total + cab.len() <= max_total_size {
                     total += cab.len();
                     streams.push(OleStream { name: format!("{name}.cab"), data: cab.to_vec(), storage: u32::MAX });
                 }
             }
-        }
 
         streams.push(OleStream { name, data: content, storage: storages.get(index).copied().unwrap_or(u32::MAX) });
     }
@@ -266,22 +266,20 @@ pub fn extract_streams(data: &[u8], max_stream_size: usize, max_total_size: usiz
         let budget = max_stream_size.min(max_total_size.saturating_sub(total));
         // First try exact offset from VBA `dir` stream
         let mut decompressed = None;
-        if let Some((_, off)) = vba_offsets.iter().find(|(n, _)| n.eq_ignore_ascii_case(&s.name)) {
-            if *off < s.data.len() {
+        if let Some((_, off)) = vba_offsets.iter().find(|(n, _)| n.eq_ignore_ascii_case(&s.name))
+            && *off < s.data.len() {
                 decompressed = decompress_vba(&s.data[*off..], budget);
             }
-        }
         // Fallback: heuristic scan for MS-OVBA signature `0x01` followed by compressed chunk header
         // yielding recognizable VBA source (handles stomped/missing `dir` streams!)
         if decompressed.is_none() && s.data.len() >= 16 {
             decompressed = try_heuristic_vba(&s.data, budget);
         }
-        if let Some(vba) = decompressed {
-            if !vba.is_empty() {
+        if let Some(vba) = decompressed
+            && !vba.is_empty() {
                 total += vba.len();
                 extra_vba.push(OleStream { name: format!("{}.vba", s.name), data: vba, storage: u32::MAX });
             }
-        }
     }
     streams.extend(extra_vba);
     streams
@@ -455,11 +453,10 @@ fn try_heuristic_vba(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
         // Quick filter: in compressed VBA modules, the first literal bytes almost always start with "Attribut"
         if (hdr & 0x8000) != 0 && data.get(idx + 3..idx + 12).is_some_and(|w| w.windows(4).any(|x| x == b"Attr")) {
             tries += 1;
-            if let Some(dec) = decompress_vba(&data[idx..], max_out) {
-                if memchr::memmem::find(&dec[..dec.len().min(256)], b"Attribute VB_").is_some() {
+            if let Some(dec) = decompress_vba(&data[idx..], max_out)
+                && memchr::memmem::find(&dec[..dec.len().min(256)], b"Attribute VB_").is_some() {
                     return Some(dec);
                 }
-            }
         }
     }
     None

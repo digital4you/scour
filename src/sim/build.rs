@@ -331,6 +331,7 @@ struct SampleKey {
     sha: Option<[u8; 32]>,
 }
 
+#[optimize(size)]
 pub fn compile(opts: &CompileOptions, out: &Path) -> Result<Compiled> {
     if opts.feeds.is_empty() {
         bail!("no lists given (NAME:FORMAT:FILE)");

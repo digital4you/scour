@@ -608,9 +608,7 @@ impl GbdtModel {
 
             if chunk_len >= 8 {
                 let mut lanes = [0i32; 8];
-                for k in 0..8 {
-                    lanes[k] = unsafe { *roots.get_unchecked(chunk_start + k) };
-                }
+                lanes.copy_from_slice(&roots[chunk_start..chunk_start + 8]);
                 let mut next_t = chunk_start + 8;
 
                 // Pipeline-filled 8-lane traversal: keeps 8 independent L2/L3 loads in flight!
@@ -744,6 +742,7 @@ impl GbdtModel {
     ///   1. Multi-view + Focal leaf-wise LightGBM (`predict_logit`)
     ///   2. CatBoost-style branchless `ObliviousForest`
     ///   3. Int8-quantized Residual `TabularMlp`
+    ///
     ///   Fuses logits with chronologically calibrated meta-weights + bias, and computes cross-family
     ///   logit standard deviation (`disagreement`) as a zero-overhead OOD / evasion detector!
     pub fn evaluate_god(&self, features: &[f32], prune_below_logit: f64, exact_mode: bool) -> GodEval {

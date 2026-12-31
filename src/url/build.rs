@@ -951,6 +951,7 @@ pub struct Compiled {
     pub report: PathBuf,
 }
 
+#[optimize(size)]
 pub fn compile(opts: &CompileOptions, out: &Path) -> Result<Compiled> {
     if opts.feeds.is_empty() {
         bail!("no feeds given");

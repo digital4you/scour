@@ -165,13 +165,10 @@ impl TimeMachine {
                 if let Ok(md) = ent.metadata()
                     && md.len() > 0
                     && md.len() <= MAX_FILE_BYTES as u64
-                {
-                    if let Ok(data) = std::fs::read(&p) {
-                        if self.observe_file(&p, &data).is_none() {
+                    && let Ok(data) = std::fs::read(&p)
+                        && self.observe_file(&p, &data).is_none() {
                             seeded += 1;
                         }
-                    }
-                }
             }
         }
         seeded

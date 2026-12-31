@@ -163,7 +163,7 @@ impl ClassModel {
 
 static MODEL: LazyLock<Vec<ClassModel>> = LazyLock::new(|| {
     assert_eq!(MODEL_BYTES.len(), CLASSES * CLASS_BYTES, "src/model.bin does not match the model layout; regenerate it with gen_model");
-    MODEL_BYTES.chunks_exact(CLASS_BYTES).map(ClassModel::load).collect()
+    MODEL_BYTES.as_chunks::<CLASS_BYTES>().0.iter().map(|c| ClassModel::load(c)).collect()
 });
 
 /// The data classes a target's patterns are scanned over, as a bit set of `1 << class`:

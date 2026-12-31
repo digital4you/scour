@@ -24,9 +24,9 @@ pub fn md5_sha256(data: &[u8]) -> ([u8; 16], [u8; 32]) {
     tail[n - 1][56..].copy_from_slice(&bits.to_be_bytes());
     sha2::block_api::compress256(&mut sha, &tail[..n]);
     let mut out_md5 = [0u8; 16];
-    for (o, w) in out_md5.chunks_exact_mut(4).zip(md5) { o.copy_from_slice(&w.to_le_bytes()); }
+    for (o, w) in out_md5.as_chunks_mut::<4>().0.iter_mut().zip(md5) { o.copy_from_slice(&w.to_le_bytes()); }
     let mut out_sha = [0u8; 32];
-    for (o, w) in out_sha.chunks_exact_mut(4).zip(sha) { o.copy_from_slice(&w.to_be_bytes()); }
+    for (o, w) in out_sha.as_chunks_mut::<4>().0.iter_mut().zip(sha) { o.copy_from_slice(&w.to_be_bytes()); }
     (out_md5, out_sha)
 }
 

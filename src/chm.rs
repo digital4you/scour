@@ -132,7 +132,7 @@ pub(crate) fn visit_chm(data: &[u8], max_one: usize, max_total: usize, max_files
                         let n = u32::from_le_bytes(r.get(4..8)?.try_into().ok()?) as usize;
                         let h = u32::from_le_bytes(r.get(12..16)?.try_into().ok()?) as usize;
                         let t = r.get(h..)?;
-                        Some(t.chunks_exact(8).take(n).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect())
+                        Some(t.as_chunks::<8>().0.iter().take(n).map(|&c| u64::from_le_bytes(c)).collect())
                     })
                     .unwrap_or_default();
                 if window.is_power_of_two() && (15..=21).contains(&wbits) && reset % lzx::FRAME as u64 == 0 {

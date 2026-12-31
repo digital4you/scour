@@ -974,7 +974,7 @@ fn pdf_uris(data: &[u8], add: &mut Sink) -> bool {
     let mut url = Vec::new();
     for s in crate::pdf::uri_strings(data, MAX_PER_OBJECT, MAX_URL_BYTES * 2) {
         let mut v = if s.starts_with(&[0xFE, 0xFF]) {
-            let units: Vec<u16> = s[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = s[2..].as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
             String::from_utf16_lossy(&units).into_bytes()
         } else {
             s

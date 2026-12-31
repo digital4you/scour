@@ -308,7 +308,7 @@ impl SpillLease<'_> {
     fn reserve(&mut self, needed: u64) -> std::io::Result<()> {
         let extra = needed.saturating_sub(self.bytes);
         if extra > 0 {
-            self.budget.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            self.budget.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(extra).filter(|&n| n <= self.budget.limit)
             }).map_err(|_| std::io::Error::new(std::io::ErrorKind::StorageFull, "upload spill budget in use"))?;
             self.bytes = needed;
@@ -430,14 +430,33 @@ fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
         iov_base: dummy.as_mut_ptr() as *mut libc::c_void,
         iov_len: 1,
     };
-    let mut cmsg_buf = [0u8; 64];
+    let mut cmsg_buf = [0u64; 8];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = cmsg_buf.len() as _;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&cmsg_buf) as _;
 
-    let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    let recv_flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    let recv_flags = 0;
+
+    let n = unsafe { libc::recvmsg(sock, &mut msg, recv_flags) };
     if n < 0 {
         return Err(std::io::Error::last_os_error()).context("recvmsg FILDES");
     }
@@ -448,6 +467,20 @@ fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
                 let mut fd: RawFd = -1;
                 std::ptr::copy_nonoverlapping(libc::CMSG_DATA(cmsg), &mut fd as *mut RawFd as *mut u8, std::mem::size_of::<RawFd>());
                 if fd >= 0 {
+                    #[cfg(not(any(
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "freebsd",
+                        target_os = "openbsd",
+                        target_os = "netbsd",
+                        target_os = "dragonfly",
+                    )))]
+                    {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0 {
+                            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                        }
+                    }
                     return Ok(OwnedFd::from_raw_fd(fd));
                 }
             }
@@ -509,6 +542,7 @@ pub fn tempfile(dir: &Path) -> Result<File> {
     bail!("could not create temp file")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_slice_with_limits(sh: &Shared, slice: &[u8], allmatch: bool, limits: &Limits, attachment_details: bool, url_policy: Policy, sim: crate::sim::MatchOptions, ml_policy: Policy) -> (ScanReport, String, Served, Vec<AttachmentFinding>) {
     let (db_gen, db, delta) = sh.db.read().unwrap().clone();
     let url_db = if url_policy == Policy::Off { None } else { sh.url_db.current() };
@@ -978,18 +1012,16 @@ pub fn serve(cfg: Config) -> Result<()> {
     }
     ro_paths.dedup();
     let mut rw_tmp: Vec<&Path> = vec![cfg.tmpdir.as_path()];
-    if let Some(ap) = &cfg.audit.jsonl_path {
-        if let Some(parent) = ap.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(ap) = &cfg.audit.jsonl_path
+        && let Some(parent) = ap.parent().filter(|p| !p.as_os_str().is_empty()) {
             rw_tmp.push(parent);
         }
-    }
     let mut sock_dirs_owned: Vec<PathBuf> = Vec::new();
     for p in [&cfg.http_socket, &cfg.clamd_socket].into_iter().flatten() {
-        if let Some(d) = p.parent() {
-            if !sock_dirs_owned.iter().any(|x| x == d) {
+        if let Some(d) = p.parent()
+            && !sock_dirs_owned.iter().any(|x| x == d) {
                 sock_dirs_owned.push(d.to_path_buf());
             }
-        }
     }
     let sock_dirs: Vec<&Path> = sock_dirs_owned.iter().map(|p| p.as_path()).collect();
     let sb = sandbox::apply(cfg.sandbox, true, &ro_paths, &rw_tmp, &sock_dirs)?;

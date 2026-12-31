@@ -359,6 +359,12 @@ impl ImmuneTrapManager {
     }
 }
 
+impl Default for ImmuneTrapManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn should_skip_canary_dir(dir: &Path) -> bool {
     let s = dir.to_string_lossy();
     s == "/tmp"
@@ -369,6 +375,7 @@ fn should_skip_canary_dir(dir: &Path) -> bool {
 }
 
 /// Processes that must NEVER be auto-frozen by the user-space reflex arc.
+#[cfg(target_os = "linux")]
 const PROTECTED_COMMS: &[&str] = &[
     "systemd",
     "init",
@@ -462,7 +469,7 @@ mod tests {
         std::fs::create_dir_all(&watch).unwrap();
 
         let mut mgr = ImmuneTrapManager::new();
-        let n = mgr.arm_defaults(&[watch.clone()], &honey).unwrap();
+        let n = mgr.arm_defaults(std::slice::from_ref(&watch), &honey).unwrap();
         assert!(n >= 3);
         assert!(mgr.verify_all(false).is_empty());
 

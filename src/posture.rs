@@ -89,6 +89,7 @@ const PRIORITY_PACKAGES: &[&str] = &[
 ];
 
 /// Audit local system attack surface, hygiene, and optionally query OSV.dev for known CVEs.
+#[optimize(size)]
 pub fn audit_posture(query_osv: bool) -> PostureReport {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -304,8 +305,8 @@ fn query_osv_generic(items: &[(String, String, String)]) -> Result<Vec<CveFindin
                 }
                 b'}' if depth > 0 => {
                     depth -= 1;
-                    if depth == 0 {
-                        if let Some(st) = obj_start.take() {
+                    if depth == 0
+                        && let Some(st) = obj_start.take() {
                             let obj = &rest[st..=i];
                             let ids = extract_osv_ids(obj);
                             if !ids.is_empty() {
@@ -330,7 +331,6 @@ fn query_osv_generic(items: &[(String, String, String)]) -> Result<Vec<CveFindin
                             }
                             idx += 1;
                         }
-                    }
                 }
                 b']' if depth == 0 => break,
                 _ => {}
@@ -504,13 +504,11 @@ pub fn confine_and_exec(profile: &str, cmd: &[String]) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
 
-    let exec_owned = vec![
-        PathBuf::from("/usr"),
+    let exec_owned = [PathBuf::from("/usr"),
         PathBuf::from("/lib"),
         PathBuf::from("/lib64"),
         PathBuf::from("/bin"),
-        PathBuf::from("/etc"),
-    ];
+        PathBuf::from("/etc")];
     let (block_net, ro_data_owned, rw_owned): (bool, Vec<PathBuf>, Vec<PathBuf>) =
         match profile.to_ascii_lowercase().as_str() {
             "reader" | "media" => (

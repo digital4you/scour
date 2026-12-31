@@ -10,8 +10,12 @@
 //!   `fanotify` (`FAN_OPEN_EXEC_PERM`) pre-execution gate blocking malicious binaries before
 //!   their first instruction runs, with exact kernel-attributed PIDs.
 
-use anyhow::{bail, Context, Result};
-use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::{bail, Result};
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,6 +105,7 @@ const SHELL_OR_LOLBIN: &[&str] = &[
     "socat", "python", "python3", "perl", "ruby", "php", "base64", "openssl",
 ];
 
+#[cfg(target_os = "linux")]
 const CRED_ALLOW_COMMS: &[&str] = &[
     "ssh", "ssh-agent", "sshd", "scp", "sftp", "git", "git-remote-http", "gpg",
     "gpg-agent", "firefox", "chromium", "chrome", "brave", "aws", "gnome-keyring",
@@ -312,12 +317,10 @@ pub fn scan_process_tree(all_users: bool) -> Vec<ProcessFinding> {
         // 9. Anonymous RWX memory pages in a /tmp or /dev/shm executable
         if is_tmp_exe
             && let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", p.pid))
-        {
-            if maps.lines().any(|l| l.contains(" rwxp ") && !l.contains('/')) {
+            && maps.lines().any(|l| l.contains(" rwxp ") && !l.contains('/')) {
                 score += 35;
                 signals.push("anonymous_rwx_memory".to_string());
             }
-        }
 
         if score >= 55 {
             findings.push(ProcessFinding {
@@ -336,7 +339,7 @@ pub fn scan_process_tree(all_users: bool) -> Vec<ProcessFinding> {
         }
     }
 
-    findings.sort_by(|a, b| b.score.cmp(&a.score));
+    findings.sort_by_key(|a| std::cmp::Reverse(a.score));
     findings
 }
 
@@ -434,7 +437,7 @@ pub fn scan_process_tree(_all_users: bool) -> Vec<ProcessFinding> {
             });
         }
     }
-    findings.sort_by(|a, b| b.score.cmp(&a.score));
+    findings.sort_by_key(|a| std::cmp::Reverse(a.score));
     findings
 }
 

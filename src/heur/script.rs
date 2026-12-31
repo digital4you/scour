@@ -344,11 +344,10 @@ pub(super) fn inspect(c: &mut Collector, data: &[u8], d: usize) {
     }
     // HTML smuggling where the download attribute is obfuscated or padded with decoy HTML,
     // confirmed by an embedded base64 PE/ZIP/OLE2/ISO header alongside Blob + createObjectURL + byte decoder.
-    if let (Some(_), Some(_), Some(b)) = (get(BLOB), get(SAVE), get(BYTES)) {
-        if has_embedded_payload_b64(data) {
+    if let (Some(_), Some(_), Some(b)) = (get(BLOB), get(SAVE), get(BYTES))
+        && has_embedded_payload_b64(data) {
             c.add_at(Sig::HtmlSmuggling, &format!("embedded base64 executable/archive magic + {b} + Blob URL"), d);
         }
-    }
     for at in dde_at {
         if let Some((cell, cmd)) = dde_formula(data, at) {
             c.add_at(Sig::DdeFormula, &cell, d);

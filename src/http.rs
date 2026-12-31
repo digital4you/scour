@@ -190,20 +190,20 @@ fn auth_ok(headers: &[(String, String)], expected_key: Option<&str>) -> bool {
         if k == "x-api-key" && ct_eq(v.as_bytes(), key.as_bytes()) {
             return true;
         }
-        if k == "authorization" {
-            if let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")) {
-                if ct_eq(tok.trim().as_bytes(), key.as_bytes()) {
+        if k == "authorization"
+            && let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))
+                && ct_eq(tok.trim().as_bytes(), key.as_bytes()) {
                     return true;
                 }
-            }
-        }
     }
     false
 }
 
+type HttpHead = (String, String, Vec<(String, String)>, Vec<u8>);
+
 /// Read HTTP request head (`Method Target HTTP/1.x\r\nHeaders\r\n\r\n`) and any body bytes
 /// already received in the same socket read.
-fn read_head<R: Read>(s: &mut R) -> Result<Option<(String, String, Vec<(String, String)>, Vec<u8>)>> {
+fn read_head<R: Read>(s: &mut R) -> Result<Option<HttpHead>> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let head_end = loop {
@@ -275,7 +275,7 @@ fn read_body_chunked<'a, R: Read>(s: &mut R, leftover: &[u8], max_len: u64, tmpd
             if b[0] == b'\n' { break; }
             if b[0] != b'\r' { line.push(b[0]); }
         }
-        Ok(String::from_utf8_lossy(&line).to_string())
+        Ok(String::from_utf8_lossy_owned(line))
     };
 
     loop {
@@ -339,14 +339,13 @@ fn extract_multipart_files<'a>(body: &'a [u8], content_type: &str) -> Vec<Multip
                 });
                 let mut part_ct = None;
                 for line in hdr.lines() {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-type") {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-type") {
                             let base = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
                             if !base.is_empty() {
                                 part_ct = Some(base);
                             }
                         }
-                    }
                 }
                 parts.push(MultipartPart { filename, content_type: part_ct, bytes: &part[sep + 4..] });
             }
@@ -413,11 +412,10 @@ pub(crate) fn is_mime_mismatch(declared_mime: &str, detected: &str) -> bool {
 fn rss_bytes_linux() -> u64 {
     let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in s.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
                 return kb * 1024;
             }
-        }
     }
     0
 }

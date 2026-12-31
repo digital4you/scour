@@ -106,8 +106,7 @@ pub fn shannon_entropy_bytes(data: &[u8]) -> f32 {
 fn count_bytes_fast(data: &[u8], counts: &mut [u32; 256]) {
     let mut c0 = [0u32; 256];
     let mut c1 = [0u32; 256];
-    let chunks = data.chunks_exact(4);
-    let rem = chunks.remainder();
+    let (chunks, rem) = data.as_chunks::<4>();
     for ch in chunks {
         c0[ch[0] as usize] += 1;
         c1[ch[1] as usize] += 1;
@@ -143,9 +142,9 @@ fn ent_lut() -> &'static [f32; ENT_WINDOW + 1] {
     static LUT: OnceLock<[f32; ENT_WINDOW + 1]> = OnceLock::new();
     LUT.get_or_init(|| {
         let mut t = [0.0f32; ENT_WINDOW + 1];
-        for c in 1..=ENT_WINDOW {
+        for (c, slot) in t.iter_mut().enumerate().skip(1) {
             let p = (c as f32) / (ENT_WINDOW as f32);
-            t[c] = -p * p.log2();
+            *slot = -p * p.log2();
         }
         t
     })

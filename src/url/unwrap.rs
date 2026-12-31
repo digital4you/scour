@@ -131,10 +131,7 @@ impl RawUrl {
         let mut out = Vec::new();
         for kv in self.query().split(|&b| b == b'&').take(MAX_PARAMS) {
             let kv = kv.strip_prefix(b"amp;").unwrap_or(kv);
-            let (k, v) = match kv.iter().position(|&b| b == b'=') {
-                Some(p) => (&kv[..p], &kv[p + 1..]),
-                None => (kv, &kv[kv.len()..]),
-            };
+            let (k, v) = kv.split_once(|&b| b == b'=').unwrap_or((kv, &[]));
             out.push((unescape_once(k), v));
         }
         out

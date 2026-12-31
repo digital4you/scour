@@ -165,11 +165,10 @@ fn worker_loop(rx: mpsc::Receiver<AuditEvent>, cfg_lock: Arc<Mutex<AuditConfig>>
 
         // 3. Optional Webhook POST (requires `endpoint` feature with ureq)
         #[cfg(feature = "endpoint")]
-        if let Some(url) = &cfg.webhook_url {
-            if !url.trim().is_empty() {
+        if let Some(url) = &cfg.webhook_url
+            && !url.trim().is_empty() {
                 let _ = post_webhook(url, &ev);
             }
-        }
     }
 }
 

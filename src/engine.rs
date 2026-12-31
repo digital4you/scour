@@ -264,7 +264,7 @@ fn bc_le_hex_value(w: &[u8], exact: bool) -> Option<i64> {
     let mut whole = odd == 0 || ok(rest[0]);
     if whole {
         if odd == 1 { pairs.push([b'0', rest[0]]); }
-        for p in rest[odd..].chunks_exact(2) {
+        for p in rest[odd..].as_chunks::<2>().0 {
             if !ok(p[0]) || !ok(p[1]) { whole = false; break; }
             pairs.push([p[0], p[1]]);
         }
@@ -387,7 +387,7 @@ fn int_test(code: &[u8], buf: &[u8]) -> bool {
                 let Some(table) = code.get(i + 3..i + 3 + bytes_len) else { return false };
                 i += 3 + bytes_len;
                 crate::sim::imphash::yara_pe_imphash(buf).map(|h| {
-                    let hit = table.chunks_exact(16).any(|x| x == h);
+                    let hit = table.as_chunks::<16>().0.contains(&h);
                     i64::from(if neg != 0 { !hit } else { hit })
                 })
             }
@@ -768,11 +768,10 @@ impl<'a> Scanner<'a> {
     fn is_allowlisted(&self, obj: &mut Obj) -> bool {
         let size = obj.data.len() as u64;
         for algo in [HA_MD5, HA_SHA1, HA_SHA256] {
-            if let Some(t) = self.db.hash_table(HK_FP, algo) {
-                if t.wants_size(size) && t.lookup(obj.hash(algo), size).is_some() {
+            if let Some(t) = self.db.hash_table(HK_FP, algo)
+                && t.wants_size(size) && t.lookup(obj.hash(algo), size).is_some() {
                     return true;
                 }
-            }
         }
         false
     }
@@ -837,8 +836,7 @@ impl<'a> Scanner<'a> {
         // Recursive Unpack-Then-Score ("X-Ray Vision"): score top-level + up to 16 unpacked inner objects
         if let Some((ml_bundle, _)) = self.ml
             && self.ml_evals < 16
-        {
-            if let Some(mut ml_rep) = crate::ml::evaluate_file(ml_bundle, data, Some(kind)) {
+            && let Some(mut ml_rep) = crate::ml::evaluate_file(ml_bundle, data, Some(kind)) {
                 self.ml_evals += 1;
                 if depth > 0 {
                     ml_rep.object_path = Some(
@@ -856,7 +854,6 @@ impl<'a> Scanner<'a> {
                     self.ml_best = Some(ml_rep);
                 }
             }
-        }
         // Mail parts belong to the mail they are in: `url::phish` walks the structure itself.
         if container != CONT_MAIL && self.limits.phishing != Policy::Off && crate::url::phish::is_mail(kind, data)
             && let Some(p) = self.db.phish()
@@ -898,11 +895,9 @@ impl<'a> Scanner<'a> {
             obj.hashes[HA_SHA256 as usize] = Some(sha256.to_vec());
         }
         for (algo, tbl) in [(HA_MD5, want_md5), (HA_SHA1, want_sha1), (HA_SHA256, want_sha256)] {
-            if let Some(t) = tbl {
-                if let Some(n) = t.lookup(obj.hash(algo), size) {
-                    if self.record_hit(n) { return true; }
-                }
-            }
+            if let Some(t) = tbl
+                && let Some(n) = t.lookup(obj.hash(algo), size)
+                    && self.record_hit(n) { return true; }
         }
     }
         false
@@ -937,32 +932,27 @@ impl<'a> Scanner<'a> {
                 let (o, l) = (s.raw_off as usize, s.raw_size as usize);
                 if l == 0 || o.checked_add(l).is_none_or(|e| e > data.len()) { continue; }
                 for algo in [HA_MD5, HA_SHA1, HA_SHA256] {
-                    if let Some(t) = self.detection_hashes(HK_PESECT, algo) {
-                        if t.wants_size(l as u64) {
-                            if let Some(n) = t.lookup(&hash_bytes(algo, &data[o..o + l]), l as u64) {
-                                if self.record_hit(n) { return; }
-                            }
-                        }
-                    }
+                    if let Some(t) = self.detection_hashes(HK_PESECT, algo)
+                        && t.wants_size(l as u64)
+                            && let Some(n) = t.lookup(&hash_bytes(algo, &data[o..o + l]), l as u64)
+                                && self.record_hit(n) { return; }
                 }
             }
         }
 
         // 2b. Fuzzy image hash (`fuzzy_img#...`) on graphics files
         let raw_kind = obj.raw_as.unwrap_or(kind);
-        if raw_kind == Kind::Graphics && self.db.has_fuzzy_imgs() {
-            if let Some(fhash) = crate::img::fuzzy_image_hash_with_budget(data, self.image_budget, self.limits.max_image_pixels) {
+        if raw_kind == Kind::Graphics && self.db.has_fuzzy_imgs()
+            && let Some(fhash) = crate::img::fuzzy_image_hash_with_budget(data, self.image_budget, self.limits.max_image_pixels) {
                 let mut fhits = Vec::new();
                 self.db.fuzzy_img_lookup(fhash, &mut fhits);
                 for sig_id in fhits {
-                    if let Some(sig) = self.db.sig(sig_id) {
-                        if self.cons_ok(&sig, obj) && self.record_hit(sig.name_off()) {
+                    if let Some(sig) = self.db.sig(sig_id)
+                        && self.cons_ok(&sig, obj) && self.record_hit(sig.name_off()) {
                             return;
                         }
-                    }
                 }
             }
-        }
 
         // 3. content signatures. YARA-derived signatures see the raw bytes of every object, once,
         // as YARA evaluates a rule on the data it is given. ClamAV scans an HTML file only in its
@@ -1001,8 +991,8 @@ impl<'a> Scanner<'a> {
         // the normalised HTML buffers only when a signature can match them
         let html_rules = [0, Kind::Html as u32, Kind::Text as u32].iter().any(|&t| self.db.has_patterns_for(t))
             || [HA_MD5, HA_SHA1, HA_SHA256].iter().any(|&a| self.detection_hashes(HK_FILE, a).is_some());
-        if kind == Kind::Html && html_rules {
-            if data.len() <= HTML_NORMALIZE_MAX {
+        if kind == Kind::Html && html_rules
+            && data.len() <= HTML_NORMALIZE_MAX {
                 let norm = filetype::normalize_html(data);
                 let notags = (norm.notags.len() <= HTML_NOTAGS_MAX).then_some(&norm.notags);
                 let script = (!norm.script.is_empty()).then_some(&norm.script);
@@ -1013,7 +1003,6 @@ impl<'a> Scanner<'a> {
                     if self.scan_hashes(&mut nobj) || self.scan_content(buf, targets, &nobj) { return; }
                 }
             }
-        }
 
         // 5. archives, deep containers, polyglots, overlays & script deobfuscation
         if depth < self.limits.max_recursion {
@@ -1127,8 +1116,8 @@ impl<'a> Scanner<'a> {
             // Polyglot / SFX trailing ZIP detection (e.g. JPEG/PNG/PDF/PE/XZ with appended ZIP!)
             let outer_arc = filetype::archive(data);
             let mut found_trailing_zip = false;
-            if !self.done() && !matches!(outer_arc, Some(Archive::Zip | Archive::Tar)) {
-                if let Some(trailing_zip) = crate::containers::find_trailing_zip(data) {
+            if !self.done() && !matches!(outer_arc, Some(Archive::Zip | Archive::Tar))
+                && let Some(trailing_zip) = crate::containers::find_trailing_zip(data) {
                     found_trailing_zip = true;
                     self.signals.is_polyglot = true;
                     if kind != Kind::Pe && self.limits.alert_polyglot && self.record_heuristic("Heuristics.Policy.Polyglot") {
@@ -1136,13 +1125,11 @@ impl<'a> Scanner<'a> {
                     }
                     self.scan_archive(Archive::Zip, trailing_zip, depth);
                 }
-            }
             // Short-prefix embedded archives (e.g. Linux `makeself` shell SFX + .tar.gz, or prefix + EOCD-less ZIP)
-            if !self.done() && outer_arc.is_none() && !found_trailing_zip {
-                if let Some((emb_arc, emb_slice)) = crate::containers::find_embedded_prefix_archive(data) {
+            if !self.done() && outer_arc.is_none() && !found_trailing_zip
+                && let Some((emb_arc, emb_slice)) = crate::containers::find_embedded_prefix_archive(data) {
                     self.scan_archive(emb_arc, emb_slice, depth);
                 }
-            }
 
             // PE & ELF UPX unpacking + NSIS installer unpacking + PE trailing overlay scanning
             if !self.done() && matches!(kind, Kind::Pe | Kind::Elf) {
@@ -1170,19 +1157,16 @@ impl<'a> Scanner<'a> {
                     self.scan_obj(emb_pe, depth + 1, CONT_MSEXE);
                 }
             }
-            if !self.done() && kind == Kind::Pe {
-                if let Some(ref exe) = obj.exe {
-                    if let Some(overlay) = crate::containers::pe_overlay(data, exe) {
-                        if filetype::archive(overlay).is_some()
+            if !self.done() && kind == Kind::Pe
+                && let Some(ref exe) = obj.exe
+                    && let Some(overlay) = crate::containers::pe_overlay(data, exe)
+                        && (filetype::archive(overlay).is_some()
                             || overlay.starts_with(b"MZ")
                             || overlay.starts_with(b"7z\xBC\xAF\x27\x1C")
-                            || overlay.starts_with(b"{\\rtf")
+                            || overlay.starts_with(b"{\\rtf"))
                         {
                             self.scan_obj(overlay, depth + 1, CONT_MSEXE);
                         }
-                    }
-                }
-            }
         } else if self.limits.alert_exceeds_max && (filetype::archive(data).is_some() || matches!(kind, Kind::Ole2 | Kind::Mail | Kind::Pdf)) {
             self.record_heuristic("Heuristics.Limits.Exceeded.MaxRecursion");
         }
@@ -1336,7 +1320,7 @@ impl<'a> Scanner<'a> {
                     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                         if self.out.len().saturating_add(buf.len()) > self.lim {
                             self.exceeded = true;
-                            return Err(std::io::Error::new(std::io::ErrorKind::Other, "limit"));
+                            return Err(std::io::Error::other("limit"));
                         }
                         self.out.extend_from_slice(buf);
                         Ok(buf.len())
@@ -1388,11 +1372,10 @@ impl<'a> Scanner<'a> {
                     } else if tflag == b'x' && end > start && end - start <= 16_384 {
                         // PAX extended header: extract `path=...` if present.
                         for rec in data[start..end].split(|&b| b == b'\n') {
-                            if let Some(sp) = memchr::memchr(b' ', rec) {
-                                if let Some(val) = rec[sp + 1..].strip_prefix(b"path=") {
+                            if let Some(sp) = memchr::memchr(b' ', rec)
+                                && let Some(val) = rec[sp + 1..].strip_prefix(b"path=") {
                                     long_name = Some(String::from_utf8_lossy(&val[..val.len().min(1024)]).into_owned());
                                 }
-                            }
                         }
                     } else if (tflag == b'0' || tflag == 0) && end > start {
                         if self.heur.is_some() {
@@ -2170,11 +2153,11 @@ impl<'a> Scanner<'a> {
         let nsub = sig.nsub().min(64);
         let mut memo: [(u32, u32); 64] = [(0, 0); 64];
         if trig_spid != u32::MAX {
-            for idx in 0..nsub {
+            for (idx, slot) in memo.iter_mut().enumerate().take(nsub) {
                 match self.db.sig_sub(&sig, idx) {
-                    Some(SigSub::Hex1(sp0)) if sp0 == trig_spid => memo[idx] = (1, 1),
-                    Some(SigSub::Hex2(sp0, sp1)) if sp0 == trig_spid || sp1 == trig_spid => memo[idx] = (1, 1),
-                    Some(SigSub::HexN(first, n)) if self.db.sub_list(first, n).contains(&trig_spid) => memo[idx] = (1, 1),
+                    Some(SigSub::Hex1(sp0)) if sp0 == trig_spid => *slot = (1, 1),
+                    Some(SigSub::Hex2(sp0, sp1)) if sp0 == trig_spid || sp1 == trig_spid => *slot = (1, 1),
+                    Some(SigSub::HexN(first, n)) if self.db.sub_list(first, n).contains(&trig_spid) => *slot = (1, 1),
                     _ => {}
                 }
             }
@@ -2205,6 +2188,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_sub_count(
         &self,
         sig: &Sig,
@@ -2333,6 +2317,7 @@ impl<'a> Scanner<'a> {
     ///   passes on that count and `i`, even when the count is 0;
     /// - `(...)<op>X,Y` holds when the count passed on from inside passes and, with Y > 0, at
     ///   least Y subsignatures were passed on; it passes on the count but no subsignatures.
+    #[allow(clippy::too_many_arguments)]
     fn eval_expr_lazy(
         &self,
         code: &[u8],
@@ -2462,15 +2447,14 @@ impl<'a> Scanner<'a> {
             self.scan_patterns(buf, t0, t1, obj, &mut matched_ndbs, &mut triggered_ldbs);
         }
         // tiny unanchorable fallback LDB list for the active targets
-        for chunk in self.db.fallback_ldbs().chunks_exact(2) {
+        for chunk in self.db.fallback_ldbs().as_chunks::<2>().0 {
             if targets.contains(&chunk[0]) {
                 triggered_ldbs.push((chunk[1], u32::MAX));
             }
         }
         for sig_id in matched_ndbs {
-            if let Some(sig) = self.db.sig(sig_id) {
-                if self.record_hit(sig.name_off()) { return true; }
-            }
+            if let Some(sig) = self.db.sig(sig_id)
+                && self.record_hit(sig.name_off()) { return true; }
         }
         if !triggered_ldbs.is_empty() {
             self.eval_triggered_ldbs(&mut triggered_ldbs, buf, obj);
@@ -2484,14 +2468,13 @@ impl<'a> Scanner<'a> {
         let mut ss = SubSearch::new(triggered, buf);
         for (i, &(sig_id, spid)) in triggered.iter().enumerate() {
             ss.next = i;
-            if self.eval_ldb(sig_id, spid, buf, obj, &mut ss) {
-                if let Some(sig) = self.db.sig(sig_id) {
-                    if self.record_hit(sig.name_off()) { return; }
-                }
-            }
+            if self.eval_ldb(sig_id, spid, buf, obj, &mut ss)
+                && let Some(sig) = self.db.sig(sig_id)
+                    && self.record_hit(sig.name_off()) { return; }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_fixed(
         &self,
         buf: &[u8],
@@ -2530,9 +2513,8 @@ impl<'a> Scanner<'a> {
         ranges.sort();
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
         for (lo, hi) in ranges {
-            if let Some(last) = merged.last_mut() {
-                if lo <= last.1 { last.1 = last.1.max(hi); continue; }
-            }
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1 { last.1 = last.1.max(hi); continue; }
             merged.push((lo, hi));
         }
 
@@ -2550,12 +2532,11 @@ impl<'a> Scanner<'a> {
                     u32::from_le_bytes([buf[i], buf[i + 1], if full3 { buf[i + 2] } else { 0 }, 0])
                 };
                 cands.clear();
-                if full4 {
-                    if let Some(t) = ft.anchor4 {
+                if full4
+                    && let Some(t) = ft.anchor4 {
                         let h = anchor_hash(k);
                         if t.test_hash(h) { t.probe_bucket(k, h, buf, i, cands); }
                     }
-                }
                 if let Some(t) = ft.short { t.probe(k, full3, buf, i, cands); }
                 for &spid in cands.iter() {
                     let Some(sp) = self.db.subpat(spid) else { continue };
@@ -2596,9 +2577,8 @@ impl<'a> Scanner<'a> {
         let mut memo: HashMap<u32, VerifyMemo> = HashMap::new();
 
         if self.scan_fixed(buf, t0, obj, &mut cands, &mut evs, &mut memo, matched_ndbs, triggered_ldbs) { return; }
-        if let Some(t) = t1 {
-            if self.scan_fixed(buf, t, obj, &mut cands, &mut evs, &mut memo, matched_ndbs, triggered_ldbs) { return; }
-        }
+        if let Some(t) = t1
+            && self.scan_fixed(buf, t, obj, &mut cands, &mut evs, &mut memo, matched_ndbs, triggered_ldbs) { return; }
 
         let mut a4_0 = self.db.anchor_table(t0);
         let mut a4_1 = t1.and_then(|t| self.db.anchor_table(t));
@@ -2630,8 +2610,8 @@ impl<'a> Scanner<'a> {
             cands.clear();
             if pos + 4 <= buf.len() {
                 let h = anchor_hash(k);
-                if let Some(t) = a4_0 { if t.test_hash(h) { t.probe_bucket(k, h, buf, pos, cands); } }
-                if let Some(t) = a4_1 { if t.test_hash(h) { t.probe_bucket(k, h, buf, pos, cands); } }
+                if let Some(t) = a4_0 && t.test_hash(h) { t.probe_bucket(k, h, buf, pos, cands); }
+                if let Some(t) = a4_1 && t.test_hash(h) { t.probe_bucket(k, h, buf, pos, cands); }
             }
             if let Some(t) = sh_0 { t.probe(k, full3, buf, pos, cands); }
             if let Some(t) = sh_1 { t.probe(k, full3, buf, pos, cands); }
@@ -2681,12 +2661,7 @@ impl<'a> Scanner<'a> {
         } else if c.handler_type != 0 && (obj.kind as u32 + 1) != c.handler_type {
             return false;
         }
-        if c.icon_group1 != 0 || c.icon_group2 != 0 {
-            if !self.db.icon_group_matches(obj.icons(), c.icon_group1, c.icon_group2) {
-                return false;
-            }
-        }
-        true
+        !((c.icon_group1 != 0 || c.icon_group2 != 0) && !self.db.icon_group_matches(obj.icons(), c.icon_group1, c.icon_group2))
     }
 }
 

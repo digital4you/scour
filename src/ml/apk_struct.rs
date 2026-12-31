@@ -494,7 +494,7 @@ fn decode_axml_strings(raw: &[u8]) -> String {
                         }
                         let byte_len = char_len.saturating_mul(2).min(chunk_end.saturating_sub(p)).min(4096);
                         let mut units = Vec::with_capacity(byte_len / 2);
-                        for ch in raw[p..p + byte_len].chunks_exact(2) {
+                        for ch in raw[p..p + byte_len].as_chunks::<2>().0 {
                             units.push(u16::from_le_bytes([ch[0], ch[1]]));
                         }
                         out.push_str(&String::from_utf16_lossy(&units));

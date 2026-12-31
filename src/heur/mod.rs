@@ -519,11 +519,10 @@ impl Collector {
                 if let Some(a) = self.acc(d - 1) {
                     apk::inspect_manifest(&mut a.apk, data);
                 }
-            } else if data.starts_with(b"dex\n") && name.ends_with(".dex") {
-                if let Some(a) = self.acc(d - 1) {
+            } else if data.starts_with(b"dex\n") && name.ends_with(".dex")
+                && let Some(a) = self.acc(d - 1) {
                     apk::inspect_dex(&mut a.apk, data);
                 }
-            }
         }
         if d > 0 {
             let is_lnk = crate::containers::is_lnk(data);

@@ -259,8 +259,8 @@ pub fn correlate_with_url_db(
             format!("http://{}:{}/", c.remote_addr, c.remote_port)
         };
         let rep = crate::url::lookup_with(url_db, probe.as_bytes(), false);
-        if rep.status == crate::url::Status::Listed {
-            if let Some(hit) = rep.levels.iter().flat_map(|l| l.hits.iter()).next() {
+        if rep.status == crate::url::Status::Listed
+            && let Some(hit) = rep.levels.iter().flat_map(|l| l.hits.iter()).next() {
                 c.threat_feed = Some(hit.feed.clone());
                 c.risk_score = c.risk_score.saturating_add(95).min(100);
                 c.risk_signals.push(format!("c2_url_db_listed:{}", hit.feed));
@@ -273,7 +273,6 @@ pub fn correlate_with_url_db(
                     };
                 }
             }
-        }
     }
 }
 
@@ -345,11 +344,10 @@ fn collect_linux_connections(
                 for fd in fds.flatten().take(256) {
                     if let Ok(link) = std::fs::read_link(fd.path()) {
                         let s = link.to_string_lossy();
-                        if let Some(rest) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
-                            if let Ok(ino) = rest.parse::<u64>() {
+                        if let Some(rest) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']'))
+                            && let Ok(ino) = rest.parse::<u64>() {
                                 inode_to_pid.entry(ino).or_insert(pid);
                             }
-                        }
                     }
                 }
             }

@@ -375,9 +375,9 @@ pub fn looks_like_apk(data: &[u8]) -> bool {
     if has_manifest {
         return true;
     }
-    let has_dex = memchr::memmem::find(head, b"classes.dex").is_some()
-        || memchr::memmem::find(tail, b"classes.dex").is_some();
-    has_dex
+    
+    memchr::memmem::find(head, b"classes.dex").is_some()
+        || memchr::memmem::find(tail, b"classes.dex").is_some()
 }
 
 /// Route raw file bytes to the best available specialist model in `bundle` and evaluate it.
@@ -608,11 +608,10 @@ fn build_report(model: &GbdtModel, feats: &[f32], raw_data: &[u8], t0: Instant) 
 
 /// Apply ML alert policy to a scan's `matches` vector (mirrors `sim::apply_alerts`).
 pub fn apply_alerts(rep: &MlReport, policy: Policy, matches: &mut Vec<String>, all_match: bool) {
-    if policy == Policy::Alert && rep.malicious && (all_match || matches.is_empty()) {
-        if !matches.iter().any(|m| m == &rep.indicator) {
+    if policy == Policy::Alert && rep.malicious && (all_match || matches.is_empty())
+        && !matches.iter().any(|m| m == &rep.indicator) {
             matches.push(rep.indicator.clone());
         }
-    }
 }
 
 /// Specification for one specialist passed to `scour ml-compile`: `KIND=PATH[:REPORT[:ALERT]]`.

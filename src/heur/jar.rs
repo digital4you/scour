@@ -132,11 +132,10 @@ pub(super) fn finish(c: &mut Collector, acc: &JarAcc, depth: usize) {
     if let Some(sh) = acc.class_exec_shell {
         c.add_at(Sig::JarExecShell, &format!("single .class combines ProcessBuilder/Runtime.exec + {sh}"), depth);
     }
-    if let Some(ref emb) = acc.embedded_payload {
-        if acc.any_exec {
+    if let Some(ref emb) = acc.embedded_payload
+        && acc.any_exec {
             c.add_at(Sig::JarEmbeddedExec, &format!("JAR embeds {emb} with ProcessBuilder/Runtime.exec"), depth);
         }
-    }
     if acc.class_net_exec_obf {
         c.add_at(Sig::JarNetExec, "single .class combines ProcessBuilder/Runtime.exec + network + crypto/loader/shell", depth);
     }

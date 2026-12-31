@@ -136,8 +136,8 @@ pub fn run_ci_check(opts: &CiOptions) -> Result<CiReport> {
                     line: 1,
                 });
             }
-        } else if let Some(ml_res) = crate::ml::evaluate_embedded_script(&bytes) {
-            if ml_res.score >= ml_res.threshold_alert {
+        } else if let Some(ml_res) = crate::ml::evaluate_embedded_script(&bytes)
+            && ml_res.score >= ml_res.threshold_alert {
                 rep.findings.push(CiFinding {
                     path: display_path.clone(),
                     rule_id: "scour.ml.script".into(),
@@ -146,7 +146,6 @@ pub fn run_ci_check(opts: &CiOptions) -> Result<CiReport> {
                     line: 1,
                 });
             }
-        }
 
         // 2. Trojan Source BiDi + Invisible Unicode Tags + Prompt-Injection Firewall
         let pr = crate::prompt_shield::analyze(&bytes);

@@ -90,8 +90,8 @@ pub fn assess(
         }
     }
 
-    if let Some(h) = heur {
-        if h.score > 0 {
+    if let Some(h) = heur
+        && h.score > 0 {
             let h_norm = ((h.score as f32) / (crate::heur::THRESHOLD as f32 * 1.4)).min(0.95);
             if h.score >= crate::heur::THRESHOLD {
                 // Strong heuristic + moderate ML reinforces toward high confidence
@@ -104,14 +104,12 @@ pub fn assess(
                 reasons.push(format!("corroborating heuristics (score {})", h.score));
             }
         }
-    }
 
-    if let Some(s) = sim {
-        if !s.findings.is_empty() {
+    if let Some(s) = sim
+        && !s.findings.is_empty() {
             score = score.max(0.88);
             reasons.push(format!("{} fuzzy similarity match(es)", s.findings.len()));
         }
-    }
 
     if signals.is_polyglot {
         score = (score + 0.10).min(0.98);

@@ -308,10 +308,10 @@ impl ParsedPe {
         let mut data_dirs = [(0u32, 0u32); 16];
         let n_dd = (num_rva_and_sizes as usize).min(16);
         let opt_end = opt.saturating_add(opt_size as usize).min(data.len());
-        for i in 0..n_dd {
+        for (i, dd) in data_dirs.iter_mut().enumerate().take(n_dd) {
             let o = dd_off + i * 8;
             if o + 8 <= opt_end {
-                data_dirs[i] = (u32_at(data, o).unwrap_or(0), u32_at(data, o + 4).unwrap_or(0));
+                *dd = (u32_at(data, o).unwrap_or(0), u32_at(data, o + 4).unwrap_or(0));
             }
         }
 
@@ -423,7 +423,7 @@ fn strip_nuls(mut b: &[u8]) -> &[u8] {
     b
 }
 
-fn read_cstr<'a>(data: &'a [u8], off: usize, max_len: usize) -> Option<&'a str> {
+fn read_cstr(data: &[u8], off: usize, max_len: usize) -> Option<&str> {
     if off >= data.len() {
         return None;
     }
@@ -808,13 +808,12 @@ fn extract_exports(data: &[u8], pe: &ParsedPe, out: &mut [f32]) {
         for i in 0..num_names {
             let Some(nrva) = u32_at(data, names_off + i * 4) else { break };
             let ord_idx = u16_at(data, ords_off + i * 2).unwrap_or(0) as u32;
-            if let Some(noff) = pe.rva_to_off(nrva, data.len()) {
-                if let Some(name) = read_cstr(data, noff, 10_000) {
+            if let Some(noff) = pe.rva_to_off(nrva, data.len())
+                && let Some(name) = read_cstr(data, noff, 10_000) {
                     feature_hasher_add(&mut out[1..129], name.as_bytes(), 1.0, true);
                     named_ords.insert(ord_idx);
                     count += 1;
                 }
-            }
         }
     }
 
@@ -848,14 +847,13 @@ fn extract_data_dirs(data: &[u8], pe: &ParsedPe, out: &mut [f32]) {
     // has_dynamic_relocs: LoadConfig (index 10) DynamicValueRelocTable offset/section non-zero
     let (lc_va, lc_sz) = pe.data_dirs[10];
     let mut has_dyn = false;
-    if lc_va != 0 && lc_sz >= 0x90 {
-        if let Some(lc_off) = pe.rva_to_off(lc_va, data.len()) {
+    if lc_va != 0 && lc_sz >= 0x90
+        && let Some(lc_off) = pe.rva_to_off(lc_va, data.len()) {
             let dyn_off_field = if pe.pe64 { 0xb8 } else { 0x80 };
             if lc_off + dyn_off_field + 4 <= data.len() {
                 has_dyn = u32_at(data, lc_off + dyn_off_field).unwrap_or(0) != 0;
             }
         }
-    }
     out[33] = if has_dyn { 1.0 } else { 0.0 };
 }
 

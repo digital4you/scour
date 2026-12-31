@@ -132,8 +132,8 @@ pub fn analyze_pdf_with(data: &[u8], max_stream_size: usize, max_total_size: usi
             apply_filters(raw, &filters, early_change, budget)
         };
 
-        if let Some(buf) = decoded {
-            if !buf.is_empty() {
+        if let Some(buf) = decoded
+            && !buf.is_empty() {
                 if is_objstm {
                     if detect_pdf_active(&buf) {
                         has_js = true;
@@ -146,7 +146,6 @@ pub fn analyze_pdf_with(data: &[u8], max_stream_size: usize, max_total_size: usi
                 total += buf.len();
                 out.push(buf);
             }
-        }
     }
     if let Some(a) = acts.as_mut() {
         a.js |= has_js;
@@ -328,7 +327,7 @@ fn aes256_cbc_decrypt(key: &[u8], iv: &[u8; 16], ct: &[u8], strip_pad: bool) -> 
     let cipher = Aes256::new_from_slice(key).ok()?;
     let mut out = Vec::with_capacity(ct.len());
     let mut prev = *iv;
-    for blk in ct.chunks_exact(16) {
+    for blk in ct.as_chunks::<16>().0 {
         let mut arr = [0u8; 16];
         arr.copy_from_slice(blk);
         let mut block = aes::Block::from(arr);
@@ -338,14 +337,12 @@ fn aes256_cbc_decrypt(key: &[u8], iv: &[u8; 16], ct: &[u8], strip_pad: bool) -> 
         }
         prev.copy_from_slice(blk);
     }
-    if strip_pad {
-        if let Some(&pad) = out.last() {
-            if (1..=16).contains(&pad) && out.len() >= pad as usize {
+    if strip_pad
+        && let Some(&pad) = out.last()
+            && (1..=16).contains(&pad) && out.len() >= pad as usize {
                 let n = out.len() - pad as usize;
                 out.truncate(n);
             }
-        }
-    }
     Some(out)
 }
 
@@ -378,7 +375,7 @@ impl PdfCrypt {
                 let mut out = Vec::with_capacity(raw.len() - 16);
                 let mut prev = [0u8; 16];
                 prev.copy_from_slice(iv);
-                for blk in raw[16..].chunks_exact(16) {
+                for blk in raw[16..].as_chunks::<16>().0 {
                     let mut arr = [0u8; 16];
                     arr.copy_from_slice(blk);
                     let mut block = aes::Block::from(arr);
@@ -388,12 +385,11 @@ impl PdfCrypt {
                     }
                     prev.copy_from_slice(blk);
                 }
-                if let Some(&pad) = out.last() {
-                    if (1..=16).contains(&pad) && out.len() >= pad as usize {
+                if let Some(&pad) = out.last()
+                    && (1..=16).contains(&pad) && out.len() >= pad as usize {
                         let n = out.len() - pad as usize;
                         out.truncate(n);
                     }
-                }
                 Some(out)
             }
             PdfCipher::Rc4 => Some(rc4(obj_key, raw)),
@@ -690,11 +686,10 @@ pub fn decode_ascii_hex(input: &[u8], max_out: usize) -> Vec<u8> {
             }
         }
     }
-    if let Some(h) = hi {
-        if out.len() < max_out {
+    if let Some(h) = hi
+        && out.len() < max_out {
             out.push(h << 4);
         }
-    }
     out
 }
 
@@ -741,8 +736,8 @@ pub fn decode_ascii85(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
     }
     if n >= 2 {
         let mut v: u64 = 0;
-        for j in 0..5 {
-            let g = if j < n { grp[j] } else { 84 };
+        for (j, &g_val) in grp.iter().enumerate() {
+            let g = if j < n { g_val } else { 84 };
             v = v * 85 + g as u64;
         }
         if v <= u32::MAX as u64 {
@@ -805,8 +800,8 @@ pub fn decode_lzw(input: &[u8], early_change: bool, max_out: usize) -> Option<Ve
             return None;
         }
         out.extend_from_slice(&entry);
-        if let Some(p) = &prev {
-            if dict.len() < 4096 {
+        if let Some(p) = &prev
+            && dict.len() < 4096 {
                 let mut new_ent = p.clone();
                 new_ent.push(entry[0]);
                 dict.push(new_ent);
@@ -815,7 +810,6 @@ pub fn decode_lzw(input: &[u8], early_change: bool, max_out: usize) -> Option<Ve
                     code_size += 1;
                 }
             }
-        }
         prev = Some(entry);
     }
     Some(out)
@@ -845,7 +839,7 @@ fn compute_hash_2b(password: &[u8], salt: &[u8], u_key: &[u8]) -> Vec<u8> {
         let mut prev = [0u8; 16];
         prev.copy_from_slice(&k[16..32]);
         let mut e = Vec::with_capacity(k1.len());
-        for blk in k1.chunks_exact(16) {
+        for blk in k1.as_chunks::<16>().0 {
             let mut arr = [0u8; 16];
             for j in 0..16 {
                 arr[j] = blk[j] ^ prev[j];

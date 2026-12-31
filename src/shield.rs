@@ -227,11 +227,10 @@ pub fn compute_vault_allowlists(home: &Path, extra_deny: &[PathBuf]) -> (Vec<Pat
                         if extra_set.contains(&sp) {
                             continue;
                         }
-                        if let Some(sn) = sp.file_name().and_then(|n| n.to_str()) {
-                            if !deny_cfg.contains(sn) {
+                        if let Some(sn) = sp.file_name().and_then(|n| n.to_str())
+                            && !deny_cfg.contains(sn) {
                                 rw_paths.push(sp);
                             }
-                        }
                     }
                 }
                 continue;
@@ -254,11 +253,10 @@ pub fn compute_vault_allowlists(home: &Path, extra_deny: &[PathBuf]) -> (Vec<Pat
                                     if extra_set.contains(&shp) {
                                         continue;
                                     }
-                                    if let Some(shn) = shp.file_name().and_then(|n| n.to_str()) {
-                                        if !deny_local_share.contains(shn) {
+                                    if let Some(shn) = shp.file_name().and_then(|n| n.to_str())
+                                        && !deny_local_share.contains(shn) {
                                             rw_paths.push(shp);
                                         }
-                                    }
                                 }
                             }
                         } else {
@@ -276,11 +274,10 @@ pub fn compute_vault_allowlists(home: &Path, extra_deny: &[PathBuf]) -> (Vec<Pat
 }
 
 fn expand_tilde(p: &Path, home: &Path) -> PathBuf {
-    if let Some(s) = p.to_str() {
-        if let Some(rest) = s.strip_prefix("~/") {
+    if let Some(s) = p.to_str()
+        && let Some(rest) = s.strip_prefix("~/") {
             return home.join(rest);
         }
-    }
     p.to_path_buf()
 }
 

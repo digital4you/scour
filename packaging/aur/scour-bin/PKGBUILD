@@ -1,7 +1,7 @@
 # Maintainer: digital4you <https://github.com/digital4you/scour>
 # AUR package template for `scour-bin`. Update sha256sums from SHA256SUMS.txt on release.
 pkgname=scour-bin
-pkgver=0.9.0
+pkgver=0.9.1
 pkgrel=1
 pkgdesc="Fast, low-memory, drop-in ClamAV (clamd) alternative and malware/CDR/ICAP scanner in pure Rust (~6 MiB RAM)"
 arch=('x86_64')

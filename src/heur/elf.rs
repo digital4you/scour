@@ -108,7 +108,7 @@ pub(super) fn inspect(c: &mut Collector, data: &[u8], d: usize) {
     let mut nload = 0usize;
     let mut has_interp = false;
     let mut rwx_load = false;
-    if phent >= 32 && phent <= 64 {
+    if (32..=64).contains(&phent) {
         for i in 0..phnum {
             let Some(off) = phoff.checked_add(i * phent) else { break };
             if off.saturating_add(phent) > data.len() {

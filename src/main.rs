@@ -359,6 +359,7 @@ fn main() {
     }
 }
 
+#[optimize(size)]
 fn run() -> Result<()> {
     let mut args = Args(std::env::args().skip(1).collect());
     if args.0.is_empty() {

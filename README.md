@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/digital4you/scour/actions/workflows/ci.yml/badge.svg)](https://github.com/digital4you/scour/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](Cargo.toml)
+[![Rust 1.101+](https://img.shields.io/badge/rust-1.101%2B-orange.svg)](Cargo.toml)
 
 A fast, low-memory, **drop-in ClamAV® (`clamd`) alternative** and Landlock-sandboxed **malware, upload security, CDR & ICAP scanning engine** written in pure Rust.
 

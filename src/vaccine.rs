@@ -207,7 +207,7 @@ fn pick_rare_anchors(data: &[u8], cls_mask: u8, max_anchors: usize) -> Vec<Vec<u
         off += step;
     }
 
-    cands.sort_by(|a, b| b.0.cmp(&a.0));
+    cands.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut chosen: Vec<(usize, Vec<u8>)> = Vec::new();
     for (_, pos) in cands {
         if chosen.len() >= max_anchors {
@@ -241,7 +241,7 @@ fn verify_vaccine_rule(yara: &str, sample: &[u8], check_usr_bin: bool) -> Result
     std::fs::write(&yar_p, yara.as_bytes())?;
 
     let res = (|| -> Result<(bool, usize)> {
-        crate::compile::compile(&[yar_p.clone()], &db_p)?;
+        crate::compile::compile(std::slice::from_ref(&yar_p), &db_p)?;
         let db = crate::db::Db::open(&db_p)?;
         let limits = crate::engine::Limits::default();
 

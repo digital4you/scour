@@ -272,7 +272,7 @@ pub(crate) fn decompress(input: &[u8], window_bits: u32, out_len: usize, reset_f
                         let p = b.byte_pos();
                         match input.get(p..p.saturating_add(12)) {
                             Some(rs) => {
-                                for (k, c) in rs.chunks_exact(4).enumerate() {
+                                for (k, c) in rs.as_chunks::<4>().0.iter().enumerate() {
                                     r[k] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                                 }
                                 bpos = p + 12;

@@ -169,9 +169,9 @@ pub(crate) fn fuzzy_image_hash_with_budget(data: &[u8], budget: Option<&ImageBud
     static COS_TAB: std::sync::OnceLock<[[f64; 32]; 8]> = std::sync::OnceLock::new();
     let cos_tab = COS_TAB.get_or_init(|| {
         let mut cos_tab = [[0.0f64; 32]; 8];
-        for k in 0..8 {
-            for n in 0..32 {
-                cos_tab[k][n] = (std::f64::consts::PI * (n as f64 + 0.5) * (k as f64) / 32.0).cos();
+        for (k, row) in cos_tab.iter_mut().enumerate() {
+            for (n, cell) in row.iter_mut().enumerate() {
+                *cell = (std::f64::consts::PI * (n as f64 + 0.5) * (k as f64) / 32.0).cos();
             }
         }
         cos_tab
@@ -379,7 +379,7 @@ fn luma16_gray() -> &'static [u8; 65536] {
         let src = ImageBuffer::from_fn(256, 256, |x, y| image::Luma([(y * 256 + x) as u16]));
         let rgb = DynamicImage::ImageLuma16(src).into_rgb8().into_raw();
         let mut lut = Box::new([0u8; 65536]);
-        for (v, p) in lut.iter_mut().zip(rgb.chunks_exact(3)) {
+        for (v, p) in lut.iter_mut().zip(rgb.as_chunks::<3>().0) {
             *v = bt601(f32::from(p[0]), f32::from(p[1]), f32::from(p[2])) as u8;
         }
         lut
@@ -420,22 +420,22 @@ fn gray_row_impl(src: &GraySrc<'_>, y: usize, out: &mut [f32]) {
             }
         }
         GraySrc::Rgb8(px) => {
-            for (o, p) in out.iter_mut().zip(px[y * w * 3..(y + 1) * w * 3].chunks_exact(3)) {
+            for (o, p) in out.iter_mut().zip(px[y * w * 3..(y + 1) * w * 3].as_chunks::<3>().0) {
                 *o = bt601(f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
             }
         }
         GraySrc::Rgba8(px) => {
-            for (o, p) in out.iter_mut().zip(px[y * w * 4..(y + 1) * w * 4].chunks_exact(4)) {
+            for (o, p) in out.iter_mut().zip(px[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0) {
                 *o = bt601(f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
             }
         }
         GraySrc::Rgb16(px) => {
-            for (o, p) in out.iter_mut().zip(px[y * w * 3..(y + 1) * w * 3].chunks_exact(3)) {
+            for (o, p) in out.iter_mut().zip(px[y * w * 3..(y + 1) * w * 3].as_chunks::<3>().0) {
                 *o = bt601(u16_to_u8(p[0]), u16_to_u8(p[1]), u16_to_u8(p[2]));
             }
         }
         GraySrc::Rgba16(px) => {
-            for (o, p) in out.iter_mut().zip(px[y * w * 4..(y + 1) * w * 4].chunks_exact(4)) {
+            for (o, p) in out.iter_mut().zip(px[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0) {
                 *o = bt601(u16_to_u8(p[0]), u16_to_u8(p[1]), u16_to_u8(p[2]));
             }
         }
@@ -849,13 +849,11 @@ impl<'a> PeRsrc<'a> {
                 let entry_off = self.rsrc_off.saturating_add(off as usize);
                 if let (Some(data_rva), Some(sz)) = (rd32(self.data, entry_off), rd32(self.data, entry_off + 4)) {
                     let sz = sz as usize;
-                    if sz > 0 && sz <= (4 << 20) {
-                        if let Some(foff) = rva_to_off(&self.sections, data_rva) {
-                            if let Some(slice) = self.data.get(foff..foff.saturating_add(sz)) {
+                    if sz > 0 && sz <= (4 << 20)
+                        && let Some(foff) = rva_to_off(&self.sections, data_rva)
+                            && let Some(slice) = self.data.get(foff..foff.saturating_add(sz)) {
                                 out.push(slice);
                             }
-                        }
-                    }
                 }
             }
         }
@@ -866,7 +864,7 @@ fn rva_to_off(sections: &[PeSect], rva: u32) -> Option<usize> {
     for s in sections {
         let span = s.vsize.max(s.rsize);
         if rva >= s.va && rva < s.va.saturating_add(span) {
-            return Some((s.roff as usize).checked_add((rva - s.va) as usize)?);
+            return (s.roff as usize).checked_add((rva - s.va) as usize);
         }
     }
     None
@@ -932,13 +930,13 @@ fn decode_pe_icon(raw: &[u8]) -> Option<image::RgbaImage> {
     if xor_off >= raw.len() {
         return None;
     }
-    let row_stride = ((w as usize * bpp as usize + 31) / 32) * 4;
+    let row_stride = (w as usize * bpp as usize).div_ceil(32) * 4;
     let xor_size = row_stride.checked_mul(h as usize)?;
     let and_off = xor_off.checked_add(xor_size)?;
     if and_off > raw.len() {
         return None;
     }
-    let and_stride = ((w as usize + 31) / 32) * 4;
+    let and_stride = (w as usize).div_ceil(32) * 4;
 
     let mut out = image::RgbaImage::new(w, h);
     for row in 0..h as usize {
@@ -976,13 +974,11 @@ fn decode_pe_icon(raw: &[u8]) -> Option<image::RgbaImage> {
                 }
                 _ => return None,
             };
-            if bpp < 32 {
-                if let Some(&ab) = raw.get(abase + x / 8) {
-                    if (ab & (0x80 >> (x % 8))) != 0 {
+            if bpp < 32
+                && let Some(&ab) = raw.get(abase + x / 8)
+                    && (ab & (0x80 >> (x % 8))) != 0 {
                         a = 0;
                     }
-                }
-            }
             out.put_pixel(x as u32, y, image::Rgba([r, g, b, a]));
         }
     }
@@ -995,11 +991,10 @@ pub fn pe_icon_signatures(data: &[u8]) -> Vec<[u8; 62]> {
     let icons = rsrc.collect_type(RT_ICON, 16);
     let mut out = Vec::new();
     for raw in icons {
-        if let Some(rgba) = decode_pe_icon(raw) {
-            if let Some(sig) = compute_icon_sig(&rgba) {
+        if let Some(rgba) = decode_pe_icon(raw)
+            && let Some(sig) = compute_icon_sig(&rgba) {
                 out.push(sig);
             }
-        }
     }
     out
 }

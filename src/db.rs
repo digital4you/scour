@@ -532,7 +532,7 @@ impl<'a> AnchorTable<'a> {
         let (Some(&s), Some(&e)) = (self.starts.get(b), self.starts.get(b + 1)) else { return };
         // Bucket bounds come from the file: an out-of-order or oversized bucket is skipped, not trusted.
         let Some(ents) = self.entries.get(s as usize * 4..e as usize * 4) else { return };
-        for ent in ents.chunks_exact(4) {
+        for ent in ents.as_chunks::<4>().0 {
             if ent[0] != key {
                 continue;
             }
@@ -605,7 +605,7 @@ impl ShortIndex {
         };
         // Confirmation shape: (rel << 1 | nocase, mask).
         let shape_of = |e: &[u32; 4]| (e[1] >> 23, e[3]);
-        let mut v: Vec<[u32; 4]> = ents.chunks_exact(4).map(|e| [e[0], e[1], e[2], e[3]]).collect();
+        let mut v: Vec<[u32; 4]> = ents.as_chunks::<4>().0.iter().map(|e| [e[0], e[1], e[2], e[3]]).collect();
         v.sort_unstable_by_key(|e| (key_of(e), shape_of(e), e[2], e[1]));
         let mut idx = ShortIndex {
             gate: Box::new([0; 1024]),
@@ -867,7 +867,7 @@ impl Db {
                 db.pattern_targets |= 1 << target;
             }
         }
-        let fallbacks = db.fallback_ldbs().chunks_exact(2).filter(|p| p[0] < NUM_TARGETS)
+        let fallbacks = db.fallback_ldbs().as_chunks::<2>().0.iter().filter(|p| p[0] < NUM_TARGETS)
             .fold(0u32, |bits, p| bits | (1 << p[0]));
         db.pattern_targets |= fallbacks;
         Ok(db)
@@ -912,7 +912,7 @@ impl Db {
         if sh_end > s.len() { bail!("truncated fixed table body"); }
         let mut groups: Vec<FixedGroup> = Vec::new();
         let mut prev: Option<(u32, i32)> = None;
-        for r in s[16..a4_off].chunks_exact(16) {
+        for r in s[16..a4_off].as_chunks::<16>().0 {
             let tag = rd32(r, 0);
             let (lo, hi) = (rd32(r, 4) as i32, rd32(r, 8) as i32);
             let kind = (tag & 0xFF) as u8;
@@ -1169,11 +1169,10 @@ impl Db {
     }
 
     pub fn pcre_regex(&self, id: u32) -> Option<Arc<CompiledRegex>> {
-        if let Ok(g) = self.pcre_cache.read() {
-            if let Some(v) = g.get(&id) {
+        if let Ok(g) = self.pcre_cache.read()
+            && let Some(v) = g.get(&id) {
                 return v.clone();
             }
-        }
         let rec = self.pcre_rec(id)?;
         let pat = self.pcre_pattern(&rec)?;
         let flags = rec.flags();
@@ -1217,7 +1216,7 @@ impl Db {
     pub fn icon_group_matches(&self, pe_icons: &[[u8; 62]], want_g1: u32, want_g2: u32) -> bool {
         if pe_icons.is_empty() { return false; }
         let s = self.section(SEC_ICONS);
-        for chunk in s.chunks_exact(ICON_REC_SIZE) {
+        for chunk in s.as_chunks::<ICON_REC_SIZE>().0 {
             let g1 = rd32(chunk, 0);
             let g2 = rd32(chunk, 4);
             if (want_g1 != 0 && g1 != want_g1) || (want_g2 != 0 && g2 != want_g2) {
@@ -1273,7 +1272,7 @@ impl Db {
             return;
         }
         let within = |v: u64, lo: u32, hi: u32| v >= lo as u64 && v <= hi as u64;
-        for (idx, rec) in s.chunks_exact(CDB_REC_SIZE).enumerate() {
+        for (idx, rec) in s.as_chunks::<CDB_REC_SIZE>().0.iter().enumerate() {
             let want_cont = rd32(rec, 4);
             if want_cont != CONT_NONE && want_cont != container {
                 continue;
@@ -1295,11 +1294,10 @@ impl Db {
                 continue;
             }
             let flags = rd32(rec, 44);
-            if (flags & CDB_FLAG_CRC) != 0 {
-                if crc32 != Some(rd32(rec, 40)) {
+            if (flags & CDB_FLAG_CRC) != 0
+                && crc32 != Some(rd32(rec, 40)) {
                     continue;
                 }
-            }
             if (flags & CDB_FLAG_ENC) != 0 {
                 let want_enc = (flags & CDB_FLAG_ENC_WANT) != 0;
                 if encrypted != want_enc {

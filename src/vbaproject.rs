@@ -130,9 +130,7 @@ fn u16_at(p: &[u8]) -> Option<u16> {
 }
 
 fn utf16(raw: &[u8]) -> Option<Vec<u8>> {
-    let units = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
-    let s: Result<String, _> = char::decode_utf16(units).collect();
-    s.ok().map(String::into_bytes)
+    String::from_utf16le(&raw[..raw.len() & !1]).ok().map(String::into_bytes)
 }
 
 /// Project information records, then the modules; None when the text is abandoned.

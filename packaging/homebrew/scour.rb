@@ -3,7 +3,7 @@
 class Scour < Formula
   desc "Fast, low-memory, drop-in ClamAV (clamd) alternative and malware/CDR/ICAP engine in pure Rust"
   homepage "https://digital4you.github.io/scour/"
-  version "0.9.0"
+  version "0.9.1"
   license "Apache-2.0"
 
   on_macos do

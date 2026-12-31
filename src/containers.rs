@@ -265,7 +265,7 @@ pub(crate) fn visit_iso9660(data: &[u8], max_one: usize, max_total: usize, max_f
                 continue;
             }
             let mut name = if is_joliet {
-                let u16s: Vec<u16> = raw_name.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                let u16s: Vec<u16> = raw_name.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
                 String::from_utf16_lossy(&u16s)
             } else {
                 String::from_utf8_lossy(raw_name).into_owned()
@@ -363,12 +363,11 @@ pub fn extract_rtf_objects(data: &[u8], max_one: usize, max_total: usize) -> Vec
         }
 
         // Unwrap OLE 1.0 Object Header (version 0x00000501, format 2=embedded) -> inner OLE2 or Ole10Native Package!
-        if let Some(inner) = unwrap_ole10_object(&raw) {
-            if !inner.is_empty() && total + inner.len() <= max_total {
+        if let Some(inner) = unwrap_ole10_object(&raw)
+            && !inner.is_empty() && total + inner.len() <= max_total {
                 total += inner.len();
                 out.push(inner);
             }
-        }
         if total + raw.len() <= max_total {
             total += raw.len();
             out.push(raw);
@@ -451,13 +450,12 @@ pub fn extract_onenote_files(data: &[u8], max_one: usize, max_total: usize) -> V
         let cb_len = u64::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
         let payload_start = start + 36;
         let budget = max_one.min(max_total.saturating_sub(total));
-        if cb_len > 0 && cb_len <= budget {
-            if let Some(slice) = data.get(payload_start..payload_start.saturating_add(cb_len)) {
+        if cb_len > 0 && cb_len <= budget
+            && let Some(slice) = data.get(payload_start..payload_start.saturating_add(cb_len)) {
                 total += slice.len();
                 out.push(slice.to_vec());
                 pos = payload_start + cb_len;
             }
-        }
     }
     // Also handle OneNote WebApp export compact `FileData` (`\x15\x12\x00\x44` + 3-byte compact length)
     const WEBAPP_TAG: [u8; 4] = [0x15, 0x12, 0x00, 0x44];
@@ -470,13 +468,12 @@ pub fn extract_onenote_files(data: &[u8], max_one: usize, max_total: usize) -> V
         let cb_len = (u16::from_le_bytes([len_hdr[1], len_hdr[2]]) >> 2) as usize;
         let payload_start = start + 7;
         let budget = max_one.min(max_total.saturating_sub(total));
-        if cb_len >= 16 && cb_len <= budget {
-            if let Some(slice) = data.get(payload_start..payload_start.saturating_add(cb_len)) {
+        if cb_len >= 16 && cb_len <= budget
+            && let Some(slice) = data.get(payload_start..payload_start.saturating_add(cb_len)) {
                 total += slice.len();
                 out.push(slice.to_vec());
                 pos = payload_start + cb_len;
             }
-        }
     }
     out
 }
@@ -756,9 +753,9 @@ pub fn extract_deobfuscated_blobs(data: &[u8], max_one: usize, max_total: usize)
         }
         // UTF-16LE ASCII -> UTF-8 (PowerShell)
         if try_utf16 && dec.len() >= 20 {
-            let nul_odd = dec.chunks_exact(2).filter(|c| c[1] == 0).count();
+            let nul_odd = dec.as_chunks::<2>().0.iter().filter(|c| c[1] == 0).count();
             if nul_odd * 4 >= dec.len() {
-                let u16s: Vec<u16> = dec.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let u16s: Vec<u16> = dec.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 push_blob(out, total, max_one, max_total, String::from_utf16_lossy(&u16s).into_bytes());
             }
         }
@@ -1174,19 +1171,16 @@ fn eval_simple_int(s: &str) -> Option<i64> {
     if let Some((a, b)) = s.split_once('+') {
         return parse_one(a)?.checked_add(parse_one(b)?);
     }
-    if let Some((a, b)) = s.rsplit_once('-') {
-        if !a.trim().is_empty() {
+    if let Some((a, b)) = s.rsplit_once('-')
+        && !a.trim().is_empty() {
             return parse_one(a)?.checked_sub(parse_one(b)?);
         }
-    }
     parse_one(s)
 }
 
 /// Unescape JS `\xHH` / `\u00HH` sequences when at least 16 escapes occur.
 fn decode_js_hex_escapes(src: &[u8], cap: usize) -> Option<Vec<u8>> {
-    if memchr::memchr(b'\\', src).is_none() {
-        return None;
-    }
+    memchr::memchr(b'\\', src)?;
     let hex2 = |a: u8, b: u8| -> Option<u8> {
         let hi = (a as char).to_digit(16)? as u8;
         let lo = (b as char).to_digit(16)? as u8;
@@ -1222,13 +1216,12 @@ fn decode_js_hex_escapes(src: &[u8], cap: usize) -> Option<Vec<u8>> {
                 i += 4;
                 continue;
             }
-        } else if src[i] == b'\\' && i + 5 < src.len() && src[i + 1] == b'u' && src[i + 2] == b'0' && src[i + 3] == b'0' {
-            if let Some(v) = hex2(src[i + 4], src[i + 5]) {
+        } else if src[i] == b'\\' && i + 5 < src.len() && src[i + 1] == b'u' && src[i + 2] == b'0' && src[i + 3] == b'0'
+            && let Some(v) = hex2(src[i + 4], src[i + 5]) {
                 out.push(v);
                 i += 6;
                 continue;
             }
-        }
         out.push(src[i]);
         i += 1;
     }
@@ -1505,12 +1498,11 @@ pub(crate) fn visit_cab(data: &[u8], max_one: usize, max_total: usize, max_files
         }
         for cf in &files {
             if cf.ifolder != fidx || cf.usize_ == 0 || cf.usize_ > max_one { continue; }
-            if let Some(slice) = fbuf.get(cf.uoff..cf.uoff.saturating_add(cf.usize_)) {
-                if total + slice.len() <= max_total {
+            if let Some(slice) = fbuf.get(cf.uoff..cf.uoff.saturating_add(cf.usize_))
+                && total + slice.len() <= max_total {
                     total += slice.len();
                     if !visit(&cf.name, slice, slice.len() as u64) { return; }
                 }
-            }
         }
     }
 }
@@ -1577,12 +1569,11 @@ pub fn extract_szdd(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
                 let lo = data[i] as usize;
                 let hi = data[i + 1] as usize;
                 i += 2;
-                let mut src = lo | ((hi & 0xF0) << 4);
+                let start = lo | ((hi & 0xF0) << 4);
                 let cnt = (hi & 0x0F) + 3;
-                for _ in 0..cnt {
+                for src in start..start + cnt {
                     if out.len() >= lim { break; }
                     let b = win[src & 4095];
-                    src += 1;
                     out.push(b);
                     win[wpos] = b;
                     wpos = (wpos + 1) & 4095;
@@ -1991,7 +1982,7 @@ pub fn extract_lnk_info(data: &[u8], max_out: usize) -> LnkInfo {
                 break;
             }
             let u16s: Vec<u16> = data[pos..pos + blen]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let v = String::from_utf16_lossy(&u16s);
@@ -2272,7 +2263,7 @@ fn decode_lz4_block(src: &[u8], out: &mut Vec<u8>, win_floor: usize, max_out: us
                 }
             }
         }
-        let Some(lits) = src.get(i..i.checked_add(lit_len).unwrap_or(usize::MAX)) else { return false };
+        let Some(lits) = src.get(i..i.saturating_add(lit_len)) else { return false };
         i += lit_len;
         let take = lits.len().min(max_out.saturating_sub(out.len()));
         out.extend_from_slice(&lits[..take]);

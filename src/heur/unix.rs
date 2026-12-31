@@ -153,11 +153,10 @@ fn find_public_ip_url(data: &[u8]) -> Option<String> {
         let low = trim.to_ascii_lowercase();
         if memchr::memmem::find(&low, b"tftp ").is_some() || memchr::memmem::find(&low, b"ftpget ").is_some() {
             for tok in trim.split(|&b| b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'"' | b'\'')) {
-                if let Some(ip) = parse_public_ipv4_prefix(tok) {
-                    if ip.len() == tok.len() {
+                if let Some(ip) = parse_public_ipv4_prefix(tok)
+                    && ip.len() == tok.len() {
                         return Some(format!("tftp/ftpget {ip}"));
                     }
-                }
             }
         }
     }
@@ -186,11 +185,10 @@ fn parse_public_ipv4_prefix(s: &[u8]) -> Option<String> {
         }
     }
     // Must end the host (port, slash, whitespace, quote, delimiter, or end)
-    if let Some(&next) = s.get(idx) {
-        if !matches!(next, b':' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b';' | b')') {
+    if let Some(&next) = s.get(idx)
+        && !matches!(next, b':' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b';' | b')') {
             return None;
         }
-    }
     let [a, b, _, _] = octets;
     // Exclude loopback, private RFC1918, unspecified, link-local, CGNAT, documentation/test-net, multicast/reserved
     let non_public = a == 0
@@ -459,11 +457,10 @@ pub(super) fn inspect(c: &mut Collector, data: &[u8], d: usize) {
         if let Some(detail) = pipe_dl {
             c.add_at(Sig::UnixPipeShell, detail, d);
         }
-        if let Some(ref ip) = ip_url {
-            if is_dropper || pipe_dl.is_some() || dl_near_chmod || seen & (TEMP_DIR | PERSIST | SELF_DEL | ARCH) != 0 {
+        if let Some(ref ip) = ip_url
+            && (is_dropper || pipe_dl.is_some() || dl_near_chmod || seen & (TEMP_DIR | PERSIST | SELF_DEL | ARCH) != 0) {
                 c.add_at(Sig::UnixRawIpUrl, ip, d);
             }
-        }
         let n_arch = arch_mask.count_ones();
         if n_arch >= 3 && has_dl && (dl_near_chmod || ip_url.is_some() || seen & TEMP_DIR != 0) {
             c.add_at(Sig::UnixMultiArch, &format!("{n_arch} distinct CPU architectures in download script"), d);
@@ -495,11 +492,10 @@ pub(super) fn inspect(c: &mut Collector, data: &[u8], d: usize) {
     }
 
     // 2. PHP webshell
-    if seen & PHP_TAG != 0 && seen & PHP_EXEC != 0 && seen & (PHP_SUPER | PHP_DECODE) != 0 {
-        if let Some(detail) = check_php_webshell(data) {
+    if seen & PHP_TAG != 0 && seen & PHP_EXEC != 0 && seen & (PHP_SUPER | PHP_DECODE) != 0
+        && let Some(detail) = check_php_webshell(data) {
             c.add_at(Sig::PhpWebshell, detail, d);
         }
-    }
 
     // 3. Python obfuscated exec, marshal+zlib+b64 loader, ctypes shellcode, reverse shell, stealer
     if seen & PY_DECODE != 0 && !is_markup {

@@ -40,7 +40,7 @@ fn read_native_msg<R: Read>(r: &mut R) -> Result<Option<String>> {
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    Ok(Some(String::from_utf8_lossy_owned(buf)))
 }
 
 fn write_native_msg<W: Write>(w: &mut W, json: &str) -> Result<()> {
@@ -89,7 +89,7 @@ fn agent_request(method: &str, path: &str, body: Option<&str>) -> Result<String>
             return if let Some(n) = clen {
                 let mut b = vec![0u8; n];
                 reader.read_exact(&mut b)?;
-                Ok(String::from_utf8_lossy(&b).into_owned())
+                Ok(String::from_utf8_lossy_owned(b))
             } else {
                 let mut s = String::new();
                 reader.read_to_string(&mut s)?;

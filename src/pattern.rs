@@ -437,8 +437,8 @@ impl<'a> Matcher<'a> {
         if i == els.len() {
             return accept(pos);
         }
-        if let EV::Skip(_, UNBOUNDED) = els[i] {
-            if let Some(j) = (i + 1..els.len()).find(|&k| matches!(els[k], EV::Skip(_, UNBOUNDED))) {
+        if let EV::Skip(_, UNBOUNDED) = els[i]
+            && let Some(j) = (i + 1..els.len()).find(|&k| matches!(els[k], EV::Skip(_, UNBOUNDED))) {
                 let mut seg_end = 0;
                 if !self.fwd(&els[..j], i, pos, &mut |e| {
                     seg_end = e;
@@ -448,7 +448,6 @@ impl<'a> Matcher<'a> {
                 }
                 return self.fwd(els, j, seg_end, accept);
             }
-        }
         match &els[i] {
             EV::Bytes(v, m) => self.bytes_at(pos, v, *m) && self.fwd(els, i + 1, pos + v.len(), accept),
             EV::B => self.boundary_b(pos) && self.fwd(els, i + 1, pos, accept),
@@ -555,8 +554,8 @@ impl<'a> Matcher<'a> {
         if i == 0 {
             return accept(pos);
         }
-        if let EV::Skip(_, UNBOUNDED) = els[i - 1] {
-            if let Some(k) = (0..i - 1).rev().find(|&k| matches!(els[k], EV::Skip(_, UNBOUNDED))) {
+        if let EV::Skip(_, UNBOUNDED) = els[i - 1]
+            && let Some(k) = (0..i - 1).rev().find(|&k| matches!(els[k], EV::Skip(_, UNBOUNDED))) {
                 let sub = &els[k + 1..];
                 let mut seg_start = 0;
                 // the segment's latest start leaves the most room for what lies before the gap
@@ -571,7 +570,6 @@ impl<'a> Matcher<'a> {
                 }
                 return self.bwd(els, k + 1, seg_start, accept);
             }
-        }
         match &els[i - 1] {
             EV::Bytes(v, m) => pos >= v.len() && self.bytes_at(pos - v.len(), v, *m) && self.bwd(els, i - 1, pos - v.len(), accept),
             EV::B => self.boundary_b(pos) && self.bwd(els, i - 1, pos, accept),

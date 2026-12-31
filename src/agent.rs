@@ -499,8 +499,12 @@ fn is_shared_temp_path(path: &Path) -> bool {
     {
         if path == Path::new("/tmp")
             || path == Path::new("/var/tmp")
+            || path == Path::new("/private/tmp")
+            || path == Path::new("/private/var/tmp")
             || path.starts_with("/tmp/")
             || path.starts_with("/var/tmp/")
+            || path.starts_with("/private/tmp/")
+            || path.starts_with("/private/var/tmp/")
         {
             return true;
         }
@@ -3562,7 +3566,9 @@ mod tests {
 
         assert_eq!(read_regular_file_nofollow(&target, 1024).unwrap(), b"hello");
         assert!(read_regular_file_nofollow(&link, 1024).is_err());
-        assert!(is_shared_temp_path(&dir));
+        assert!(is_shared_temp_path(Path::new("/tmp/scour_nofollow_probe")));
+        assert!(is_shared_temp_path(Path::new("/var/tmp/scour_nofollow_probe")));
+        assert!(is_shared_temp_path(Path::new("/private/tmp/scour_nofollow_probe")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
